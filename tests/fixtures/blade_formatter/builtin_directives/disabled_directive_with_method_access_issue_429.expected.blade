@@ -1,0 +1,6 @@
+@disabled(!auth()->user()->ownsTest($variable)) @if ($this->$variable)
+    ...
+@else
+    ...
+@endif
+@disabled(!auth()->user()->ownsTest($variable))

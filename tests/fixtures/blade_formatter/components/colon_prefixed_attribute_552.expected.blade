@@ -1,0 +1,8 @@
+<x-app-layout>
+    @if ($user)
+        Is HR
+    @endif
+</x-app-layout>
+<tbody x-data class="divide-y divide-gray-200 bg-gray-50">
+    <template x-for="shipment in in_progress" :key="shipment.id" />
+</tbody>

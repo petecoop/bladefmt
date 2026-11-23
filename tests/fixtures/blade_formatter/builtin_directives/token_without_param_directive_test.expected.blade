@@ -1,0 +1,7 @@
+<div>
+    @auth
+        @if ($user)
+            {{ $user->name }}
+        @endif
+    @endauth
+</div>

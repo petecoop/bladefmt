@@ -1,0 +1,11 @@
+<a href="{{ $relatedAuthority->id }}" class="no-border"
+    itemprop="{{ $author->isCorporateBody()
+        ? ($relatedAuthority->isCorporateBody()
+            ? 'knowsAbout'
+            : 'member')
+        : ($relatedAuthority->isCorporateBody()
+            ? 'memberOf'
+            : 'knows') }}">
+    <strong>{{ formatName($relatedAuthority->name) }}</strong>
+    <i class="icon-arrow-right"></i>
+</a><br>

@@ -1,0 +1,11 @@
+<script>
+    function addCol() {
+        $.post('budget.ajaxColumn', {
+            '_token': '{{ csrf_token() }}'
+        }, function(data) {
+            $('.budget-lanes').append('test');
+        }).fail(function(jqXHR, textStatus) {
+            alert('An error occurred. Please try again.')
+        })
+    }
+</script>

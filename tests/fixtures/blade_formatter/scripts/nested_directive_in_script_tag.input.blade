@@ -1,0 +1,35 @@
+<script>
+    var addNewCoin = [
+        @forelse($coins as $coin)
+            {
+                "id": {{ $coin->id }},
+                "name": "{{ $coin->name }}"
+            },
+                @empty
+        @if ($user)
+            {
+                "id": {{ $coin->id }},
+              "name": "{{ $coin->name }}"
+                },
+            @else
+            aaa
+@if($foo)
+array.push([
+"foo",
+"bar",
+"zzz"
+]);
+@endif
+            @endif
+        @endforelse
+
+        @if ($user) @elseif
+            aaa
+        @endif
+        @empty($aaa)
+    aaa
+    @endempty
+        @empty($aaa)
+    @endempty
+    ];
+</script>

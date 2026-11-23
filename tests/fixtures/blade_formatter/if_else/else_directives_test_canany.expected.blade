@@ -1,0 +1,11 @@
+<section>
+    @canany(['update', 'read'], $user)
+        @if ($user)
+            {{ $user->name }}
+        @endif
+    @elsecanany(['delete'], $user)
+        foo
+    @else
+        bar
+    @endcanany
+</section>

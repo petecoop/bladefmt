@@ -1,0 +1,7 @@
+<div>
+    @guest
+        @if ($user)
+            {{ $user->name }}
+        @endif
+    @endguest
+</div>

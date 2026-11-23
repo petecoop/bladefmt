@@ -1,0 +1,6 @@
+@php
+$categories = App\Models\Category::whereIn('idss', $catids)
+->orderBy('description')
+->orderBy('description')
+->getNone();
+@endphp

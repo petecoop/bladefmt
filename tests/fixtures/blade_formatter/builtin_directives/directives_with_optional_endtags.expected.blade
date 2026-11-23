@@ -1,0 +1,16 @@
+@extends('layouts.test')
+@section('title', 'This is title')
+@section('content')
+    <div class="someClass">
+        This is content.
+    </div>
+@endsection
+
+@if (true)
+    @push('some-stack', $some->getContent())
+    @section($aSection, $some->content)
+    @push('some-stack')
+        more
+    @endpush
+    @prepend($stack->name, 'here we go')
+@endif

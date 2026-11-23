@@ -1,0 +1,11 @@
+@extends('dashboard')
+
+@section('content')
+    @if ($member->isAdmin())
+        <div class="focus">
+    @endif
+    <span>Test!</span>
+    @if ($member->isAdmin())
+        </div>
+    @endif
+@endsection

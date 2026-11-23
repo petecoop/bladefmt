@@ -1,0 +1,9 @@
+@if (count($topics))
+    <ul class="list-group border-0">
+        @foreach ($topics as $topic)
+            <li
+                class="list-group-item border-right-0 border-left-0 @if ($loop->first) border-top-0 @endif">
+            </li>
+        @endforeach
+    </ul>
+@endif

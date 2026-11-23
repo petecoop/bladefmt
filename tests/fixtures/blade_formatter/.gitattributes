@@ -1,0 +1,2 @@
+# Fixtures are compared byte for byte, including CRLF and trailing whitespace.
+*.blade -text whitespace=-blank-at-eof,-blank-at-eol,-space-before-tab

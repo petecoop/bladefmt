@@ -1,0 +1,11 @@
+<div>
+    @Section('foo')
+    @section('bar')
+        @if ($user)
+            {{ $user->name }}
+            @foreach ($users as $user)
+                {{ $user->id }}
+            @endForeach
+        @endIf
+    @endSection
+</div>

@@ -1,0 +1,9 @@
+<user-listing :data="{{ $data }}" :url="'{{ route('admin.users.index') }}'" v-cloak inline-template>
+    <tr v-for="item in items" :key="item.id">
+        <td>@{{ ok? 'YES': 'NO' }}</td>
+        <td>
+        @{{ message.split('').reverse().join('') }}
+        </td>
+        @{{item.roles.map(role=>role.name).join(', ')}}
+    </tr>
+</user-listing>

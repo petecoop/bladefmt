@@ -1,0 +1,12 @@
+@php(
+    $value = match ($enum) {
+        Enum::CASE_A => 'a',
+        Enum::CASE_B => 'b',
+        default => null,
+    }
+)
+@php($value = match ($enum) {
+        Enum::CASE_A => 'a',
+        Enum::CASE_B => 'b',
+        default => null,
+    })

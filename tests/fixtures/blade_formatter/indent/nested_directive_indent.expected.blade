@@ -1,0 +1,7 @@
+<section>
+    @foreach ($users as $user)
+        @if ($user)
+            {{ $user->name }}
+        @endif
+    @endforeach
+</section>

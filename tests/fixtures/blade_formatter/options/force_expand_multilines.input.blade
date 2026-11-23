@@ -1,0 +1,6 @@
+<div id="username" class="min-h-48 flex flex-col justify-center">
+@if (Auth::check())
+@php($user = Auth::user())
+{{ $user->name }}
+@endif
+</div>

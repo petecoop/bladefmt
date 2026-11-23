@@ -1,0 +1,7 @@
+@php
+    $categories = App\Models\Category::whereIn('id', $catids)
+        ->orderBy('description')
+        ->orderBy('description')
+        ->orderBy('description')
+        ->get();
+@endphp

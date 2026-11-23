@@ -1,0 +1,17 @@
+<input
+    @unless($hasMask())
+
+        {{ $applyStateBindingModifiers('wire:model') }}="{{ $getStatePath() }}"
+         type="{{ $getType() }}"
+    @else
+        x-data="textInputFormComponent({
+            {{ $hasMask() ? "getMaskOptionsUsing: (IMask) => ({$getJsonMaskConfiguration()})," : null }}
+            state: $wire.{{ $isLazy()
+                ? 'entangle(' . $getStatePath() . ').defer'
+                : $applyStateBindingModifiers('entangle(' . $getStatePath() . ')') }},
+           })"
+        type="text"
+        wire:ignore
+        @if ($isLazy()) x-on:blur="$wire.$refresh" @endif
+        {{ $getExtraAlpineAttributeBag() }}
+    @endunless />

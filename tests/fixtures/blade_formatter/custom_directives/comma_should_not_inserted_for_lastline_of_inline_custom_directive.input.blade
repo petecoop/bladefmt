@@ -1,0 +1,13 @@
+@livewire(
+    $block['path'],
+    [
+        'componentSettings' => $block['properties'],
+        'componentKey' => $block['key'],
+        'site' => $site ?? null,
+        'post' => $post ?? null,
+        'theme' => $theme,
+        'editing' => false,
+        'preview' => $preview,
+    ],
+    key($key)
+)

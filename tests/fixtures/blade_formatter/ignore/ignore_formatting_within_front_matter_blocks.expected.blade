@@ -1,0 +1,9 @@
+---
+foo: bar
+    bar: baz
+---
+@section('body')
+    @if ($user)
+        {{ $user->name }}
+    @endif
+@endsection

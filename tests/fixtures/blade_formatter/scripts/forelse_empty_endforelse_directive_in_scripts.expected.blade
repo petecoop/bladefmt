@@ -1,0 +1,11 @@
+<script>
+    var addNewCoin = [
+        @forelse($coins as $coin)
+            {
+                "id": {{ $coin->id }},
+                "name": "{{ $coin->name }}"
+            },
+        @empty
+        @endforelse
+    ];
+</script>

@@ -1,0 +1,13 @@
+@forelse($users as $user)
+    @if ($user)
+        foo
+        @forelse($users as $user)
+            foo
+        @empty
+            bar
+        @endforelse
+    @endif
+    baz
+@empty
+    something goes here
+@endforelse

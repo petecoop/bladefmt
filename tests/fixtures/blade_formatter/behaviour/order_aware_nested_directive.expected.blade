@@ -1,0 +1,15 @@
+@component('components.elements.button')
+    @slot('href')
+        /plant/details/{{ $plant->system_name }}
+    @endslot
+@endcomponent
+@section('components.elements.button')
+    @error('href')
+        /plant/details/{{ $plant->system_name }}
+    @enderror
+@endsection
+@foreach ($users as $user)
+    @error('href')
+        {{ $user }}
+    @enderror
+@endforeach

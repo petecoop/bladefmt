@@ -1,0 +1,11 @@
+<section>
+@cannot(["update",'read'],$user)
+@if ($user)
+{{ $user->name }}
+@endif
+@elsecannot(['delete'], $user)
+foo
+@else
+bar
+@endcannot
+</section>

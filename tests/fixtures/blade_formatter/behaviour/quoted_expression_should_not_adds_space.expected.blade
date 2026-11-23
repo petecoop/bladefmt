@@ -1,0 +1,7 @@
+@foreach ($items as $item)
+    @switch($item->status)
+        @case('status')
+            // Do something
+        @break
+    @endswitch
+@endforeach
