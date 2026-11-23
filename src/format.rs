@@ -13,13 +13,12 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
         return engine.format_html(source).map(FormatResult::Formatted);
     }
 
-    let Some(block) = OuterIf::parse(source) else {
+    let Some(projection) = ConditionalProjection::from_source(source) else {
         return Ok(FormatResult::Skipped(
-            "Blade syntax outside the supported outer @if",
+            "Blade syntax outside supported @if branches",
         ));
     };
-    let projected = block.project();
-    let formatted = match engine.format_html(&projected) {
+    let formatted = match engine.format_html(&projection.html) {
         Ok(formatted) => formatted,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return Ok(FormatResult::Skipped(
@@ -28,7 +27,7 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
         }
         Err(error) => return Err(error),
     };
-    match block.restore(&formatted) {
+    match projection.restore(&formatted) {
         Some(restored) => Ok(FormatResult::Formatted(restored)),
         None => Ok(FormatResult::Skipped(
             "the HTML printer could not preserve the directive boundaries",
@@ -51,67 +50,75 @@ const MARKER: &str = "blade-oxc-boundary";
 
 struct Branch<'a> {
     directive: &'a str,
-    body: Vec<&'a str>,
+    closing_directive: Option<&'a str>,
+    open_tag: String,
+    start_marker: String,
+    end_marker: String,
 }
 
-struct OuterIf<'a> {
+struct ConditionalProjection<'a> {
+    html: String,
     branches: Vec<Branch<'a>>,
-    end: &'a str,
 }
 
-impl<'a> OuterIf<'a> {
-    // This projection only accepts a whole-template conditional with Blade-free branches.
-    fn parse(source: &'a str) -> Option<Self> {
-        if source.contains(MARKER) || source.trim_start().starts_with('\u{feff}') {
+impl<'a> ConditionalProjection<'a> {
+    fn from_source(source: &'a str) -> Option<Self> {
+        if source.contains(MARKER) {
             return None;
         }
 
-        let mut lines = source
-            .trim_matches([' ', '\t', '\r', '\n'])
-            .split_terminator(if source.contains('\n') { '\n' } else { '\r' })
-            .map(|line| line.trim_end_matches('\r'));
-        let first = lines.next()?.trim_start();
-        let end = lines.next_back()?.trim_start();
-        if !is_condition(first, "@if") || end != "@endif" {
-            return None;
-        }
-
-        let mut branches = vec![Branch {
-            directive: first,
-            body: Vec::new(),
-        }];
-        let mut saw_else = false;
-        for line in lines {
-            let directive = line.trim_start();
-            if !saw_else && (directive.trim_end() == "@else" || is_condition(directive, "@elseif"))
+        let mut projection = Self {
+            html: String::with_capacity(source.len()),
+            branches: Vec::new(),
+        };
+        // None outside a chain. Inside one, remember whether @else was already seen.
+        let mut saw_else = None;
+        let delimiter = if source.contains('\n') { '\n' } else { '\r' };
+        for line in source.split_terminator(delimiter) {
+            let line = line.trim_end_matches('\r');
+            let directive = line.trim();
+            if saw_else.is_none() && is_condition(directive, "@if") {
+                projection.open_branch(directive);
+                saw_else = Some(false);
+            } else if saw_else == Some(false)
+                && (directive == "@else" || is_condition(directive, "@elseif"))
             {
-                saw_else = directive.trim_end() == "@else";
-                branches.push(Branch {
-                    directive,
-                    body: Vec::new(),
-                });
+                projection.close_branch(None);
+                projection.open_branch(directive);
+                saw_else = Some(directive == "@else");
+            } else if saw_else.is_some() && directive == "@endif" {
+                projection.close_branch(Some(directive));
+                saw_else = None;
             } else if has_blade_syntax(line) {
                 return None;
             } else {
-                branches.last_mut()?.body.push(line);
+                writeln!(projection.html, "{line}").unwrap();
             }
         }
-        Some(Self { branches, end })
+
+        if saw_else.is_some() || projection.branches.is_empty() {
+            return None;
+        }
+        Some(projection)
     }
 
-    fn project(&self) -> String {
-        let mut html = String::new();
-        for (index, branch) in self.branches.iter().enumerate() {
-            let open = format!("<div {MARKER}=\"{index}\">");
-            let start = format!("<!--{MARKER}-start-{index}-->");
-            let end = format!("<!--{MARKER}-end-{index}-->");
-            writeln!(html, "{open}\n{start}").unwrap();
-            for line in &branch.body {
-                writeln!(html, "{line}").unwrap();
-            }
-            writeln!(html, "{end}\n</div>").unwrap();
-        }
-        html
+    fn open_branch(&mut self, directive: &'a str) {
+        let index = self.branches.len();
+        let branch = Branch {
+            directive,
+            closing_directive: None,
+            open_tag: format!("<div {MARKER}=\"{index}\">"),
+            start_marker: format!("<!--{MARKER}-start-{index}-->"),
+            end_marker: format!("<!--{MARKER}-end-{index}-->"),
+        };
+        writeln!(self.html, "{}\n{}", branch.open_tag, branch.start_marker).unwrap();
+        self.branches.push(branch);
+    }
+
+    fn close_branch(&mut self, directive: Option<&'a str>) {
+        let branch = self.branches.last_mut().expect("branch is open");
+        branch.closing_directive = directive;
+        writeln!(self.html, "{}\n</div>", branch.end_marker).unwrap();
     }
 
     fn restore(&self, html: &str) -> Option<String> {
@@ -123,23 +130,37 @@ impl<'a> OuterIf<'a> {
             "\n"
         };
         let mut lines = html.split_terminator(newline);
-        let mut blade = String::new();
-        for (index, branch) in self.branches.iter().enumerate() {
-            let open = format!("<div {MARKER}=\"{index}\">");
-            let start = format!("<!--{MARKER}-start-{index}-->");
-            let end = format!("<!--{MARKER}-end-{index}-->");
-            if lines.next()? != open {
+        let mut blade = String::with_capacity(html.len());
+
+        for branch in &self.branches {
+            let indent = loop {
+                let line = lines.next()?;
+                let content = line.trim_start_matches([' ', '\t']);
+                if content == branch.open_tag {
+                    break line.get(..line.len() - content.len())?;
+                }
+                if line.contains(MARKER) {
+                    return None;
+                }
+                blade.push_str(line);
+                blade.push_str(newline);
+            };
+            let body_indent = lines.next()?.strip_suffix(&branch.start_marker)?;
+            let extra_indent = body_indent.strip_prefix(indent)?;
+            if extra_indent.is_empty()
+                || !extra_indent
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t'))
+            {
                 return None;
             }
-            let indent = lines.next()?.strip_suffix(&start)?;
-            if indent.is_empty() || !indent.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
-                return None;
-            }
+
+            blade.push_str(indent);
             blade.push_str(branch.directive);
             blade.push_str(newline);
             loop {
                 let line = lines.next()?;
-                if line.strip_prefix(indent) == Some(&end) {
+                if line.strip_prefix(body_indent) == Some(&branch.end_marker) {
                     break;
                 }
                 if line.contains(MARKER) {
@@ -148,16 +169,24 @@ impl<'a> OuterIf<'a> {
                 blade.push_str(line);
                 blade.push_str(newline);
             }
-            if lines.next()? != "</div>" {
+            if lines.next()?.strip_prefix(indent) != Some("</div>") {
                 return None;
             }
+            if let Some(directive) = branch.closing_directive {
+                blade.push_str(indent);
+                blade.push_str(directive);
+                blade.push_str(newline);
+            }
         }
-        if lines.next().is_some() {
-            return None;
-        }
-        blade.push_str(self.end);
-        if html.ends_with(newline) {
+        for line in lines {
+            if line.contains(MARKER) {
+                return None;
+            }
+            blade.push_str(line);
             blade.push_str(newline);
+        }
+        if !html.ends_with(newline) {
+            blade.truncate(blade.len() - newline.len());
         }
         Some(blade)
     }

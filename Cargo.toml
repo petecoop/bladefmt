@@ -6,10 +6,12 @@ rust-version = "1.98"
 publish = false
 
 [dependencies]
+ignore = "0.4.30"
 json-strip-comments = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 oxc_allocator = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+oxc_config = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter_core = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter_css = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
@@ -22,3 +24,6 @@ oxc_span = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.
 # as the formatters. This mirrors the patch in the pinned Oxc workspace.
 [patch.crates-io]
 oxc_allocator = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

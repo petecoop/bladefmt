@@ -1,43 +1,49 @@
 mod engine;
 mod format;
+mod paths;
 
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use engine::Engine;
 use format::{FormatResult, format};
 
 const HELP: &str = "\
-Usage: bladefmt [--check | --write] [--config PATH] FILE.blade.php
+Usage: bladefmt [--check | --write] [--config PATH] [PATH]...
        bladefmt [--config PATH] --stdin-filepath FILE.blade.php
 
-Print formatted content to stdout by default. Use --check to exit 1 if formatting
-would change the file, or --write to update it. Unsupported templates are reported
-as skipped.";
+PATH accepts files, directories, and quoted globs. Prefix an exclusion with
+'!', for example '!**/fixtures/*.blade.php'. With no positive paths, search
+the current directory recursively for .blade.php files.
 
-#[derive(Clone, Copy, PartialEq)]
+Write changes in place by default. Use --check to list files that would change
+and exit 1, or --stdin-filepath to format a buffer to stdout. Use
+--no-error-on-unmatched-pattern to allow an empty file selection.";
+
+#[derive(Clone, Copy)]
 enum Mode {
-    Print,
-    Check,
     Write,
+    Check,
 }
 
 struct Options {
     mode: Mode,
-    path: PathBuf,
-    stdin: bool,
+    targets: Vec<PathBuf>,
+    stdin_path: Option<PathBuf>,
     config: Option<PathBuf>,
+    allow_empty: bool,
 }
 
 fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
-    let mut mode = Mode::Print;
-    let mut path = None;
-    let mut stdin = false;
+    let mut mode = None;
+    let mut targets = Vec::new();
+    let mut stdin_path = None;
     let mut config = None;
+    let mut allow_empty = false;
 
     while let Some(arg) = args.next() {
         let value = |args: &mut dyn Iterator<Item = OsString>| {
@@ -47,70 +53,122 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
         };
         match arg.to_str() {
             Some("-h" | "--help") => return Ok(None),
-            Some("--check" | "--write") if mode == Mode::Print => {
-                mode = if arg == "--check" {
+            Some("--check" | "--write") if mode.is_none() => {
+                mode = Some(if arg == "--check" {
                     Mode::Check
                 } else {
                     Mode::Write
-                };
+                });
             }
             Some("--check" | "--write") => return Err("choose either --check or --write".into()),
-            Some("--config") => config = Some(value(&mut args)?),
-            Some("--stdin-filepath") if path.is_none() => {
-                stdin = true;
-                path = Some(value(&mut args)?);
+            Some("-c" | "--config") => config = Some(value(&mut args)?),
+            Some("--stdin-filepath") if stdin_path.is_none() => {
+                stdin_path = Some(value(&mut args)?)
+            }
+            Some("--no-error-on-unmatched-pattern") => allow_empty = true,
+            Some("--") => {
+                targets.extend(args.map(PathBuf::from));
+                break;
+            }
+            Some(flag) if flag.starts_with("--config=") => {
+                config = Some(PathBuf::from(&flag["--config=".len()..]));
+            }
+            Some(flag) if flag.starts_with("--stdin-filepath=") && stdin_path.is_none() => {
+                stdin_path = Some(PathBuf::from(&flag["--stdin-filepath=".len()..]));
             }
             _ if arg.to_string_lossy().starts_with('-') => {
                 return Err(format!("unexpected argument {}", arg.to_string_lossy()));
             }
-            _ if path.is_none() => path = Some(arg.into()),
-            _ => return Err("provide one .blade.php file at a time".into()),
+            _ => targets.push(arg.into()),
         }
     }
 
-    let path = path.ok_or("provide a .blade.php file")?;
-    if !path
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy().ends_with(".blade.php"))
-    {
-        return Err("expected a .blade.php path".into());
-    }
-    if stdin && mode != Mode::Print {
-        return Err("--stdin-filepath requires stdout mode".into());
+    if let Some(path) = &stdin_path {
+        if !targets.is_empty() || mode.is_some() || allow_empty {
+            return Err(
+                "--stdin-filepath cannot be combined with file targets or file modes".into(),
+            );
+        }
+        if !paths::is_blade(path) {
+            return Err("--stdin-filepath expects a .blade.php path".into());
+        }
     }
     Ok(Some(Options {
-        mode,
-        path,
-        stdin,
+        mode: mode.unwrap_or(Mode::Write),
+        targets,
+        stdin_path,
         config,
+        allow_empty,
     }))
 }
 
+fn format_source(source: &str, path: &Path, config: Option<&Path>) -> io::Result<Option<String>> {
+    let engine = Engine::load(path, config)?;
+    match format(source, &engine)? {
+        FormatResult::Formatted(output) => Ok(Some(output)),
+        FormatResult::Skipped(reason) => {
+            eprintln!("{} skipped ({reason})", path.display());
+            Ok(None)
+        }
+    }
+}
+
 fn run(options: Options) -> io::Result<ExitCode> {
-    let source = if options.stdin {
+    let config = options.config.as_deref();
+    if let Some(path) = options.stdin_path {
         let mut source = String::new();
         io::stdin().read_to_string(&mut source)?;
-        source
-    } else {
-        fs::read_to_string(&options.path)?
-    };
-
-    let engine = Engine::load(&options.path, options.config.as_deref())?;
-    let output = match format(&source, &engine)? {
-        FormatResult::Formatted(output) => output,
-        FormatResult::Skipped(reason) => {
-            eprintln!("{} skipped ({reason})", options.path.display());
-            source.clone()
-        }
-    };
-    let changed = output != source;
-    match options.mode {
-        Mode::Print => io::stdout().lock().write_all(output.as_bytes())?,
-        Mode::Write if changed => fs::write(&options.path, output)?,
-        Mode::Check if changed => return Ok(ExitCode::from(1)),
-        _ => {}
+        let formatted = format_source(&source, &path, config)?;
+        io::stdout()
+            .lock()
+            .write_all(formatted.as_deref().unwrap_or(&source).as_bytes())?;
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(ExitCode::SUCCESS)
+
+    let cwd = env::current_dir()?;
+    let files = paths::discover(&cwd, &options.targets)?;
+    if files.is_empty() && !options.allow_empty {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No .blade.php files matched the given paths.",
+        ));
+    }
+
+    let mut changed = false;
+    let mut failed = false;
+    for path in files {
+        let display_path = path.strip_prefix(&cwd).unwrap_or(&path);
+        match format_file(&path, config, options.mode) {
+            Ok(true) if matches!(options.mode, Mode::Check) => {
+                println!("{}", display_path.display());
+                changed = true;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("{}: {error}", display_path.display());
+                failed = true;
+            }
+        }
+    }
+    Ok(ExitCode::from(if failed {
+        2
+    } else if changed {
+        1
+    } else {
+        0
+    }))
+}
+
+fn format_file(path: &Path, config: Option<&Path>, mode: Mode) -> io::Result<bool> {
+    let source = fs::read_to_string(path)?;
+    let Some(output) = format_source(&source, path, config)? else {
+        return Ok(false);
+    };
+    let changed = source != output;
+    if changed && matches!(mode, Mode::Write) {
+        fs::write(path, output)?;
+    }
+    Ok(changed)
 }
 
 fn main() -> ExitCode {

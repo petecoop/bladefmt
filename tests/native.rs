@@ -110,6 +110,33 @@ fn conditional_branches_keep_oxc_layout_at_their_nesting_depth() {
 }
 
 #[test]
+fn formats_a_conditional_inside_a_full_html_document() {
+    let source = concat!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n",
+        "<head><title>Document</title></head>\n<body>\n",
+        "    @if($someValue)\n<p>test</p>\n@else\n",
+        "<div><p>test</p></div>\n@endif\n",
+        "<footer>after the conditional</footer>\n</body>\n</html>",
+    );
+    let output = blade_output(source);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let formatted = successfully_formatted(output);
+    assert_eq!(
+        formatted,
+        concat!(
+            "<!doctype html>\n<html lang=\"en\">\n",
+            "    <head>\n        <title>Document</title>\n    </head>\n",
+            "    <body>\n",
+            "        @if($someValue)\n            <p>test</p>\n",
+            "        @else\n            <div><p>test</p></div>\n        @endif\n",
+            "        <footer>after the conditional</footer>\n",
+            "    </body>\n</html>\n",
+        ),
+    );
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
 fn mixed_script_component_and_cross_branch_markup_are_preserved() {
     for source in [
         "<script>\n  const settings = @js($settings);\n   console.log(settings);\n</script>\n",
