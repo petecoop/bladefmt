@@ -22,6 +22,9 @@ use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_span::SourceType;
 use serde::Deserialize;
 
+use crate::html_attributes::{AttributeOrder, SortHtmlAttributes, expand_attributes};
+use crate::php::PhpFormatter;
+
 #[derive(Clone)]
 pub struct Engine {
     html: HtmlishFormatOptions,
@@ -31,6 +34,10 @@ pub struct Engine {
     core: CoreFormatOptions,
     embedded: bool,
     final_newline: bool,
+    attribute_order: AttributeOrder,
+    expand_attributes_at: Option<usize>,
+    pub php: PhpFormatter,
+    pub component_prefixes: Vec<String>,
 }
 
 impl Engine {
@@ -59,6 +66,7 @@ impl Engine {
             return Ok(String::new());
         }
 
+        let source = self.attribute_order.apply(source);
         let allocator = Allocator::default();
         let dispatcher = self.embedded.then(|| self.dispatcher());
         let session = FormatSession::with_services(
@@ -70,11 +78,22 @@ impl Engine {
             },
         );
         let formatted =
-            oxc_formatter_htmlish::format_with_session(&session, source, self.html.clone())
+            oxc_formatter_htmlish::format_with_session(&session, &source, self.html.clone())
                 .map_err(|diagnostic| {
                     io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string())
                 })?;
         let mut code = formatted.print().map_err(io::Error::other)?.into_code();
+        if let Some(minimum) = self.expand_attributes_at {
+            let indent = match self.core.indent_style {
+                IndentStyle::Tab => "\t".to_owned(),
+                IndentStyle::Space => " ".repeat(self.core.indent_width.value().into()),
+            };
+            if let Some(expanded) =
+                expand_attributes(&code, minimum, &indent, self.html.bracket_same_line)
+            {
+                code = expanded;
+            }
+        }
         if !self.final_newline {
             code.truncate(code.trim_end().len());
         }
@@ -224,6 +243,8 @@ struct Config {
     end_of_line: Option<String>,
     insert_final_newline: Option<bool>,
     single_attribute_per_line: bool,
+    wrap_attributes: Option<WrapAttributes>,
+    wrap_attributes_min_attrs: Option<usize>,
     bracket_same_line: bool,
     bracket_spacing: Option<bool>,
     html_whitespace_sensitivity: Option<HtmlWhitespace>,
@@ -235,6 +256,21 @@ struct Config {
     arrow_parens: Option<ArrowParens>,
     quote_props: Option<QuoteProps>,
     object_wrap: Option<ObjectWrap>,
+    component_prefix: Option<Vec<String>>,
+    php_version: Option<String>,
+    no_single_quote: bool,
+    no_trailing_comma_php: bool,
+    no_php_syntax_check: bool,
+    sort_html_attributes: SortHtmlAttributes,
+    custom_html_attributes_order: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum WrapAttributes {
+    ForceExpandMultiline,
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -310,9 +346,15 @@ impl Config {
             Some(HtmlWhitespace::Strict) => WhitespaceSensitivity::Strict,
             Some(HtmlWhitespace::Ignore) => WhitespaceSensitivity::Ignore,
         };
+        let wrap_minimum = matches!(
+            self.wrap_attributes,
+            Some(WrapAttributes::ForceExpandMultiline)
+        )
+        .then(|| self.wrap_attributes_min_attrs.unwrap_or(2).max(1));
         let mut html = HtmlishFormatOptions {
             whitespace_sensitivity,
-            single_attribute_per_line: self.single_attribute_per_line,
+            single_attribute_per_line: self.single_attribute_per_line
+                || wrap_minimum.is_some_and(|minimum| minimum <= 2),
             bracket_same_line: self.bracket_same_line,
             ..HtmlishFormatOptions::default()
         };
@@ -393,6 +435,26 @@ impl Config {
         css.apply_core(core);
         json.apply_core(core);
 
+        let mut php_settings = mago_formatter::settings::FormatSettings::default();
+        php_settings.print_width = core.line_width.value().into();
+        php_settings.tab_width = core.indent_width.value().into();
+        php_settings.use_tabs = self.use_tabs;
+        php_settings.single_quote = !self.no_single_quote;
+        php_settings.trailing_comma = !self.no_trailing_comma_php;
+        php_settings.parentheses_in_new_expression = false;
+        php_settings.inline_empty_control_braces = true;
+        php_settings.inline_single_breaking_value_argument = true;
+        php_settings.array_table_style_alignment = false;
+        let php = PhpFormatter {
+            version: self
+                .php_version
+                .as_deref()
+                .map_or(Ok(mago_php_version::PHPVersion::PHP84), str::parse)
+                .map_err(|error| invalid(format!("phpVersion: {error}")))?,
+            settings: php_settings,
+            no_syntax_check: self.no_php_syntax_check,
+        };
+
         Ok(Engine {
             core,
             html,
@@ -404,6 +466,13 @@ impl Config {
                 Some(EmbeddedFormatting::Off)
             ),
             final_newline: self.insert_final_newline.unwrap_or(true),
+            attribute_order: self
+                .sort_html_attributes
+                .compile(self.custom_html_attributes_order)
+                .map_err(|error| invalid(format!("sortHtmlAttributes: {error}")))?,
+            expand_attributes_at: wrap_minimum.filter(|minimum| *minimum != 2),
+            component_prefixes: self.component_prefix.unwrap_or_else(|| vec!["x-".into()]),
+            php,
         })
     }
 }

@@ -1,6 +1,8 @@
 mod engine;
 mod format;
+mod html_attributes;
 mod paths;
+mod php;
 
 use std::env;
 use std::ffi::OsString;

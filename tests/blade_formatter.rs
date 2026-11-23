@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::Command;
 
@@ -66,8 +66,16 @@ fn assert_output(actual: &[u8], expected: &[u8], pass: &str) {
 fn check_fixture(group: &str, name: &str, options: &str) {
     let directory = Path::new(FIXTURES).join(group);
     let input_path = directory.join(format!("{name}.input.blade"));
-    let expected_path = directory.join(format!("{name}.expected.blade"));
-    let expected = fs::read(&expected_path).unwrap();
+    let oxfmt_path = directory.join(format!("{name}.oxfmt.expected.blade"));
+    let (expected_path, expected, reference) = match fs::read(&oxfmt_path) {
+        Ok(expected) => (oxfmt_path, expected, "Oxfmt reference"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let path = directory.join(format!("{name}.expected.blade"));
+            let expected = fs::read(&path).unwrap();
+            (path, expected, "upstream reference")
+        }
+        Err(error) => panic!("could not read {}: {error}", oxfmt_path.display()),
+    };
 
     let options: Value = serde_json::from_str(options).expect("parse upstream options");
     let mut config = json!({"tabWidth": 4, "printWidth": 120, "endOfLine": "lf"});
@@ -77,7 +85,22 @@ fn check_fixture(group: &str, name: &str, options: &str) {
         match option.as_str() {
             "indentSize" => config["tabWidth"] = value.clone(),
             "wrapLineLength" => config["printWidth"] = value.clone(),
-            "useTabs" => config["useTabs"] = value.clone(),
+            "useTabs"
+            | "phpVersion"
+            | "noSingleQuote"
+            | "noTrailingCommaPhp"
+            | "noPhpSyntaxCheck"
+            | "componentPrefix"
+            | "sortHtmlAttributes"
+            | "customHtmlAttributesOrder" => {
+                config[option] = value.clone();
+            }
+            "wrapAttributes" if value == "force-expand-multiline" => {
+                config[option] = value.clone();
+            }
+            "wrapAttributesMinAttrs" if options["wrapAttributes"] == "force-expand-multiline" => {
+                config[option] = value.clone();
+            }
             "endOfLine" => config["endOfLine"] = json!(value.as_str().unwrap().to_lowercase()),
             _ => unmapped.push(option.as_str()),
         }
@@ -92,9 +115,9 @@ fn check_fixture(group: &str, name: &str, options: &str) {
     if !unmapped.is_empty() {
         eprintln!("Upstream options without a bladefmt mapping: {unmapped}");
     }
-    assert_output(&actual, &expected, "formatted input");
+    assert_output(&actual, &expected, reference);
 
-    // The first pass matched the fixture byte for byte, so use that file for stdin.
+    // Feed the matched reference back through bladefmt to check idempotence.
     let second_pass = format_fixture(&expected_path, config_file.path());
     assert_output(&second_pass, &expected, "idempotence check");
     assert!(
@@ -111,7 +134,6 @@ macro_rules! fixture_cases {
             mod $group {
                 $(
                     #[test]
-                    #[ignore = "upstream formatting baseline; run explicitly"]
                     fn $case() {
                         super::check_fixture(
                             stringify!($group),

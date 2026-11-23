@@ -8,9 +8,18 @@ publish = false
 [dependencies]
 ignore = "0.4.30"
 json-strip-comments = "3"
+mago-allocator = "=1.51.0"
+mago-database = "=1.51.0"
+mago-formatter = "=1.51.0"
+mago-php-version = "=1.51.0"
+mago-syntax = "=1.51.0"
+mago-syntax-core = "=1.51.0"
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 oxc_allocator = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+oxc_ast = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+oxc_ast_visit = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_config = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter_core = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
@@ -18,7 +27,10 @@ oxc_formatter_css = { git = "https://github.com/oxc-project/oxc.git", tag = "oxf
 oxc_formatter_graphql = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter_htmlish = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_formatter_json = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+oxc_parser = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
 oxc_span = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+# Keep the boundary checks on the same parser as oxc_formatter_htmlish.
+oxc-htmlish-parser = "=0.0.5"
 
 # The external HTML, CSS and GraphQL parsers must use the same arena type
 # as the formatters. This mirrors the patch in the pinned Oxc workspace.

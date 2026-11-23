@@ -82,6 +82,77 @@ fn dispatches_embedded_typescript_and_json() {
 }
 
 #[test]
+fn custom_attribute_order_reuses_oxc_layout() {
+    let mut config = tempfile::NamedTempFile::new().unwrap();
+    let mut options: serde_json::Value =
+        serde_json::from_slice(&fs::read(CONFIG).unwrap()).unwrap();
+    options["sortHtmlAttributes"] = "custom".into();
+    options["customHtmlAttributesOrder"] = serde_json::json!(["id", "aria-.+", "class"]);
+    serde_json::to_writer(&mut config, &options).unwrap();
+    config.flush().unwrap();
+
+    let source = "<div title='Test' class='card' aria-label='Card' id='demo' data-ready></div>";
+    let ordered = "<div id='demo' aria-label='Card' class='card' title='Test' data-ready></div>";
+    let format_with_order = |source| {
+        successfully_formatted(stdin_output(
+            blade()
+                .arg("--config")
+                .arg(config.path())
+                .args(["--stdin-filepath", "view.blade.php"]),
+            source,
+        ))
+    };
+    let formatted = format_with_order(source);
+    assert_eq!(formatted, successfully_formatted(blade_output(ordered)));
+    assert_eq!(format_with_order(&formatted), formatted);
+}
+
+#[test]
+fn expands_attributes_at_the_configured_threshold_in_nested_blade_markup() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    let set_minimum = |minimum| {
+        let options = serde_json::json!({
+            "wrapAttributes": "force-expand-multiline",
+            "wrapAttributesMinAttrs": minimum,
+            "useTabs": true,
+            "endOfLine": "crlf",
+        });
+        fs::write(config.path(), options.to_string()).unwrap();
+    };
+    set_minimum(3);
+    let format = |source| {
+        successfully_formatted(stdin_output(
+            blade()
+                .arg("--config")
+                .arg(config.path())
+                .args(["--stdin-filepath", "view.blade.php"]),
+            source,
+        ))
+    };
+    let source = concat!(
+        "<main>\n@if($enabled)\n",
+        "<div id='first' role='group'></div>\n",
+        "<div id='second' role='group' data-ready></div>\n",
+        "<script>const state={active:true}</script>\n",
+        "@endif\n</main>\n",
+    );
+    let formatted = format(source);
+    assert!(formatted.contains("\r\n\t\t<div id=\"first\" role=\"group\"></div>\r\n"));
+    assert!(formatted.contains(concat!(
+        "\r\n\t\t<div\r\n",
+        "\t\t\tid=\"second\"\r\n\t\t\trole=\"group\"\r\n",
+        "\t\t\tdata-ready\r\n\t\t></div>\r\n",
+    )));
+    assert!(formatted.contains("\r\n\t\t\tconst state = { active: true };\r\n"));
+    assert_eq!(format(&formatted), formatted);
+
+    set_minimum(0);
+    let formatted = format("<main>\n@if($enabled)\n<div id='first'></div>\n@endif\n</main>");
+    assert!(formatted.contains("\r\n\t\t<div\r\n\t\t\tid=\"first\"\r\n\t\t></div>\r\n"));
+    assert_eq!(format(&formatted), formatted);
+}
+
+#[test]
 fn conditional_branches_keep_oxc_layout_at_their_nesting_depth() {
     let first = r#"<main id='dashboard' class='home'><script>const params={name:"dashboard"};</script></main>"#;
     let second = "<aside>Empty</aside>";
@@ -127,7 +198,7 @@ fn formats_a_conditional_inside_a_full_html_document() {
             "<!doctype html>\n<html lang=\"en\">\n",
             "    <head>\n        <title>Document</title>\n    </head>\n",
             "    <body>\n",
-            "        @if($someValue)\n            <p>test</p>\n",
+            "        @if ($someValue)\n            <p>test</p>\n",
             "        @else\n            <div><p>test</p></div>\n        @endif\n",
             "        <footer>after the conditional</footer>\n",
             "    </body>\n</html>\n",
@@ -137,13 +208,368 @@ fn formats_a_conditional_inside_a_full_html_document() {
 }
 
 #[test]
-fn mixed_script_component_and_cross_branch_markup_are_preserved() {
+fn nested_conditionals_match_equivalent_html_and_embedded_layout() {
+    let body = concat!(
+        "<section id='metrics' aria-label='Dashboard metrics'><span>Ready</span></section>\n",
+        "<script>const options={name:'dashboard',mode:'preview'};</script>\n",
+        "<style>.tile{color:red;padding:2px 4px}</style>\n",
+    );
+    let source = format!(
+        "<main>\n@if($enabled)\n<article>\n@unless  ($hidden)\n{body}@else\n<p>Hidden</p>\n@endunless\n</article>\n@elseif($loading)\n<p>Loading</p>\n@else\n@endif\n</main>"
+    );
+    let html = format!(
+        "<main>\n<div>\n<article>\n<div>\n{body}</div>\n<div>\n<p>Hidden</p>\n</div>\n</article>\n</div>\n<div>\n<p>Loading</p>\n</div>\n<div></div>\n</main>"
+    );
+    let baseline = successfully_formatted(blade_output(&html));
+    let expected = baseline
+        .replace(
+            "    <div>\n        <article>",
+            "    @if ($enabled)\n        <article>",
+        )
+        .replace(
+            "            <div>\n                <section",
+            "            @unless ($hidden)\n                <section",
+        )
+        .replace(
+            "            </div>\n            <div>\n",
+            "            @else\n",
+        )
+        .replace(
+            "            </div>\n        </article>",
+            "            @endunless\n        </article>",
+        )
+        .replace("    </div>\n    <div>\n", "    @elseif ($loading)\n")
+        .replace("    </div>\n    <div></div>\n", "    @else\n    @endif\n");
+    assert!(expected.contains("                <section\n"));
+    assert!(expected.contains("                    const options = {\n"));
+    assert!(expected.contains("                    .tile {\n"));
+    let output = blade_output(&source);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let formatted = successfully_formatted(output);
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_directive_indentation_and_embedded_php() {
+    let source = concat!(
+        "<section>\n@can([\"update\",'read'],$user)\n",
+        "@if($count< 3)\n{{$user->foo}}\n",
+        "@elseif($count<4)\n        {{-- More results --}}\n@endif\n",
+        "@elsecan(['delete'], $user)\n<p>Delete</p>\n@else\n<p>Read</p>\n@endcan\n</section>"
+    );
+    let expected = concat!(
+        "<section>\n    @can(['update', 'read'], $user)\n",
+        "        @if ($count < 3)\n            {{ $user->foo }}\n",
+        "        @elseif ($count < 4)\n            {{-- More results --}}\n        @endif\n",
+        "    @elsecan(['delete'], $user)\n        <p>Delete</p>\n    @else\n        <p>Read</p>\n    @endcan\n</section>\n"
+    );
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_echoes_in_text_and_attributes_without_losing_php_quotes() {
+    let source = r#"<main>
+<p title='{{ $locale["label"] }}'>Hello, {{$user->name}}.</p>
+<p>{!! render($content); !!}</p>
+</main>"#;
+    let expected = concat!(
+        "<main>\n",
+        "    <p title=\"{{ $locale['label'] }}\">Hello, {{ $user->name }}.</p>\n",
+        "    <p>{!! render($content) !!}</p>\n",
+        "</main>\n",
+    );
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn aligns_php_code_and_keeps_newlines_inside_string_literals() {
+    let source = "<main>\n@php\n$text=\"Line one\n  Line two\";\n$value=3;\n@endphp\n</main>";
+    let expected = concat!(
+        "<main>\n    @php\n",
+        "        $text = 'Line one\n  Line two';\n        $value = 3;\n",
+        "    @endphp\n</main>\n"
+    );
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_inline_leaf_directives_in_conditional_branches() {
+    let source = concat!(
+        "<main>\n@if($enabled)\n",
+        "<input type='checkbox'\n@checked(old('active',$user->active)) />\n",
+        "<button @disabled($errors->isNotEmpty() )>@lang( 'Submit your changes' )</button>\n",
+        "@endif\n</main>\n",
+    );
+    let equivalent_html = concat!(
+        "<main>\n<div>\n",
+        "<input type='checkbox' data-checked />\n",
+        "<button data-disabled------------------->Submit-your-changes---xyz</button>\n",
+        "</div>\n</main>\n",
+    );
+    let expected = successfully_formatted(blade_output(equivalent_html))
+        .replace("    <div>", "    @if ($enabled)")
+        .replace("    </div>", "    @endif")
+        .replace("data-checked", "@checked(old('active', $user->active))")
+        .replace(
+            "data-disabled-------------------",
+            "@disabled($errors->isNotEmpty())",
+        )
+        .replace("Submit-your-changes---xyz", "@lang('Submit your changes')");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_components_with_static_attributes_in_conditional_branches() {
+    let source = concat!(
+        "<x-app-layout title='Example'>\n@if($enabled)\n",
+        "<x-badge label='New'    >Badge</x-badge>\n",
+        "@endif\n</x-app-layout>\n",
+    );
+    let equivalent_html = concat!(
+        "<article title='Example'>\n<div>\n",
+        "<span label='New'    >Badge</span>\n",
+        "</div>\n</article>\n",
+    );
+    let expected = successfully_formatted(blade_output(equivalent_html))
+        .replace("article", "x-app-layout")
+        .replace("span", "x-badge")
+        .replace("    <div>", "    @if ($enabled)")
+        .replace("    </div>", "    @endif");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn expands_conditional_shorthand_at_the_surrounding_html_depth() {
+    let source = concat!(
+        "<main>\n",
+        "@if($enabled) <script>const state={mode:'active'}</script> ",
+        "@elseif($loading) {{ 'waiting @else inside an echo' }} @else <p>Closed</p> @endif\n",
+        "</main>\n",
+    );
+    let equivalent_html = concat!(
+        "<main>\n<div>\n<script>const state={mode:'active'}</script>\n</div>\n",
+        "<div>\n<!-- waiting -->\n</div>\n<div>\n<p>Closed</p>\n</div>\n</main>\n",
+    );
+    let expected = successfully_formatted(blade_output(equivalent_html))
+        .replace("    </div>\n    <div>\n", "    <div>\n")
+        .replacen("    <div>", "    @if ($enabled)", 1)
+        .replacen("    <div>", "    @elseif ($loading)", 1)
+        .replacen("    <div>", "    @else", 1)
+        .replace("    </div>", "    @endif")
+        .replace("<!-- waiting -->", "{{ 'waiting @else inside an echo' }}");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_parenthesized_php_without_opening_a_template_block() {
+    let source = "<main>\n@php( $count=1 )\n<p>{{ $count }}</p>\n</main>";
+    let expected = "<main>\n    @php($count = 1)\n    <p>{{ $count }}</p>\n</main>\n";
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_blade_script_expressions_with_oxc_at_the_surrounding_depth() {
+    let source = concat!(
+        "<main>\n@if($enabled)\n<script type='module'>\n",
+        "const settings={mode:@js( $settings -> mode )};\n",
+        "const errors=[\n@json( $errors -> all(\"display\") ),\notherErrors\n];\n",
+        "const count={{$count}};\n",
+        "</script>\n@endif\n</main>\n",
+    );
+    let equivalent_html = concat!(
+        "<main>\n<div>\n<script type='module'>\n",
+        "const settings={mode:settingsModeValue};\n",
+        "const errors=[\nformattedApplicationErrors,\notherErrors\n];\n",
+        "const count=counterValue;\n",
+        "</script>\n</div>\n</main>\n",
+    );
+    let expected = successfully_formatted(blade_output(equivalent_html))
+        .replace("    <div>", "    @if ($enabled)")
+        .replace("    </div>", "    @endif")
+        .replace("settingsModeValue", "@js($settings->mode)")
+        .replace(
+            "formattedApplicationErrors",
+            "@json($errors->all('display'))",
+        )
+        .replace("counterValue", "{{ $count }}");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn keeps_css_at_rules_in_oxc_style_layout_inside_a_blade_branch() {
+    let css = "<style>@media(max-width:40rem){.card+.card{color:red}}</style>";
+    let source = format!("<main>\n@if($enabled)\n{css}\n@endif\n</main>\n");
+    let equivalent_html = format!("<main>\n<div>\n{css}\n</div>\n</main>\n");
+    let expected = successfully_formatted(blade_output(&equivalent_html))
+        .replace("    <div>", "    @if ($enabled)")
+        .replace("    </div>", "    @endif");
+    let formatted = successfully_formatted(blade_output(&source));
+    assert!(formatted.contains("\n            @media (max-width: 40rem) {"));
+    assert!(formatted.contains("\n                .card + .card {"));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_component_bindings_at_the_surrounding_html_depth() {
+    let source = concat!(
+        "<main>\n@if($enabled)\n",
+        "<x-badge :count=\"$count+1\" :$label ::class=\"{ on: true }\" />\n",
+        "@endif\n</main>\n",
+    );
+    let equivalent_html = concat!(
+        "<main>\n<div>\n",
+        "<input data-count=\"$count + 1\" data-label data-class=\"{ on: true }\" />\n",
+        "</div>\n</main>\n",
+    );
+    let expected = successfully_formatted(blade_output(equivalent_html))
+        .replace("    <div>", "    @if ($enabled)")
+        .replace("    </div>", "    @endif")
+        .replace("<input", "<x-badge")
+        .replace("data-count", ":count")
+        .replace("data-label", ":$label")
+        .replace("data-class", "::class");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn formats_bindings_only_for_configured_component_prefixes() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        config.path(),
+        r#"{"componentPrefix":["ui:"],"endOfLine":"crlf"}"#,
+    )
+    .unwrap();
+    let format = |source| {
+        successfully_formatted(stdin_output(
+            blade()
+                .arg("--config")
+                .arg(config.path())
+                .args(["--stdin-filepath", "view.blade.php"]),
+            source,
+        ))
+    };
+    let source = concat!(
+        "<main>\n",
+        "<ui:badge :count=\"$count+1\" />\n",
+        "<other:badge :count=\"$count+1\"></other:badge>\n",
+        "</main>\n",
+    );
+    let formatted = format(source);
+    assert!(formatted.contains("<ui:badge :count=\"$count + 1\" />\r\n"));
+    assert!(formatted.contains("<other:badge :count=\"$count+1\">"));
+    assert!(!formatted.contains("</ui:badge>"));
+    assert_eq!(format(&formatted), formatted);
+}
+
+#[test]
+fn formats_around_blade_comments_and_preserves_disabled_regions() {
+    let source = concat!(
+        "<main>\n@if($enabled)\n",
+        "{{--@else\n<div>Unclosed markup in comment\n@endif--}}\n",
+        "{{-- blade-formatter-disable-next-line --}}\r\n",
+        "  <div   id='preserved'></div>\r\n",
+        "{{-- blade-formatter-disable --}}\n",
+        "                {{ $enabled}}\r\n",
+        "    <p    id='preserved'>Badge</p>\n",
+        "{{-- blade-formatter-enable --}}\n",
+        "<p    id='formatted'>Visible</p>\n",
+        "@endif\n</main>\n",
+    );
+    let expected = concat!(
+        "<main>\n    @if ($enabled)\n",
+        "        {{-- @else\n<div>Unclosed markup in comment\n@endif --}}\n",
+        "        {{-- blade-formatter-disable-next-line --}}\r\n",
+        "  <div   id='preserved'></div>\r\n",
+        "        {{-- blade-formatter-disable --}}\n",
+        "                {{ $enabled}}\r\n",
+        "    <p    id='preserved'>Badge</p>\n",
+        "        {{-- blade-formatter-enable --}}\n",
+        "        <p id=\"formatted\">Visible</p>\n",
+        "    @endif\n</main>\n",
+    );
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn preserves_front_matter_before_blade_projection() {
+    let header = "\u{feff}---\r\nexample: |\r\n    @else\r\n---\r\n\r\n";
+    let body = "<main>\n@if($enabled)\n<p>Visible</p>\n@endif\n</main>\n";
+    let expected_body = successfully_formatted(blade_output(body));
+    let formatted = successfully_formatted(blade_output(&format!("{header}{body}")));
+    assert_eq!(formatted, format!("{header}{expected_body}"));
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn keeps_consecutive_sections_nested_when_both_have_closing_directives() {
+    let source = "<main>\n@section('outer')\n@section('inner')\n<p>Body</p>\n@endsection\n@endsection\n</main>\n";
+    let expected = concat!(
+        "<main>\n    @section('outer')\n        @section('inner')\n",
+        "            <p>Body</p>\n        @endsection\n    @endsection\n</main>\n",
+    );
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn preserves_ambiguous_conditional_boundaries() {
     for source in [
-        "<script>\n  const settings = @js($settings);\n   console.log(settings);\n</script>\n",
-        "<x-badge :$count class='pill' />\n",
+        "<script>\nconst settings = '@js($settings)';\n</script>\n",
+        "<script>\n// @js($settings)\nconst settings = {};\n</script>\n",
+        "<script>\nconst @js($name) = 1;\n</script>\n",
+        "<script>\nconst data = { @js($name) };\n</script>\n",
+        "<script type='application/json'>@json($settings)</script>\n",
+        "<x-badge :$count->value class='pill' />\n",
+        "<x-badge :count />\n",
+        "<x-badge :count=\"$count\" /></x-badge>\n",
+        "<x-badge :live=\"@env('production') enabled @endenv\" />\n",
+        "<main>\n@if($enabled)\n<x-badge>\n@else\n<p>Disabled</p>\n@endif\n</x-badge>\n</main>\n",
         "@if ($enabled)\n<section>\n@else\n<article>\n@endif\n",
         "@if ($enabled)\n<div>\n@else\n<p>Empty</p>\n@endif\n",
-        "@if ($enabled)\n@if ($nested)\n<div>Nested</div>\n@endif\n@endif\n",
+        "<section>\n@if($enabled)\n</section>\n<section>\n@endif\n</section>",
+        "<ul>\n@if($enabled)\n<li>On\n@else\n<li>Off\n@endif\n</ul>",
+        "<div\n@if($enabled)\nclass='enabled'\n@endif\n></div>",
+        "<div title=\"\n@if($enabled)\nEnabled\n@endif\n\"></div>",
+        "<div title=\"\n@if($enabled) Enabled @endif\n\"></div>",
+        "<main>\n@if($enabled) <div> @else </div> @endif\n</main>",
+        "<!--\n@if($enabled)\n<p>Commented out</p>\n@endif\n-->",
+        "<pre>\n@if($enabled)\n  literal whitespace\n@endif\n</pre>",
+        "<script>\n@if($enabled)\nconsole.log('enabled');\n@endif\n</script>",
+        "<style>\n@if($enabled)\n.tile{color:red}\n@endif\n</style>",
+        "<main>\n@media(max-width: 40rem)\n<p>Possible custom directive</p>\n</main>",
+        "<main>\n@if($enabled)\n@else\n@elseif($loading)\n@endif\n</main>",
+        "<main>\n@auth\n@elseauth\n@else\n@endauth\n</main>",
+        "@if($open)\n<div>\n@endif\n<span>Content</span>\n@if($close)\n</div>\n@endif\n",
+        "@if($enabled)\n<div>\n@endif\n<span>Content</span>\n@if($enabled)\n</section>\n@endif\n",
+        "@if($enabled)\n<pre>\n@endif\n  keep  spaces\n@if($enabled)\n</pre>\n@endif\n",
+        "<main>\n@if($enabled)\n{{-- prettier-ignore --}}\n<p     id='test'>Test</p>\n@endif\n</main>",
+        "<div title=\"@checked($enabled)\"></div>",
+        "<div data-@checked($enabled)></div>",
+        "<main>\n@if($enabled)\n{{-- blade-formatter-disable-next-line --}}\n<section>\n@else\n</section>\n@endif\n</main>",
+        "<main>\n@if($enabled)\n{{-- blade-formatter-disable --}}\n@else\n{{-- blade-formatter-enable --}}\n@endif\n</main>",
     ] {
         let output = blade_output(source);
         assert!(

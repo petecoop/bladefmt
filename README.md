@@ -1,6 +1,6 @@
 # bladefmt
 
-A standalone formatter for Laravel Blade templates built on [Oxc](https://oxc.rs/). It uses Oxc to format HTML, inline scripts, and styles.
+A standalone formatter for Laravel Blade templates. It uses Oxc to format HTML, inline scripts, and styles, and Mago to format supported PHP expressions and blocks.
 
 ## Usage
 
@@ -15,3 +15,7 @@ bladefmt --stdin-filepath view.blade.php < view.blade.php
 ```
 
 `--check` lists files that would change. `--stdin-filepath` writes formatted output to stdout. Use `--config PATH` to select a formatting config.
+
+Set `phpVersion` to target a specific PHP release. The default is PHP 8.4. Set `noSingleQuote` or `noTrailingCommaPhp` to adjust PHP string quotes or trailing commas.
+
+Set `wrapAttributes` to `force-expand-multiline` to place attributes on separate lines. `wrapAttributesMinAttrs` sets the minimum number of attributes that trigger wrapping and defaults to two.
