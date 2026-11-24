@@ -277,7 +277,9 @@ fn formats_echoes_in_text_and_attributes_without_losing_php_quotes() {
 </main>"#;
     let expected = concat!(
         "<main>\n",
-        "    <p title=\"{{ $locale['label'] }}\">Hello, {{ $user->name }}.</p>\n",
+        "    <p title=\"{{ $locale['label'] }}\">\n",
+        "        Hello, {{ $user->name }}.\n",
+        "    </p>\n",
         "    <p>{!! render($content) !!}</p>\n",
         "</main>\n",
     );
@@ -535,6 +537,116 @@ fn keeps_consecutive_sections_nested_when_both_have_closing_directives() {
 }
 
 #[test]
+fn script_directive_blocks_match_oxc_layout_at_the_surrounding_depth() {
+    let source = concat!(
+        "<main><script>\n",
+        "if(ready){\n",
+        "@if($enabled)\n",
+        "show({hello:[1,2]});\n",
+        "@else\n",
+        "hide();\n",
+        "@endif\n",
+        "}\n",
+        "</script></main>\n",
+    );
+    let equivalent = concat!(
+        "<main><script>\n",
+        "if(ready){\n",
+        "{\n",
+        "show({hello:[1,2]});\n",
+        "}\n",
+        "{\n",
+        "hide();\n",
+        "}\n",
+        "}\n",
+        "</script></main>\n",
+    );
+    let expected = successfully_formatted(blade_output(equivalent));
+    let formatted = successfully_formatted(blade_output(source));
+    let projected = formatted
+        .replace("@if ($enabled)", "{")
+        .replace("            @else", "            }\n            {")
+        .replace("@endif", "}");
+    assert_eq!(projected, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn style_directive_blocks_match_oxc_layout_at_the_surrounding_depth() {
+    let source = concat!(
+        "<main><style>\n",
+        "@if($enabled)\n",
+        ".swatch{color:red;margin:0}\n",
+        "@endif\n",
+        "</style></main>\n",
+    );
+    let equivalent = source
+        .replace("@if($enabled)", "@media all {")
+        .replace("@endif", "}");
+    let expected = successfully_formatted(blade_output(&equivalent))
+        .replace("@media all {", "@if ($enabled)")
+        .replace("        }\n    </style>", "        @endif\n    </style>");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn php_delimiters_inside_strings_and_comments_stay_inside_blade_expressions() {
+    let source = concat!(
+        "<main>\n",
+        "@widget($x/* ) */,   'alpha')\n",
+        "<p>{{ '}}' .  $x }}</p>\n",
+        "{!! '!!}' .   $x !!}\n",
+        "@endwidget\n",
+        "</main>\n",
+    );
+    let formatted = successfully_formatted(blade_output(source));
+    assert!(formatted.contains("    @widget("));
+    assert!(formatted.contains("        <p>{{ '}}' . $x }}</p>"));
+    assert!(formatted.contains("        {!! '!!}' . $x !!}"));
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn balances_blade_branches_inside_one_html_start_tag() {
+    let source = concat!(
+        "<main>\n",
+        "<input id='name'\n",
+        "@if($enabled)\n",
+        "class='enabled'\n",
+        "@else\n",
+        "disabled\n",
+        "@endif\n",
+        ">\n",
+        "</main>\n",
+    );
+    let equivalent = source
+        .replace("@if($enabled)", "data-open")
+        .replace("@else", "data-else")
+        .replace("@endif", "data-close");
+    let expected = successfully_formatted(blade_output(&equivalent))
+        .replace("data-open", "@if ($enabled)")
+        .replace("data-else", "@else")
+        .replace("data-close", "@endif");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn preserves_blade_echo_whitespace_in_raw_html_bodies() {
+    let source =
+        "<main>\n@if($show)\n<textarea rows='2'>\n {{  $text }}   \n</textarea>\n@endif\n</main>\n";
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(
+        formatted,
+        "<main>\n    @if ($show)\n        <textarea rows=\"2\">\n {{  $text }}   \n</textarea>\n    @endif\n</main>\n",
+    );
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
 fn preserves_ambiguous_conditional_boundaries() {
     for source in [
         "<script>\nconst settings = '@js($settings)';\n</script>\n",
@@ -551,21 +663,24 @@ fn preserves_ambiguous_conditional_boundaries() {
         "@if ($enabled)\n<div>\n@else\n<p>Empty</p>\n@endif\n",
         "<section>\n@if($enabled)\n</section>\n<section>\n@endif\n</section>",
         "<ul>\n@if($enabled)\n<li>On\n@else\n<li>Off\n@endif\n</ul>",
-        "<div\n@if($enabled)\nclass='enabled'\n@endif\n></div>",
+        "<div\n@if($enabled)\nclass='enabled'\n></div><div\n@endif\n></div>",
         "<div title=\"\n@if($enabled)\nEnabled\n@endif\n\"></div>",
         "<div title=\"\n@if($enabled) Enabled @endif\n\"></div>",
         "<main>\n@if($enabled) <div> @else </div> @endif\n</main>",
         "<!--\n@if($enabled)\n<p>Commented out</p>\n@endif\n-->",
-        "<pre>\n@if($enabled)\n  literal whitespace\n@endif\n</pre>",
-        "<script>\n@if($enabled)\nconsole.log('enabled');\n@endif\n</script>",
-        "<style>\n@if($enabled)\n.tile{color:red}\n@endif\n</style>",
+        "<main>\n<pre>\n@if($enabled)\n  literal whitespace\n</pre>\n@endif\n</main>",
+        "<script>\nconst literal = `\n@if($enabled)\nconsole.log('enabled');\n@endif\n`;\n</script>",
+        "<script>\nconst f = () =>\n@if($enabled)\nfoo();\n@endif\n</script>",
+        "<main>\n@widget($enabled)\n<section>\n@endwidget\n</section>\n</main>",
+        "<style>\n.tile {\n@if($enabled)\ncolor: red;\n}\nother {\n@endif\ncolor: blue;\n}\n</style>",
+        "<script>\nif (ready) {\n@if($enabled)\n}\n{\n@endif\n}\n</script>",
         "<main>\n@media(max-width: 40rem)\n<p>Possible custom directive</p>\n</main>",
         "<main>\n@if($enabled)\n@else\n@elseif($loading)\n@endif\n</main>",
         "<main>\n@auth\n@elseauth\n@else\n@endauth\n</main>",
         "@if($open)\n<div>\n@endif\n<span>Content</span>\n@if($close)\n</div>\n@endif\n",
         "@if($enabled)\n<div>\n@endif\n<span>Content</span>\n@if($enabled)\n</section>\n@endif\n",
         "@if($enabled)\n<pre>\n@endif\n  keep  spaces\n@if($enabled)\n</pre>\n@endif\n",
-        "<main>\n@if($enabled)\n{{-- prettier-ignore --}}\n<p     id='test'>Test</p>\n@endif\n</main>",
+        "<main>\n@if($enabled)\n{{-- prettier-ignore --}}\n<p     id='test'>Test\n@endif\n</p></main>",
         "<div title=\"@checked($enabled)\"></div>",
         "<div data-@checked($enabled)></div>",
         "<main>\n@if($enabled)\n{{-- blade-formatter-disable-next-line --}}\n<section>\n@else\n</section>\n@endif\n</main>",

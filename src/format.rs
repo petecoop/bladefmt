@@ -1,22 +1,27 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io;
 
 use oxc_allocator::Allocator;
 use oxc_formatter_core::spec::{parse_front_matter, split_bom};
-use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
+use oxc_formatter_htmlish::{HtmlishFormatOptions, HtmlishVariant, parse_for_format};
 use oxc_htmlish_parser::ast::{Content, Namespace, NodeId, NodeKind, Root};
 
 use crate::engine::Engine;
-use crate::php::{PhpFormatter, block_end, has_multiple_arguments};
+use crate::php::{block_end, condition_end, has_multiple_arguments};
 
 mod comments;
 mod component;
+mod embedded;
 use comments::standalone_comment;
 mod inline;
 mod paired_tags;
-use component::{component_bindings, component_closers, is_component, is_variable_name};
+mod raw_markup;
+use component::{component_bindings, is_component, is_variable_name};
+use embedded::{Language, Layout};
 use inline::InlineProjection;
+pub(crate) use inline::MARKER as INLINE_MARKER;
 
 pub enum FormatResult {
     Formatted(String),
@@ -25,6 +30,20 @@ pub enum FormatResult {
 
 pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     let result = format_template(source, engine)?;
+    if matches!(result, FormatResult::Skipped(_))
+        && let Some(projection) = raw_markup::Projection::from_source(source)
+        && let FormatResult::Formatted(formatted) = format_template(&projection.source, engine)?
+        && let Some(restored) = projection.restore(&formatted)
+    {
+        return Ok(FormatResult::Formatted(restored));
+    }
+    if matches!(result, FormatResult::Skipped(_))
+        && let Some(projection) = component::SlotTags::project(source, &engine.component_prefixes)
+        && let FormatResult::Formatted(formatted) = format_template(&projection.source, engine)?
+        && let Some(restored) = projection.restore(&formatted)
+    {
+        return Ok(FormatResult::Formatted(restored));
+    }
     if matches!(result, FormatResult::Skipped(_))
         && let Some(projection) = paired_tags::project(source)
         && let FormatResult::Formatted(formatted) = format_template(&projection.source, engine)?
@@ -71,7 +90,12 @@ fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
             "unsupported or ambiguous Blade syntax",
         ));
     };
-    let formatted = match engine.format_html(&projection.html) {
+    let layout = if projection.has_self_closing_html {
+        engine.format_blade_markup(&projection.html)
+    } else {
+        engine.format_html(&projection.html)
+    };
+    let formatted = match layout {
         Ok(formatted) => formatted,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return Ok(FormatResult::Skipped(
@@ -80,14 +104,8 @@ fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
         }
         Err(error) => return Err(error),
     };
-    let restored = if projection.component_closers == 0 {
-        Some(Cow::Borrowed(formatted.as_str()))
-    } else {
-        component_closers(&formatted, &engine.component_prefixes, false)
-            .filter(|(_, count)| *count == projection.component_closers)
-            .map(|(html, _)| html)
-    };
-    match restored.and_then(|html| projection.restore(&html, &engine.php)) {
+    let formatted = component_bindings(&formatted, engine, true).unwrap_or(formatted);
+    match projection.restore(&formatted, engine) {
         Some(restored) => Ok(with_preamble(restored)),
         None => Ok(FormatResult::Skipped(
             "could not restore the original Blade syntax boundaries",
@@ -125,6 +143,7 @@ fn has_blade_syntax(source: &str) -> bool {
 const MARKER: &str = "blade-oxc-boundary";
 const END_CASE: &str = "@blade-oxc-boundary-case-end";
 const STYLE_RULE_MARKER: &str = "<!--blade-oxc-boundary-css-";
+const SCRIPT_SOURCE_MARKER: &str = "data-bladefmt-src-";
 
 enum BoundaryKind {
     Open,
@@ -138,6 +157,7 @@ struct Boundary<'a> {
     kind: BoundaryKind,
     text: BoundaryText<'a>,
     marker: String,
+    layout: Layout,
 }
 
 enum BoundaryText<'a> {
@@ -151,20 +171,31 @@ enum BoundaryText<'a> {
         last_separator: &'a str,
     },
     Directive {
+        leading: Option<&'a str>,
         prefix: Cow<'a, str>,
         name: String,
         arguments: &'a str,
+        suffix: &'a str,
     },
+    Echo(inline::Echo<'a>),
     Php {
         open: &'a str,
         code: &'a str,
         close: &'a str,
     },
+    AdjacentPhp(Vec<PhpTag<'a>>),
+}
+
+struct PhpTag<'a> {
+    gap: &'a str,
+    open: &'a str,
+    code: &'a str,
+    close: &'a str,
 }
 
 struct Chain {
     name: String,
-    ends: &'static [&'static str],
+    ends: Vec<String>,
     branch: usize,
     saw_else: bool,
 }
@@ -174,7 +205,8 @@ struct TemplateProjection<'a> {
     boundaries: Vec<Boundary<'a>>,
     inline: InlineProjection<'a>,
     style_rules: usize,
-    component_closers: usize,
+    has_self_closing_html: bool,
+    script_sources: Vec<String>,
 }
 
 impl<'a> TemplateProjection<'a> {
@@ -187,6 +219,7 @@ impl<'a> TemplateProjection<'a> {
         let php = &engine.php;
         if source.contains(MARKER)
             || source.contains(inline::MARKER)
+            || source.contains(SCRIPT_SOURCE_MARKER)
             || split_line(source.trim_start_matches('\u{feff}'))
                 .0
                 .trim()
@@ -202,11 +235,14 @@ impl<'a> TemplateProjection<'a> {
             boundaries: Vec::new(),
             inline: InlineProjection::default(),
             style_rules: 0,
-            component_closers: 0,
+            has_self_closing_html: false,
+            script_sources: Vec::new(),
         };
         let mut masked = String::with_capacity(source.len());
         let mut chains = Vec::new();
+        let custom_ends = CustomEnds::from_source(source);
         let mut pending = vec![source];
+        let mut tag = OpenTag::default();
         while let Some(mut unprocessed) = pending.pop() {
             if unprocessed.is_empty() {
                 continue;
@@ -222,12 +258,16 @@ impl<'a> TemplateProjection<'a> {
                 pending.push(END_CASE);
                 continue;
             }
-            if let Some(parts) = shorthand_parts(content, chains.last()) {
+            if !tag.inside
+                && let Some(parts) = shorthand_parts(content, chains.last(), &custom_ends)
+            {
                 pending.push(next_line);
                 pending.extend(parts.into_iter().rev());
                 continue;
             }
-            if !has_blade_syntax(line) {
+            let html_ignore = comments::is_html_ignored_directive(content);
+            if !has_blade_syntax(line) && !html_ignore {
+                tag.consume(line);
                 writeln!(masked, "{line}").unwrap();
                 writeln!(projection.html, "{line}").unwrap();
                 pending.push(next_line);
@@ -248,21 +288,57 @@ impl<'a> TemplateProjection<'a> {
                 let previous = chains.pop()?.branch;
                 unprocessed = next_line;
                 (BoundaryKind::Close { previous }, BoundaryText::Omitted)
-            } else if let Some((text, remainder)) = standalone_php(unprocessed) {
+            } else if !tag.inside
+                && let Some((tags, remainder)) = adjacent_php(unprocessed)
+            {
+                unprocessed = remainder;
+                (BoundaryKind::Literal, BoundaryText::AdjacentPhp(tags))
+            } else if !tag.inside
+                && let Some((text, remainder)) = standalone_php(unprocessed)
+            {
                 unprocessed = remainder;
                 (BoundaryKind::Literal, text)
-            } else if let Some((text, remainder)) = standalone_echo(unprocessed, php) {
+            } else if !tag.inside
+                && let Some((echo, remainder)) = standalone_echo(unprocessed)
+            {
                 unprocessed = remainder;
-                (BoundaryKind::Literal, BoundaryText::Line(Cow::Owned(text)))
-            } else if content.starts_with("{{--") {
+                (BoundaryKind::Literal, BoundaryText::Echo(echo))
+            } else if !tag.inside
+                && let Some((raw, remainder)) = standalone_verbatim(unprocessed)
+            {
+                unprocessed = remainder;
+                (
+                    BoundaryKind::Literal,
+                    BoundaryText::Line(Cow::Borrowed(raw)),
+                )
+            } else if !tag.inside
+                && ((content.starts_with("@@") && escaped_directive(content))
+                    || opaque_inline_directive(content))
+            {
+                unprocessed = next_line;
+                (
+                    BoundaryKind::Literal,
+                    BoundaryText::Line(Cow::Borrowed(content)),
+                )
+            } else if !tag.inside && (content.starts_with("{{--") || html_ignore) {
                 let (text, remaining) = standalone_comment(unprocessed, php)?;
                 unprocessed = remaining;
                 (BoundaryKind::Literal, text)
-            } else if content.starts_with('@') && !inline::starts_inline_directive(content) {
+            } else if !tag.inside
+                && content.starts_with('@')
+                && (!inline::starts_inline_directive(content)
+                    || leading_directive(content).is_some())
+            {
                 let (content, remainder) =
                     multiline_directive(unprocessed).unwrap_or((content, next_line));
                 unprocessed = remainder;
-                let (name, arguments) = split_directive(content)?;
+                let (leading, content) = leading_directive(content)
+                    .map_or((None, content), |(leading, rest)| (Some(leading), rest));
+                let (head, suffix) = inline_section_text(content).unwrap_or((
+                    closing_directive_with_text(content, chains.last()).unwrap_or(content),
+                    "",
+                ));
+                let (name, arguments) = split_directive(head)?;
                 let keyword = name.to_ascii_lowercase();
                 let section_declaration = adjacent_sections_are_declarations
                     && keyword == "section"
@@ -283,7 +359,7 @@ impl<'a> TemplateProjection<'a> {
                     let switch = chain.branch;
                     chains.push(Chain {
                         name: "case".into(),
-                        ends: &["break"],
+                        ends: vec!["break".into()],
                         branch: index,
                         saw_else: false,
                     });
@@ -293,11 +369,17 @@ impl<'a> TemplateProjection<'a> {
                     && chains.last().is_some_and(|chain| chain.name == "case")
                 {
                     let previous = chains.pop()?.branch;
-                    add_blank_line = starts_case_label(unprocessed.trim_start());
+                    add_blank_line =
+                        starts_case_label(following(unprocessed, &pending).trim_start());
                     BoundaryKind::Close { previous }
                 } else if is_leaf(&keyword, arguments) || section_declaration {
                     BoundaryKind::Literal
-                } else if let Some((ends, optional)) = block_opener(&keyword, arguments) {
+                } else if let Some((ends, optional)) = block_opener(&keyword, arguments)
+                    .map(|(ends, optional)| {
+                        (ends.iter().map(|end| (*end).into()).collect(), optional)
+                    })
+                    .or_else(|| custom_ends.opener(&keyword).map(|end| (vec![end], true)))
+                {
                     if !(optional && arguments.is_empty() || is_condition(arguments)) {
                         return None;
                     }
@@ -309,45 +391,49 @@ impl<'a> TemplateProjection<'a> {
                     });
                     BoundaryKind::Open
                 } else {
-                    let chain = chains.last_mut()?;
-                    let previous = chain.branch;
-                    if chain.ends.contains(&keyword.as_str()) && arguments.is_empty() {
-                        let next = unprocessed.trim_start();
-                        add_blank_line = keyword == "endswitch"
-                            && next.starts_with('<')
-                            && !next.starts_with("</");
+                    if let Some(chain) = chains.last_mut()
+                        && chain.ends.contains(&keyword)
+                        && arguments.is_empty()
+                    {
+                        let previous = chain.branch;
                         chains.pop();
                         BoundaryKind::Close { previous }
-                    } else if !chain.saw_else && is_alternate(&chain.name, &keyword, arguments) {
+                    } else if let Some(chain) = chains.last_mut()
+                        && !chain.saw_else
+                        && is_alternate(&chain.name, &keyword, arguments)
+                    {
+                        let previous = chain.branch;
                         chain.branch = index;
                         chain.saw_else = arguments.is_empty();
                         BoundaryKind::Switch { previous }
+                    } else if is_custom_leaf(&keyword, arguments) {
+                        BoundaryKind::Literal
                     } else {
                         return None;
                     }
                 };
-                let prefix = if matches!(
-                    keyword.as_str(),
-                    "if" | "unless" | "elseif" | "for" | "foreach" | "while"
-                ) {
+                let prefix = if space_before_arguments(&keyword) {
                     Cow::Owned(format!("@{name} "))
-                } else if content[..content.len() - arguments.len()].contains(['\r', '\n']) {
+                } else if head[..head.len() - arguments.len()].contains(['\r', '\n']) {
                     Cow::Owned(format!("@{name}"))
                 } else {
-                    Cow::Borrowed(&content[..content.len() - arguments.len()])
+                    Cow::Borrowed(&head[..head.len() - arguments.len()])
                 };
                 let text = if arguments.is_empty() {
                     BoundaryText::Line(Cow::Borrowed(content))
                 } else {
                     BoundaryText::Directive {
+                        leading,
                         prefix,
                         name: keyword,
                         arguments,
+                        suffix,
                     }
                 };
                 (kind, text)
             } else {
                 let (html, remaining) = projection.inline.project_line(unprocessed, php)?;
+                tag.consume(&html);
                 writeln!(masked, "{html}").unwrap();
                 writeln!(projection.html, "{html}").unwrap();
                 pending.push(remaining);
@@ -356,44 +442,25 @@ impl<'a> TemplateProjection<'a> {
 
             let marker = format!("<!--{MARKER}-{index}-->");
             writeln!(masked, "{marker}").unwrap();
-            match kind {
-                BoundaryKind::Open | BoundaryKind::OpenCase { .. } => {
-                    writeln!(projection.html, "<div>\n{marker}").unwrap()
-                }
-                BoundaryKind::Switch { previous } => {
-                    writeln!(
-                        projection.html,
-                        "<!--{MARKER}-end-{previous}-->\n</div>\n<div>\n{marker}"
-                    )
-                    .unwrap();
-                }
-                BoundaryKind::Close { .. } => {
-                    writeln!(projection.html, "{marker}\n</div>").unwrap();
-                }
-                BoundaryKind::Literal => writeln!(projection.html, "{marker}").unwrap(),
-            }
-            if add_blank_line && !split_line(unprocessed).0.trim().is_empty() {
+            let boundary = Boundary {
+                kind,
+                text,
+                marker,
+                layout: Layout::Markup,
+            };
+            writeln!(projection.html, "{}", boundary.project()).unwrap();
+            if add_blank_line
+                && !split_line(following(unprocessed, &pending))
+                    .0
+                    .trim()
+                    .is_empty()
+            {
                 projection.html.push('\n');
             }
-            projection.boundaries.push(Boundary { kind, text, marker });
+            projection.boundaries.push(boundary);
             pending.push(unprocessed);
         }
 
-        let masked = if component {
-            let prefixes = &engine.component_prefixes;
-            let (masked, count) = component_closers(&masked, prefixes, true)?;
-            if count > 0 {
-                let (html, projected_count) = component_closers(&projection.html, prefixes, true)?;
-                if count != projected_count {
-                    return None;
-                }
-                projection.html = html.into_owned();
-                projection.component_closers = count;
-            }
-            masked
-        } else {
-            Cow::Borrowed(masked.as_str())
-        };
         if (projection.boundaries.is_empty()
             && projection.inline.is_empty()
             && projection.style_rules == 0
@@ -403,16 +470,25 @@ impl<'a> TemplateProjection<'a> {
         {
             return None;
         }
-        if component && let Some(html) = component_bindings(&projection.html, engine) {
+        if let Some(html) = projection.inline.separate_attribute_names(&projection.html) {
+            projection.html = html;
+        }
+        if let Some(html) = component_bindings(&projection.html, engine, false) {
             projection.html = html;
         }
         Some(projection)
     }
 
-    fn has_supported_contexts(&self, masked: &str, prefixes: &[String]) -> bool {
+    fn has_supported_contexts(&mut self, masked: &str, prefixes: &[String]) -> bool {
         let allocator = Allocator::default();
-        let Ok(parsed) = parse_for_format(&allocator, masked, &HtmlishFormatOptions::default())
-        else {
+        let Ok(parsed) = parse_for_format(
+            &allocator,
+            masked,
+            &HtmlishFormatOptions {
+                variant: HtmlishVariant::Xhtml,
+                ..HtmlishFormatOptions::default()
+            },
+        ) else {
             return false;
         };
         // Every sentinel must be a whole HTML comment in normal markup. In
@@ -420,18 +496,81 @@ impl<'a> TemplateProjection<'a> {
         // will not be a comment node of its own.
         let mut parents = Vec::with_capacity(self.boundaries.len());
         let mut style_rules = 0;
+        let mut scripts = Vec::new();
+        let mut replacements = Vec::new();
         for node in &parsed.root.nodes {
-            if matches!(node.kind, NodeKind::Text(_))
+            if let NodeKind::Element(element) = &node.kind
+                && element.namespace == Namespace::Html
+                && element.self_closing
+                && !element.void
+            {
+                self.has_self_closing_html = true;
+            }
+            if let NodeKind::Text(_) = node.kind
                 && let Some(parent) = node.parent
                 && let NodeKind::Element(element) = &parsed.root[parent].kind
                 && element.namespace == Namespace::Html
-                && element.key == "style"
             {
-                style_rules += node
-                    .span
-                    .slice(parsed.source)
-                    .matches(STYLE_RULE_MARKER)
-                    .count();
+                let text = node.span.slice(parsed.source);
+                if element.key == "style" {
+                    style_rules += text.matches(STYLE_RULE_MARKER).count();
+                }
+                if text.matches(MARKER).count() > text.matches(STYLE_RULE_MARKER).count()
+                    && matches!(element.key, "script" | "style")
+                {
+                    let language = if element.key == "script" {
+                        inline::script_type(element, parsed.source, true).map(Language::Script)
+                    } else {
+                        embedded::style_variant(element, parsed.source).map(Language::Style)
+                    };
+                    let Some(language) = language else {
+                        return false;
+                    };
+                    let first = self
+                        .boundaries
+                        .get(parents.len())
+                        .map(|boundary| boundary.marker.clone());
+                    let first_replacement = replacements.len();
+                    let Some(body) = embedded::project(
+                        text,
+                        language,
+                        &mut self.boundaries,
+                        &mut parents,
+                        parent,
+                        &mut replacements,
+                    ) else {
+                        return false;
+                    };
+                    if matches!(language, Language::Script(_)) {
+                        if let Some(attribute) = element.attributes.iter().find(|attribute| {
+                            attribute.value.is_some()
+                                && attribute
+                                    .name
+                                    .slice(parsed.source)
+                                    .eq_ignore_ascii_case("src")
+                        }) {
+                            let Some((prefix, _)) =
+                                first.as_deref().and_then(|marker| text.split_once(marker))
+                            else {
+                                return false;
+                            };
+                            let tag = element.start_tag.slice(parsed.source);
+                            let name = attribute.name.slice(parsed.source);
+                            let start = (attribute.name.start - element.start_tag.start) as usize;
+                            let mut temporary = tag.to_owned();
+                            let id = self.script_sources.len();
+                            temporary.replace_range(
+                                start..start + name.len(),
+                                &format!("{SCRIPT_SOURCE_MARKER}{id}"),
+                            );
+                            let (before, after) = &mut replacements[first_replacement];
+                            *before = format!("{tag}{prefix}{before}");
+                            *after = format!("{temporary}{prefix}{after}");
+                            self.script_sources.push(name.to_owned());
+                        }
+                        scripts.push((parent, body));
+                    }
+                }
             }
             if let NodeKind::Element(element) = &node.kind
                 && is_component(element.name.slice(parsed.source), prefixes)
@@ -454,7 +593,7 @@ impl<'a> TemplateProjection<'a> {
             if !comment.contains(MARKER) {
                 continue;
             }
-            let Some(boundary) = self.boundaries.get(parents.len()) else {
+            let Some(boundary) = self.boundaries.get_mut(parents.len()) else {
                 return false;
             };
             let Some(parent) = node.parent else {
@@ -463,34 +602,48 @@ impl<'a> TemplateProjection<'a> {
             if comment != boundary.marker {
                 return false;
             }
-            if !normal_html_context(
-                parsed.root,
-                parent,
-                matches!(boundary.kind, BoundaryKind::Literal),
-            ) {
+            if !normal_html_context(parsed.root, parent, true) {
                 return false;
             }
 
-            // An opening directive and its next boundary must be siblings.
-            // This also detects crossings accepted via HTML's optional end tags.
-            let related = match boundary.kind {
-                BoundaryKind::Switch { previous } | BoundaryKind::Close { previous } => {
-                    Some(previous)
-                }
-                BoundaryKind::OpenCase { switch } => Some(switch),
-                _ => None,
-            };
-            if related.is_some_and(|index| parents[index] != parent) {
+            if !record_parent(boundary, &mut parents, parent) {
                 return false;
             }
-            parents.push(parent);
+            if !matches!(boundary.kind, BoundaryKind::Literal)
+                && !normal_html_context(parsed.root, parent, false)
+            {
+                let markup = boundary.project();
+                boundary.layout = Layout::Phrasing;
+                replacements.push((markup, boundary.project()));
+            }
         }
-        parents.len() == self.boundaries.len()
-            && style_rules == self.style_rules
-            && self.inline.validate(parsed.root, parsed.source, prefixes)
+        if parents.len() != self.boundaries.len()
+            || style_rules != self.style_rules
+            || !self
+                .inline
+                .validate(parsed.root, parsed.source, prefixes, &scripts)
+        {
+            return false;
+        }
+        if !replacements.is_empty() {
+            let mut html = String::with_capacity(self.html.len());
+            let mut remaining = self.html.as_str();
+            for (markup, script) in replacements {
+                let Some((before, after)) = remaining.split_once(&markup) else {
+                    return false;
+                };
+                html.push_str(before);
+                html.push_str(&script);
+                remaining = after;
+            }
+            html.push_str(remaining);
+            self.html = html;
+        }
+        true
     }
 
-    fn restore(&self, html: &str, php: &PhpFormatter) -> Option<String> {
+    fn restore(&self, html: &str, engine: &Engine) -> Option<String> {
+        let php = &engine.php;
         let newline = if html.contains("\r\n") {
             "\r\n"
         } else if html.contains('\r') {
@@ -504,13 +657,17 @@ impl<'a> TemplateProjection<'a> {
         let mut wrappers = Vec::new();
 
         for boundary in &self.boundaries {
+            let (open_wrapper, _) = boundary.layout.wrapper();
             let preceding_indent = if let BoundaryKind::Switch { previous } = boundary.kind {
-                let marker = format!("<!--{MARKER}-end-{previous}-->");
+                let marker = end_marker(previous);
+                let marker = boundary.layout_marker(&marker);
                 let (body_indent, _) =
-                    copy_to_marker(&mut lines, &marker, false, newline, &mut blade)?;
+                    copy_to_marker(&mut lines, &marker, None, true, newline, &mut blade)?;
                 let (indent, expected_body_indent) = wrappers.pop()?;
                 if body_indent != expected_body_indent
-                    || take_line(&mut lines)?.strip_prefix(indent) != Some("</div>")
+                    || !boundary
+                        .layout
+                        .closes(take_line(&mut lines)?.strip_prefix(indent)?)
                 {
                     return None;
                 }
@@ -523,8 +680,14 @@ impl<'a> TemplateProjection<'a> {
                 boundary.kind,
                 BoundaryKind::Open | BoundaryKind::OpenCase { .. } | BoundaryKind::Switch { .. }
             );
-            let (marker_indent, wrapper_indent) =
-                copy_to_marker(&mut lines, &boundary.marker, opens, newline, &mut blade)?;
+            let (marker_indent, wrapper_indent) = copy_to_marker(
+                &mut lines,
+                &boundary.layout_marker(&boundary.marker),
+                opens.then_some(open_wrapper),
+                matches!(boundary.kind, BoundaryKind::Close { .. }),
+                newline,
+                &mut blade,
+            )?;
             let indent = match boundary.kind {
                 BoundaryKind::Open
                 | BoundaryKind::OpenCase { .. }
@@ -541,7 +704,9 @@ impl<'a> TemplateProjection<'a> {
                 BoundaryKind::Close { .. } => {
                     let (indent, body_indent) = wrappers.pop()?;
                     if marker_indent != body_indent
-                        || take_line(&mut lines)?.strip_prefix(indent) != Some("</div>")
+                        || !boundary
+                            .layout
+                            .closes(take_line(&mut lines)?.strip_prefix(indent)?)
                     {
                         return None;
                     }
@@ -575,28 +740,90 @@ impl<'a> TemplateProjection<'a> {
                     }
                 }
                 BoundaryText::Directive {
+                    leading,
                     prefix,
                     name,
                     arguments,
+                    suffix,
                 } => {
+                    if let Some(leading) = leading {
+                        let (name, arguments, _) = directive_head(leading)?;
+                        let prefix = &leading[..leading.len() - arguments.len()];
+                        let formatted = php.arguments(&name, arguments, indent, newline)?;
+                        if formatted.contains(newline) {
+                            return None;
+                        }
+                        blade.push_str(prefix);
+                        blade.push_str(&formatted);
+                        blade.push(' ');
+                    }
                     blade.push_str(prefix);
                     match php.arguments(name, arguments, indent, newline) {
                         Some(formatted) => blade.push_str(&formatted),
-                        None if arguments.contains(['\r', '\n']) => return None,
+                        None if !php.no_syntax_check && arguments.contains(['\r', '\n']) => {
+                            return None;
+                        }
                         None => blade.push_str(arguments),
                     }
+                    blade.push_str(suffix);
                 }
                 BoundaryText::Php { open, code, close } => {
+                    let depth = php.depth(indent) + usize::from(open.starts_with('@'));
+                    let body = if code.trim().is_empty() {
+                        Some(String::new())
+                    } else {
+                        php.block(code, depth, newline)
+                    };
+                    if !code.contains(['\r', '\n'])
+                        && body.as_deref().is_none_or(|body| !body.contains(newline))
+                    {
+                        blade.push_str(open);
+                        blade.push_str(code);
+                        blade.push_str(close);
+                        blade.push_str(newline);
+                        continue;
+                    }
                     blade.push_str(open);
                     blade.push_str(newline);
-                    let depth = php.depth(indent) + usize::from(open.starts_with('@'));
-                    if !code.trim().is_empty() {
-                        let body = php.block(code, depth, newline)?;
+                    let body = body?;
+                    if !body.is_empty() {
                         blade.push_str(&body);
                         blade.push_str(newline);
                     }
                     blade.push_str(indent);
                     blade.push_str(close);
+                }
+                BoundaryText::Echo(echo) => {
+                    blade.push_str(&echo.format(engine, indent, newline)?);
+                }
+                BoundaryText::AdjacentPhp(tags) => {
+                    for tag in tags {
+                        blade.push_str(tag.gap);
+                        blade.push_str(tag.open);
+                        let multiline = tag.code.contains(['\r', '\n']);
+                        if multiline {
+                            let body = php.block(tag.code, php.depth(indent), newline)?;
+                            blade.push_str(newline);
+                            if !body.is_empty() {
+                                blade.push_str(&body);
+                                blade.push_str(newline);
+                            }
+                            blade.push_str(indent);
+                        } else if let Some(body) = php
+                            .block(tag.code, 0, newline)
+                            .or_else(|| php.block(&format!("{};", tag.code), 0, newline))
+                            && !body.contains(newline)
+                        {
+                            blade.push(' ');
+                            blade.push_str(&body);
+                            if !body.is_empty() {
+                                blade.push(' ');
+                            }
+                        } else {
+                            blade.push_str(tag.code);
+                        }
+                        blade.push_str(tag.close);
+                    }
                 }
             }
             blade.push_str(last_separator);
@@ -608,8 +835,61 @@ impl<'a> TemplateProjection<'a> {
             let ending = if blade.ends_with("\r\n") { 2 } else { 1 };
             blade.truncate(blade.len() - ending);
         }
-        self.inline.restore(&blade, php, newline)
+        for (index, name) in self.script_sources.iter().enumerate() {
+            let marker = format!("{SCRIPT_SOURCE_MARKER}{index}=\"");
+            let mut matches = blade.match_indices(&marker);
+            let (start, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            blade.replace_range(start..start + marker.len() - 2, name);
+        }
+        self.inline.restore(&blade, engine, newline)
     }
+}
+
+fn end_marker(previous: usize) -> String {
+    format!("<!--{MARKER}-end-{previous}-->")
+}
+
+impl Boundary<'_> {
+    fn layout_marker<'a>(&self, marker: &'a str) -> Cow<'a, str> {
+        match self.layout {
+            Layout::Markup | Layout::Phrasing => Cow::Borrowed(marker),
+            Layout::Script | Layout::ScriptArray | Layout::Style => {
+                Cow::Owned(embedded::comment(marker))
+            }
+        }
+    }
+
+    fn project(&self) -> String {
+        let (open, close) = self.layout.wrapper();
+        let marker = self.layout_marker(&self.marker);
+        match self.kind {
+            BoundaryKind::Open | BoundaryKind::OpenCase { .. } => format!("{open}\n{marker}"),
+            BoundaryKind::Switch { previous } => {
+                let end = end_marker(previous);
+                let end = self.layout_marker(&end);
+                format!("{end}\n{close}\n{open}\n{marker}")
+            }
+            BoundaryKind::Close { .. } => format!("{marker}\n{close}"),
+            BoundaryKind::Literal => marker.into_owned(),
+        }
+    }
+}
+
+fn record_parent(boundary: &Boundary<'_>, parents: &mut Vec<NodeId>, parent: NodeId) -> bool {
+    // Branches must share a parent. This detects crossings accepted via HTML's optional end tags.
+    let related = match boundary.kind {
+        BoundaryKind::Switch { previous } | BoundaryKind::Close { previous } => Some(previous),
+        BoundaryKind::OpenCase { switch } => Some(switch),
+        _ => None,
+    };
+    if related.is_some_and(|index| parents.get(index) != Some(&parent)) {
+        return false;
+    }
+    parents.push(parent);
+    true
 }
 
 // Mark only known at-rule names for the HTML context check. Oxc receives the
@@ -660,7 +940,7 @@ fn mask_style_rules(line: &str) -> Option<(String, usize)> {
             return None;
         }
         masked.push_str(before);
-        write!(masked, "{STYLE_RULE_MARKER}{count}-->").unwrap();
+        write!(masked, "{STYLE_RULE_MARKER}{}-->", &rule[..name_len]).unwrap();
         copied = offset + name_len + 1;
         count += 1;
     }
@@ -672,7 +952,11 @@ fn mask_style_rules(line: &str) -> Option<(String, usize)> {
     Some((masked, count))
 }
 
-fn normal_html_context(root: &Root<'_>, mut ancestor: NodeId, allow_paragraph: bool) -> bool {
+pub(crate) fn normal_html_context(
+    root: &Root<'_>,
+    mut ancestor: NodeId,
+    allow_paragraph: bool,
+) -> bool {
     while ancestor != NodeId::DOCUMENT {
         let node = &root[ancestor];
         let NodeKind::Element(element) = &node.kind else {
@@ -713,6 +997,19 @@ fn split_line(source: &str) -> (&str, &str) {
     (&source[..end], &source[end + separator..])
 }
 
+fn following<'a>(remainder: &'a str, pending: &[&'a str]) -> &'a str {
+    if remainder.is_empty() {
+        pending
+            .iter()
+            .rev()
+            .copied()
+            .find(|part| !part.is_empty())
+            .unwrap_or("")
+    } else {
+        remainder
+    }
+}
+
 fn standalone_php(source: &str) -> Option<(BoundaryText<'_>, &str)> {
     let source = source.trim_start_matches([' ', '\t']);
     let (open_len, close_len, directive) = if source
@@ -738,10 +1035,41 @@ fn standalone_php(source: &str) -> Option<(BoundaryText<'_>, &str)> {
     let (code, close) = body.split_at(end);
     let (close, tail) = close.split_at(close_len);
     let (trailing, remaining) = split_line(tail);
-    if !trailing.trim().is_empty() || (!directive && !body[..end].contains(['\r', '\n'])) {
+    if !trailing.trim().is_empty() {
         return None;
     }
+    if !directive && !code.contains(['\r', '\n']) {
+        let raw = &source[..open.len() + code.len() + close.len()];
+        return Some((BoundaryText::Line(Cow::Borrowed(raw)), remaining));
+    }
     Some((BoundaryText::Php { open, code, close }, remaining))
+}
+
+fn adjacent_php(source: &str) -> Option<(Vec<PhpTag<'_>>, &str)> {
+    let source = source.trim_start_matches([' ', '\t']);
+    let mut remaining = source;
+    let mut tags = Vec::new();
+    loop {
+        let tag = remaining.trim_start_matches([' ', '\t']);
+        if !tag
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|open| open.eq_ignore_ascii_case(b"<?php"))
+            || !tag[5..].starts_with(char::is_whitespace)
+        {
+            break;
+        }
+        let close = 5 + block_end(&tag[5..], false)?;
+        tags.push(PhpTag {
+            gap: &remaining[..remaining.len() - tag.len()],
+            open: &tag[..5],
+            code: &tag[5..close],
+            close: &tag[close..close + 2],
+        });
+        remaining = &tag[close + 2..];
+    }
+    let (trailing, next) = split_line(remaining);
+    (tags.len() > 1 && trailing.trim().is_empty()).then_some((tags, next))
 }
 
 fn multiline_directive(source: &str) -> Option<(&str, &str)> {
@@ -766,20 +1094,30 @@ fn take_line<'a>(lines: &mut &[&'a str]) -> Option<&'a str> {
 fn copy_to_marker<'a>(
     lines: &mut &[&'a str],
     marker: &str,
-    opens: bool,
+    wrapper_open: Option<&str>,
+    trim_trailing_blank: bool,
     newline: &str,
     output: &mut String,
 ) -> Option<(&'a str, Option<&'a str>)> {
     let index = lines
         .iter()
         .position(|line| line.trim_start_matches([' ', '\t']) == marker)?;
-    let before = index.checked_sub(usize::from(opens))?;
-    for line in &lines[..before] {
+    let before = index.checked_sub(usize::from(wrapper_open.is_some()))?;
+    let prefix = &lines[..before];
+    let length = if trim_trailing_blank {
+        prefix
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .map_or(0, |index| index + 1)
+    } else {
+        prefix.len()
+    };
+    for line in &prefix[..length] {
         append_html_line(output, line, newline)?;
     }
     let indent = lines[index].strip_suffix(marker)?;
-    let wrapper_indent = if opens {
-        Some(lines[before].strip_suffix("<div>")?)
+    let wrapper_indent = if let Some(open) = wrapper_open {
+        Some(lines[before].strip_suffix(open)?)
     } else {
         None
     };
@@ -802,90 +1140,224 @@ fn is_deeper_indent(child: &str, parent: &str) -> bool {
     })
 }
 
-fn standalone_echo<'a>(source: &'a str, php: &PhpFormatter) -> Option<(String, &'a str)> {
+fn standalone_echo(source: &str) -> Option<(inline::Echo<'_>, &str)> {
     let source = source.trim_start_matches([' ', '\t']);
-    let (open, code, close, end) = inline::echo(source)?;
+    let (echo, end) = inline::Echo::parse(source)?;
     let (trailing, remainder) = split_line(&source[end..]);
     if !trailing.trim().is_empty() {
         return None;
     }
-    Some((inline::format_echo(open, code, close, php)?, remainder))
+    Some((echo, remainder))
+}
+
+fn standalone_verbatim(source: &str) -> Option<(&str, &str)> {
+    let source = source.trim_start_matches([' ', '\t']);
+    let (name, _, _) = directive_head(source)?;
+    if name != "verbatim" {
+        return None;
+    }
+    let (_, mut rest) = split_line(source);
+    while !rest.is_empty() {
+        let (line, remaining) = split_line(rest);
+        if line.trim().eq_ignore_ascii_case("@endverbatim") {
+            let start = source.len() - rest.len();
+            let end = start + line.trim_end().len();
+            if !comments::independent_markup(
+                &source["@verbatim".len()..start],
+                &InlineProjection::default(),
+            ) {
+                return None;
+            }
+            return Some((&source[..end], remaining));
+        }
+        if line.to_ascii_lowercase().contains("@endverbatim") {
+            return None;
+        }
+        rest = remaining;
+    }
+    None
 }
 
 fn split_directive(line: &str) -> Option<(&str, &str)> {
     let directive = line.strip_prefix('@')?;
+    if !directive
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+    {
+        return None;
+    }
     let end = directive
-        .find(|c: char| !c.is_ascii_alphabetic())
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .unwrap_or(directive.len());
     Some((&directive[..end], directive[end..].trim_start()))
 }
 
-// Promote a block opener or an active branch at the start of a line. The
-// projected comments must still be siblings in the HTML tree.
-fn shorthand_parts<'a>(line: &'a str, active: Option<&Chain>) -> Option<Vec<&'a str>> {
-    let (name, arguments, end) = directive_head(line)?;
-    let body = &line[end..];
-    if body.trim().is_empty() || is_leaf(&name, arguments) {
+// Split one recognized boundary at a time so nested shorthand is handled by
+// the same stack as standalone directives. HTML parsing still checks that the
+// resulting boundaries occupy complete nodes with the same parent.
+fn shorthand_parts<'a>(
+    line: &'a str,
+    active: Option<&Chain>,
+    custom_ends: &CustomEnds,
+) -> Option<Vec<&'a str>> {
+    if line.starts_with("<?")
+        || inline_section_text(line).is_some()
+        || closing_directive_with_text(line, active).is_some()
+        || opaque_inline_directive(line)
+        || split_directive(line).is_some_and(|(name, _)| {
+            name.eq_ignore_ascii_case("php") || name.eq_ignore_ascii_case("verbatim")
+        })
+    {
         return None;
     }
-    let (opener, ends) = if let Some((ends, optional)) = block_opener(&name, arguments)
-        && (optional || !arguments.is_empty())
-    {
-        (name.as_str(), ends)
-    } else {
-        let chain = active?;
-        if !is_alternate(&chain.name, &name, arguments)
-            && !is_switch_shorthand(&chain.name, &name, arguments)
-        {
-            return None;
-        }
-        (chain.name.as_str(), chain.ends)
-    };
-
-    let mut parts = vec![&line[..end]];
-    let mut rest = body;
     let mut cursor = 0;
-    while let Some(offset) = rest[cursor..].find(['@', '{']) {
+    let leading = leading_directive(line);
+    while let Some(offset) = line[cursor..].find(['@', '{', '<']) {
         let offset = cursor + offset;
-        let token = &rest[offset..];
+        let token = &line[offset..];
         if let Some(comment) = token.strip_prefix("{{--") {
-            let close = "--}}";
-            let after = &comment[comment.find(close)? + close.len()..];
-            cursor = offset + token.len() - after.len();
+            cursor = offset + 8 + comment.find("--}}")?;
             continue;
         }
-        if let Some((_, _, _, len)) = inline::echo(token) {
+        if let Some((_, len)) = inline::Echo::parse(token) {
             cursor = offset + len;
             continue;
         }
-        cursor = offset + 1;
-        if rest[..offset].ends_with('@') {
+        if let Some(end) = inline::raw_php_end(token) {
+            cursor = offset + end;
             continue;
         }
-        let Some((keyword, arguments, end)) = directive_head(token) else {
+        if let Some(end) = inline::blade_php_end(token) {
+            cursor = offset + end;
+            continue;
+        }
+        if token.starts_with('<')
+            && let Some(end) = markup_end(token)
+        {
+            cursor = offset + end;
+            continue;
+        }
+        cursor = offset + 1;
+        if !token.starts_with('@') || line[..offset].ends_with('@') {
+            continue;
+        }
+        let Some((name, arguments, end)) = directive_head(token) else {
             continue;
         };
         cursor = offset + end;
-        if (ends.contains(&keyword.as_str()) && arguments.is_empty())
-            || is_alternate(opener, &keyword, arguments)
-            || is_switch_shorthand(opener, &keyword, arguments)
-        {
-            parts.push(&rest[..offset]);
-            parts.push(&token[..end]);
-            rest = &token[end..];
-            cursor = 0;
+        let active_boundary = active.is_some_and(|chain| {
+            (arguments.is_empty() && chain.ends.contains(&name))
+                || is_alternate(&chain.name, &name, arguments)
+                || is_switch_shorthand(&chain.name, &name, arguments)
+        });
+        let opens = !is_leaf(&name, arguments)
+            && (block_opener(&name, arguments)
+                .is_some_and(|(_, optional)| optional || !arguments.is_empty())
+                || custom_ends.opener(&name).is_some());
+        if opens || active_boundary {
+            let after = &token[end..];
+            if leading.is_some_and(|(_, rest)| rest.len() == token.len()) {
+                return (!after.trim().is_empty()).then(|| vec![&line[..offset + end], after]);
+            }
+            let before = &line[..offset];
+            if before.trim().is_empty() && after.trim().is_empty() {
+                return None;
+            }
+            return Some(
+                [before, &token[..end], after]
+                    .into_iter()
+                    .filter(|part| !part.trim().is_empty())
+                    .collect(),
+            );
         }
     }
-    parts.push(rest);
-    parts.retain(|part| !part.trim().is_empty());
-    Some(parts)
+    None
+}
+
+fn markup_end(source: &str) -> Option<usize> {
+    if let Some(comment) = source.strip_prefix("<!--") {
+        return Some(7 + comment.find("-->")?);
+    }
+    let tag = source[1..].strip_prefix('/').unwrap_or(&source[1..]);
+    if !tag.as_bytes().first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut offset = source.len() - tag.len();
+    let mut quote = None;
+    while let Some(character) = source[offset..].chars().next() {
+        if let Some((_, len)) = inline::Echo::parse(&source[offset..]) {
+            offset += len;
+            continue;
+        }
+        if let Some((_, _, len)) = directive_head(&source[offset..]) {
+            offset += len;
+            continue;
+        }
+        offset += character.len_utf8();
+        match quote {
+            Some(delimiter) if character == delimiter => quote = None,
+            None if matches!(character, '\'' | '"') => quote = Some(character),
+            None if character == '>' => return Some(offset),
+            _ => {}
+        }
+    }
+    // A start tag can continue on the next line. Leave its attributes to
+    // the HTML context check.
+    Some(source.len())
+}
+
+#[derive(Default)]
+struct OpenTag {
+    inside: bool,
+    quote: Option<char>,
+    comment: bool,
+}
+
+impl OpenTag {
+    // This cursor only selects candidates. The HTML tree checks the actual
+    // attribute spans and rejects a chain that crosses an element or value.
+    fn consume(&mut self, mut text: &str) {
+        while let Some(character) = text.chars().next() {
+            if self.comment {
+                let Some((_, after)) = text.split_once("-->") else {
+                    return;
+                };
+                self.comment = false;
+                text = after;
+                continue;
+            }
+            let rest = &text[character.len_utf8()..];
+            if !self.inside && text.starts_with("<!--") {
+                self.comment = true;
+                text = &text[4..];
+                continue;
+            }
+            if self.inside {
+                match self.quote {
+                    Some(delimiter) if character == delimiter => self.quote = None,
+                    None if matches!(character, '\'' | '"') => self.quote = Some(character),
+                    None if character == '>' => self.inside = false,
+                    _ => {}
+                }
+            } else if character == '<'
+                && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            {
+                self.inside = true;
+            }
+            text = rest;
+        }
+    }
 }
 
 fn directive_head(source: &str) -> Option<(String, &str, usize)> {
     let (name, arguments) = split_directive(source)?;
     let name_end = name.len() + 1;
     if name.is_empty()
-        || !(source[name_end..].is_empty() || source[name_end..].starts_with([' ', '\t', '(']))
+        || !(source[name_end..].is_empty()
+            || source[name_end..].starts_with([
+                ' ', '\t', '\r', '\n', '(', '<', '>', '\'', '"', ',', ';', ')', ']', '}',
+            ]))
     {
         return None;
     }
@@ -896,6 +1368,46 @@ fn directive_head(source: &str) -> Option<(String, &str, usize)> {
         ("", name_end)
     };
     Some((name.to_ascii_lowercase(), arguments, end))
+}
+
+fn inline_section_text(line: &str) -> Option<(&str, &str)> {
+    let (name, arguments, end) = directive_head(line)?;
+    let tail = &line[end..];
+    if name == "section"
+        && !arguments.is_empty()
+        && !has_multiple_arguments(arguments)
+        && !tail.trim().is_empty()
+        && !has_blade_syntax(tail)
+        && !tail.contains(['<', '>'])
+    {
+        Some(line.split_at(end))
+    } else {
+        None
+    }
+}
+
+fn leading_directive(line: &str) -> Option<(&str, &str)> {
+    let (name, arguments, end) = directive_head(line)?;
+    if !inline::is_attribute_directive(&name) || arguments.is_empty() {
+        return None;
+    }
+    let rest = line[end..].trim_start();
+    let (opener, arguments, _) = directive_head(rest)?;
+    if !is_leaf(&opener, arguments)
+        && block_opener(&opener, arguments)
+            .is_some_and(|(_, optional)| optional || !arguments.is_empty())
+    {
+        Some((&line[..end], rest))
+    } else {
+        None
+    }
+}
+
+fn closing_directive_with_text<'a>(line: &'a str, active: Option<&Chain>) -> Option<&'a str> {
+    let head = line.strip_suffix('>')?;
+    let (name, arguments) = split_directive(head)?;
+    let name = name.to_ascii_lowercase();
+    (arguments.is_empty() && active?.ends.contains(&name)).then_some(head)
 }
 
 // Consecutive section declarations share an indentation level. The last
@@ -933,7 +1445,7 @@ fn block_opener(name: &str, arguments: &str) -> Option<(&'static [&'static str],
         "if" | "sectionmissing" => (&["endif"], false),
         "hassection" => (&["endif", "endhassection"], false),
         "unless" => (&["endunless"], false),
-        "isset" => (&["endisset"], false),
+        "isset" => (&["endisset", "endif"], false),
         "empty" if !arguments.is_empty() => (&["endempty"], false),
         "auth" => (&["endauth"], true),
         "guest" => (&["endguest"], true),
@@ -970,6 +1482,68 @@ fn block_opener(name: &str, arguments: &str) -> Option<(&'static [&'static str],
     })
 }
 
+#[derive(Default)]
+struct CustomEnds(HashSet<String>);
+
+impl CustomEnds {
+    fn from_source(source: &str) -> Self {
+        let ends = source.match_indices('@').filter_map(|(offset, _)| {
+            if source[..offset].ends_with(|c: char| c == '@' || c.is_alphanumeric()) {
+                return None;
+            }
+            let (name, _) = split_directive(&source[offset..])?;
+            let name = name.to_ascii_lowercase();
+            name.starts_with("end").then_some(name)
+        });
+        Self(ends.collect())
+    }
+
+    fn opener(&self, name: &str) -> Option<String> {
+        if name.starts_with("end") || name.starts_with("else") || matches!(name, "php" | "verbatim")
+        {
+            return None;
+        }
+        let end = format!("end{name}");
+        if self.0.contains(&end) {
+            return Some(end);
+        }
+        let end = format!("end{}", name.strip_prefix("unless")?);
+        self.0.contains(&end).then_some(end)
+    }
+}
+
+fn is_custom_leaf(name: &str, arguments: &str) -> bool {
+    name != "verbatim"
+        && !name.starts_with("end")
+        && !name.starts_with("else")
+        && block_opener(name, arguments).is_none()
+        && is_condition(arguments)
+}
+
+fn escaped_directive(source: &str) -> bool {
+    split_directive(&source[1..])
+        .is_some_and(|(_, arguments)| arguments.is_empty() || is_condition(arguments))
+}
+
+fn opaque_inline_directive(source: &str) -> bool {
+    let Some((name, body)) = split_directive(source) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let Some((ends, false)) = block_opener(&name, body) else {
+        return false;
+    };
+    if body.starts_with('(') || body.contains(['<', '>']) {
+        return false;
+    }
+    let Some((text, close)) = body.rsplit_once('@') else {
+        return false;
+    };
+    !text.trim().is_empty()
+        && !has_blade_syntax(text)
+        && ends.iter().any(|end| close.eq_ignore_ascii_case(end))
+}
+
 fn is_alternate(opener: &str, name: &str, arguments: &str) -> bool {
     if opener == "forelse" {
         return name == "empty" && arguments.is_empty();
@@ -1004,19 +1578,22 @@ fn is_alternate(opener: &str, name: &str, arguments: &str) -> bool {
         ("can", "elsecan") | ("cannot", "elsecannot") | ("canany", "elsecanany") => {
             is_condition(arguments)
         }
-        _ => false,
+        _ => name.strip_prefix("else").is_some_and(|name| {
+            (name == opener || Some(name) == opener.strip_prefix("unless"))
+                && (arguments.is_empty() || is_condition(arguments))
+        }),
     }
 }
 
 fn is_leaf(name: &str, arguments: &str) -> bool {
     match name {
-        "csrf" => arguments.is_empty(),
-        "section" => is_condition(arguments) && has_multiple_arguments(arguments),
+        "csrf" | "true" | "false" | "this" => arguments.is_empty(),
+        "section" | "slot" => is_condition(arguments) && has_multiple_arguments(arguments),
         "break" | "continue" => arguments.is_empty() || is_condition(arguments),
         "extends" | "include" | "includeif" | "includewhen" | "includeunless" | "includefirst"
         | "includeisolated" | "yield" | "stack" | "lang" | "choice" | "json" | "js" | "method"
         | "props" | "aware" | "php" | "class" | "style" | "checked" | "selected" | "disabled"
-        | "readonly" | "required" => is_condition(arguments),
+        | "readonly" | "required" | "script" | "entangle" => is_condition(arguments),
         _ => false,
     }
 }
@@ -1025,48 +1602,9 @@ fn is_condition(expression: &str) -> bool {
     condition_end(expression).is_some_and(|end| expression[end..].trim().is_empty())
 }
 
-fn condition_end(expression: &str) -> Option<usize> {
-    if !expression.starts_with('(') {
-        return None;
-    }
-
-    // Recognize the argument boundary without rewriting PHP.
-    let mut depth = 0;
-    let mut quote = None;
-    let mut escaped = false;
-    let mut chars = expression.char_indices().peekable();
-    while let Some((position, character)) = chars.next() {
-        if let Some(delimiter) = quote {
-            if escaped {
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == delimiter {
-                quote = None;
-            }
-            continue;
-        }
-        match character {
-            '\'' | '"' => quote = Some(character),
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(position + 1);
-                }
-            }
-            // These forms require PHP-aware scanning.
-            '#' | '`' | '<' if character != '<' || expression[position..].starts_with("<<<") => {
-                return None;
-            }
-            '/' if chars
-                .peek()
-                .is_some_and(|(_, next)| matches!(next, '/' | '*')) =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    None
+fn space_before_arguments(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "unless" | "elseif" | "for" | "foreach" | "while"
+    )
 }

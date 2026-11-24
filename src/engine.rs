@@ -5,25 +5,29 @@ use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_formatter::{
-    ArrowParentheses, AttributePosition, Expand, HtmlInJsTemplate, JsEmbeddedIn, JsFormatOptions,
-    JsRoot, ProgramLayout, ProgramSemicolons, QuoteProperties, QuoteStyle, Semicolons,
-    TrailingCommas,
+    ArrowParentheses, AttributePosition, Expand, ExpressionLayout, ExpressionRoot,
+    HtmlInJsTemplate, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout, ProgramSemicolons,
+    QuoteProperties, QuoteStyle, Semicolons, TrailingCommas,
 };
 use oxc_formatter_core::{
-    CoreFormatOptions, DispatchRequest, DispatchResponse, FormatDispatcher, FormatOptions,
-    FormatSession, IndentStyle, InputKind, LineEnding, SessionServices,
+    CoreFormatOptions, DispatchRequest, DispatchResponse, Document, FormatDispatcher,
+    FormatOptions, FormatSession, IndentStyle, InputKind, LineEnding, SessionServices,
 };
 use oxc_formatter_css::{CssEmbeddedIn, CssFormatOptions, CssVariant};
 use oxc_formatter_htmlish::{
     CssInHtmlStyleAttribute, HtmlishEmbeddedIn, HtmlishFormatOptions, HtmlishVariant,
-    JsInHtmlEventHandler, WhitespaceSensitivity,
+    JsInHtmlEventHandler, JsInVueTemplate, WhitespaceSensitivity,
 };
 use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_span::SourceType;
 use serde::Deserialize;
 
-use crate::html_attributes::{AttributeOrder, SortHtmlAttributes, expand_attributes};
+use crate::html_attributes::{
+    AttributeOrder, SortHtmlAttributes, align_attributes, expand_attributes,
+};
+use crate::html_spacing::BlankLines;
 use crate::php::PhpFormatter;
+use crate::tailwind;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -36,6 +40,9 @@ pub struct Engine {
     final_newline: bool,
     attribute_order: AttributeOrder,
     expand_attributes_at: Option<usize>,
+    aligned_attributes: Option<(usize, bool)>,
+    no_multiple_empty_lines: Option<bool>,
+    tailwind: Option<Arc<tailwind::Sorter>>,
     pub php: PhpFormatter,
     pub component_prefixes: Vec<String>,
 }
@@ -47,14 +54,15 @@ impl Engine {
             None => find_config(path)?,
         };
         let Some(config_path) = config_path else {
-            return Config::default().into_engine();
+            return Config::default().into_engine(None);
         };
 
         let load = || {
             let source = fs::read(&config_path)?;
             let reader = json_strip_comments::StripComments::new(source.as_slice());
-            let config: Config = serde_json::from_reader(reader)?;
-            config.into_engine()
+            let mut config: Config = serde_json::from_reader(reader)?;
+            let tailwind = config.tailwind_config(path, &config_path)?;
+            config.into_engine(tailwind)
         };
         load().map_err(|error: io::Error| {
             io::Error::new(error.kind(), format!("{}: {error}", config_path.display()))
@@ -62,27 +70,31 @@ impl Engine {
     }
 
     pub fn format_html(&self, source: &str) -> io::Result<String> {
+        self.format_markup(source, HtmlishVariant::Html)
+    }
+
+    pub fn format_blade_markup(&self, source: &str) -> io::Result<String> {
+        // Blade permits an explicit slash to close component markup. XHTML
+        // uses the same Oxc printer with that start-tag parsing rule enabled.
+        self.format_markup(source, HtmlishVariant::Xhtml)
+    }
+
+    fn format_markup(&self, source: &str, variant: HtmlishVariant) -> io::Result<String> {
         if source.trim().is_empty() {
             return Ok(String::new());
         }
 
         let source = self.attribute_order.apply(source);
-        let allocator = Allocator::default();
-        let dispatcher = self.embedded.then(|| self.dispatcher());
-        let session = FormatSession::with_services(
-            &allocator,
-            InputKind::PhysicalFile,
-            SessionServices {
-                dispatcher,
-                ..SessionServices::default()
-            },
-        );
-        let formatted =
-            oxc_formatter_htmlish::format_with_session(&session, &source, self.html.clone())
-                .map_err(|diagnostic| {
-                    io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string())
-                })?;
-        let mut code = formatted.print().map_err(io::Error::other)?.into_code();
+        let mut code = if let Some(part) = self
+            .no_multiple_empty_lines
+            .and_then(|collapse| BlankLines::project(&source, collapse))
+            && let Ok(projected) = self.print_html(&part.html, variant)
+            && let Some(restored) = part.restore(&projected)
+        {
+            restored
+        } else {
+            self.print_html(&source, variant)?
+        };
         if let Some(minimum) = self.expand_attributes_at {
             let indent = match self.core.indent_style {
                 IndentStyle::Tab => "\t".to_owned(),
@@ -94,15 +106,86 @@ impl Engine {
                 code = expanded;
             }
         }
+        if let Some((minimum, force)) = self.aligned_attributes
+            && let Some(aligned) = align_attributes(
+                &code,
+                minimum,
+                force,
+                self.core.line_width.value().into(),
+                self.core.indent_width.value().into(),
+            )
+        {
+            code = aligned;
+        }
         if !self.final_newline {
             code.truncate(code.trim_end().len());
         }
         Ok(code)
     }
 
+    fn print_html(&self, source: &str, variant: HtmlishVariant) -> io::Result<String> {
+        let allocator = Allocator::default();
+        let dispatcher = self.embedded.then(|| self.dispatcher());
+        let session = FormatSession::with_services(
+            &allocator,
+            InputKind::PhysicalFile,
+            SessionServices {
+                dispatcher,
+                tailwind_sorter: self.tailwind.clone().map(|sorter| {
+                    Arc::new(move |classes: Vec<String>| {
+                        classes
+                            .into_iter()
+                            .map(|classes| sorter.sort_class_list(classes))
+                            .collect()
+                    }) as oxc_formatter_core::TailwindSorter
+                }),
+                ..SessionServices::default()
+            },
+        );
+        let options = HtmlishFormatOptions {
+            variant,
+            ..self.html.clone()
+        };
+        let formatted = oxc_formatter_htmlish::format_with_session(&session, source, options)
+            .map_err(|diagnostic| {
+                io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string())
+            })?;
+        Ok(formatted.print().map_err(io::Error::other)?.into_code())
+    }
+
     fn dispatcher(&self) -> FormatDispatcher {
         let engine = self.clone();
         Arc::new(move |session, request| Ok(engine.dispatch(session, &request)))
+    }
+
+    pub fn format_interpolation(&self, source: &str, indent: &str) -> Option<String> {
+        if !self.embedded {
+            return None;
+        }
+        let allocator = Allocator::default();
+        let session = FormatSession::with_services(
+            &allocator,
+            InputKind::Fragment,
+            SessionServices {
+                dispatcher: Some(self.dispatcher()),
+                ..SessionServices::default()
+            },
+        );
+        let request = DispatchRequest {
+            language: "javascript",
+            text: source,
+            input_kind: InputKind::Fragment,
+            parent_context: Some(&JsInVueTemplate::Interpolation),
+        };
+        let DispatchResponse::Formatted(formatted) = session.dispatch(request).ok()? else {
+            return None;
+        };
+        let depth = self.php.depth(indent).try_into().ok()?;
+        let output = Document::new(formatted.ir, Vec::new())
+            .print_with_indent(source.len(), self.js.as_print_options(), depth)
+            .ok()?
+            .into_code();
+        Some(output.trim_start_matches([' ', '\t']).to_owned())
     }
 
     fn dispatch<'a>(
@@ -117,7 +200,28 @@ impl Engine {
             "typescript" | "angular-ts" => "ts",
             _ => language,
         });
-        let formatted = if let Ok(source_type) = source_type {
+        let formatted = if let Ok(source_type) = source_type
+            && request.parent_context_as::<JsInVueTemplate>()
+                == Some(&JsInVueTemplate::Interpolation)
+        {
+            oxc_formatter::format_to_ir(
+                session,
+                source,
+                source_type,
+                self.js.clone(),
+                JsRoot::Expression(ExpressionRoot {
+                    layout: ExpressionLayout::Bare,
+                    tailwind_classes: false,
+                    ends_at_double_brace: true,
+                    reads_as_statements: false,
+                    in_parens: false,
+                }),
+                JsEmbeddedIn {
+                    in_html_attribute: false,
+                    inlines_code: true,
+                },
+            )
+        } else if let Ok(source_type) = source_type {
             let in_attribute = request
                 .parent_context_as::<JsInHtmlEventHandler>()
                 .is_some();
@@ -261,6 +365,10 @@ struct Config {
     no_single_quote: bool,
     no_trailing_comma_php: bool,
     no_php_syntax_check: bool,
+    no_multiple_empty_lines: Option<bool>,
+    sort_tailwindcss_classes: bool,
+    tailwindcss_config_path: Option<PathBuf>,
+    tailwindcss_config: Option<tailwind::Config>,
     sort_html_attributes: SortHtmlAttributes,
     custom_html_attributes_order: Option<Vec<String>>,
 }
@@ -269,6 +377,8 @@ struct Config {
 #[serde(rename_all = "kebab-case")]
 enum WrapAttributes {
     ForceExpandMultiline,
+    AlignedMultiple,
+    ForceAligned,
     #[serde(other)]
     Other,
 }
@@ -319,7 +429,25 @@ enum ObjectWrap {
 }
 
 impl Config {
-    fn into_engine(self) -> io::Result<Engine> {
+    fn tailwind_config(
+        &mut self,
+        source: &Path,
+        config: &Path,
+    ) -> io::Result<Option<tailwind::Config>> {
+        if !self.sort_tailwindcss_classes {
+            return Ok(None);
+        }
+        if let Some(options) = self.tailwindcss_config.take() {
+            return Ok(Some(options));
+        }
+        if let Some(path) = &self.tailwindcss_config_path {
+            let path = config.parent().unwrap_or_else(|| Path::new("")).join(path);
+            return tailwind::Config::from_path(&path).map(Some);
+        }
+        tailwind::Config::find(source)
+    }
+
+    fn into_engine(self, tailwind_config: Option<tailwind::Config>) -> io::Result<Engine> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         let mut core = CoreFormatOptions::default();
         if self.use_tabs {
@@ -356,6 +484,7 @@ impl Config {
             single_attribute_per_line: self.single_attribute_per_line
                 || wrap_minimum.is_some_and(|minimum| minimum <= 2),
             bracket_same_line: self.bracket_same_line,
+            sort_tailwindcss: self.sort_tailwindcss_classes.then(Vec::new),
             ..HtmlishFormatOptions::default()
         };
         html.apply_core(core);
@@ -435,22 +564,25 @@ impl Config {
         css.apply_core(core);
         json.apply_core(core);
 
-        let mut php_settings = mago_formatter::settings::FormatSettings::default();
-        php_settings.print_width = core.line_width.value().into();
-        php_settings.tab_width = core.indent_width.value().into();
-        php_settings.use_tabs = self.use_tabs;
-        php_settings.single_quote = !self.no_single_quote;
-        php_settings.trailing_comma = !self.no_trailing_comma_php;
-        php_settings.parentheses_in_new_expression = false;
-        php_settings.inline_empty_control_braces = true;
-        php_settings.inline_single_breaking_value_argument = true;
-        php_settings.array_table_style_alignment = false;
+        let php_version = self
+            .php_version
+            .as_deref()
+            .map_or(Ok(mago_php_version::PHPVersion::PHP84), str::parse)
+            .map_err(|error| invalid(format!("phpVersion: {error}")))?;
+        let php_settings = mago_formatter::settings::FormatSettings {
+            print_width: core.line_width.value().into(),
+            tab_width: core.indent_width.value().into(),
+            use_tabs: self.use_tabs,
+            single_quote: !self.no_single_quote,
+            trailing_comma: !self.no_trailing_comma_php,
+            parentheses_in_new_expression: php_version < mago_php_version::PHPVersion::PHP84,
+            inline_empty_control_braces: true,
+            inline_single_breaking_value_argument: true,
+            array_table_style_alignment: false,
+            ..Default::default()
+        };
         let php = PhpFormatter {
-            version: self
-                .php_version
-                .as_deref()
-                .map_or(Ok(mago_php_version::PHPVersion::PHP84), str::parse)
-                .map_err(|error| invalid(format!("phpVersion: {error}")))?,
+            version: php_version,
             settings: php_settings,
             no_syntax_check: self.no_php_syntax_check,
         };
@@ -466,12 +598,25 @@ impl Config {
                 Some(EmbeddedFormatting::Off)
             ),
             final_newline: self.insert_final_newline.unwrap_or(true),
+            no_multiple_empty_lines: self.no_multiple_empty_lines,
+            tailwind: self
+                .sort_tailwindcss_classes
+                .then(|| Arc::new(tailwind::Sorter::new(tailwind_config))),
             attribute_order: self
                 .sort_html_attributes
                 .compile(self.custom_html_attributes_order)
                 .map_err(|error| invalid(format!("sortHtmlAttributes: {error}")))?,
             expand_attributes_at: wrap_minimum.filter(|minimum| *minimum != 2),
-            component_prefixes: self.component_prefix.unwrap_or_else(|| vec!["x-".into()]),
+            aligned_attributes: match self.wrap_attributes {
+                Some(WrapAttributes::AlignedMultiple | WrapAttributes::ForceAligned) => Some((
+                    self.wrap_attributes_min_attrs.unwrap_or(2).max(1),
+                    matches!(self.wrap_attributes, Some(WrapAttributes::ForceAligned)),
+                )),
+                _ => None,
+            },
+            component_prefixes: self
+                .component_prefix
+                .unwrap_or_else(|| vec!["x-".into(), "livewire:".into()]),
             php,
         })
     }

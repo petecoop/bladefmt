@@ -1,4 +1,4 @@
-// Fixture ids and explicit upstream options that differ from the defaults.
+// Fixture ids, explicit upstream options, and reasons to preserve ambiguous inputs.
 fixture_cases! {
     alpine {
         (shorthand_binding_557),
@@ -38,7 +38,7 @@ fixture_cases! {
         (not_occurs_error_on_directive_inside_html_tag),
         (not_occurs_error_even_if_3_level_nested_in_directive),
         (preserve_spaces_between_directive_and_parentheses),
-        (preserve_spaces_between_directive_and_parentheses_space_exists),
+        (preserve_spaces_between_directive_and_parentheses_space_exists, r#"{"expectPreserved":"@foreach is closed with @endif"}"#),
         (keep_format_even_if_include_directive_exists),
         (keep_format_with_while_and_section),
         (quoted_expression_should_not_adds_space),
@@ -132,11 +132,11 @@ fixture_cases! {
         (edit),
         (indent_size_2, r#"{"indentSize":2}"#),
         (ignore_commented_lines_8),
-        (format_php_tag_mixed_file),
+        (format_php_tag_mixed_file, r#"{"expectPreserved":"Raw PHP control flow splits HTML elements across tags"}"#),
         (consider_longline_line_wrap),
         (properly_formatted_even_if_directive_nested),
         (properly_formatted_with_raw_php_block),
-        (show_not_error_even_if_line_return_exists_after_unescaped_blade_brace),
+        (show_not_error_even_if_line_return_exists_after_unescaped_blade_brace, r#"{"expectPreserved":"Several Blade branches cross HTML start and end tags"}"#),
         (multiline_blade_comment),
         (blade_brace_without_space),
         (unescape_blade_brace),
@@ -265,7 +265,7 @@ fixture_cases! {
     }
     nested_parenthesis {
         (inline_nested_parenthesis_350),
-        (three_more_level_nested_parenthesis_340),
+        (three_more_level_nested_parenthesis_340, r#"{"expectPreserved":"@foreach is closed with @endif"}"#),
     }
     options {
         (force_expand_multilines, r#"{"wrapAttributes":"force-expand-multiline"}"#),
@@ -296,7 +296,7 @@ fixture_cases! {
         (format_null_safe_operator),
         (format_named_arguments),
         (break_chained_method_in_directive),
-        (break_chained_method_in_directive_2),
+        (break_chained_method_in_directive_2, r#"{"expectPreserved":"@foreach is closed with @endif"}"#),
         (string_literal_with_line_break_in_raw_php_directive),
         (escaped_quote_in_raw_php_directive_669),
         (html_tag_in_raw_php_block),
@@ -332,14 +332,14 @@ fixture_cases! {
         (forelse_empty_endforelse_directive_in_scripts),
         (inline_script_tag_should_keep_its_element_508),
         (inline_php_directive_in_script_tag),
-        (nested_directive_in_script_tag),
+        (nested_directive_in_script_tag, r#"{"expectPreserved":"An @elseif in a JavaScript array has no condition"}"#),
         (custom_directive_in_script_tag),
         (arrow_identifier_in_tag),
         (script_tag_indentation_with_multiline_attribute, r#"{"wrapAttributes":"force-expand-multiline"}"#),
         (script_tag_type_with_not_js_code),
         (script_tag_with_module_type),
         (elseif_statement_in_script_tag),
-        (not_throws_error_if_non_native_script_type_ontains_directive),
+        (not_throws_error_if_non_native_script_type_ontains_directive, r#"{"expectPreserved":"Blade expressions supply the bodies of non-JavaScript script tags"}"#),
         (handle_custom_directives_in_scripts),
     }
     shorthand_attributes {
@@ -355,15 +355,15 @@ fixture_cases! {
         (component_behind_arrow, r#"{"wrapAttributes":"force-expand-multiline"}"#),
         (custom_directive_in_script),
         (directive_in_style_tag),
-        (directive_in_style_tag_complex),
+        (directive_in_style_tag_complex, r#"{"expectPreserved":"CSS contains an invalid media query and Blade-generated declaration fragments"}"#),
         (env),
         (indent_inner_html, r#"{"indentInnerHtml":true}"#),
         (inline_php_directive),
         (livewire_params),
-        (nested_directive_in_script),
+        (nested_directive_in_script, r#"{"expectPreserved":"Blade branches span a JavaScript assignment and template literals"}"#),
         (no_space_quotation),
         (php_block_directive),
-        (single_quote, r#"{"noSingleQuote":true}"#),
+        (single_quote, r#"{"noSingleQuote":true,"expectPreserved":"The final HTML end tag is unterminated"}"#),
         (trailing_comma_php, r#"{"noTrailingCommaPhp":true}"#),
         (unless_space),
         (unmatched_xslot_close_tag, r#"{"wrapAttributes":"force-expand-multiline","wrapAttributesMinAttrs":1}"#),
@@ -382,7 +382,7 @@ fixture_cases! {
         (inline_directive_with_tailwindcss_class_sort, r#"{"sortTailwindcssClasses":true}"#),
         (line_breaked_inline_directive_with_tailwindcss_class_sort, r#"{"sortHtmlAttributes":"alphabetical"}"#),
         (tailwind_config_path_option, r#"{"sortTailwindcssClasses":true,"tailwindcssConfigPath":"reference/tailwind.config.example.js"}"#),
-        (tailwind_config_object_option, r#"{"sortTailwindcssClasses":true,"tailwindcssConfig":{"fixture":"reference/tailwind.config.example.js"}}"#),
+        (tailwind_config_object_option, r#"{"sortTailwindcssClasses":true,"tailwindcssConfig":{"theme":{"screens":{"sm":"640px","md":"768px","lg":"1024px","xl":"1280px","2xl":"1536px","xxl":"1440px","xxxl":"1900px"}}}}"#),
     }
     third_party_directives {
         (support_laravel_permission_directives),

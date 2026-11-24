@@ -25,6 +25,11 @@ to the expected bytes, then checks that formatting the matched output again
 leaves it unchanged. Failures report the first differing line with whitespace
 escaped.
 
+For inputs with ambiguous boundaries, `expectPreserved` records the specific
+reason in [cases.rs](cases.rs). The test exercises the same CLI path and
+requires both unchanged source bytes and its skip diagnostic. The imported
+expected output remains available alongside the input.
+
 Fixture groups follow the upstream test filenames. The package import tests
 contribute template comparisons under `imports` and `tailwind`. Each case has
 a `<case>.input.blade` and a `<case>.expected.blade` file. The `.blade` suffix
@@ -38,7 +43,7 @@ settings. When an option has no bladefmt mapping, the harness still checks
 the bytes and reports the unmapped option. A byte match alone cannot pass a
 case that depends on an unmapped option.
 
-## Independently verified Oxfmt output
+## Independently verified formatter output
 
 A sibling `<case>.oxfmt.expected.blade` takes precedence when the pinned
 Oxfmt CLI (0.79.0) verifies a difference in shared formatting, such as
@@ -48,10 +53,30 @@ a bladefmt mapping for every upstream option the case uses.
 
 For plain HTML, feed the input to Oxfmt with `--stdin-filepath input.html`
 and the same line width, indentation, and line ending settings the harness
-uses. The four loop cases and `styles/css_at_rule_issue_430` use a plain
-`<div>` wrapper in place of the opening and closing Blade directives.
-Format the wrapped body and reattach the upstream directive lines to retain
-their placement and PHP formatting.
+uses. Use the XHTML extension for templates with explicitly self-closing
+components. For Blade blocks, put the body inside a plain HTML wrapper and
+mark the directive positions with comments. Use a `<div>` in block markup
+and a `<span>` inside a paragraph. For Blade in attribute values or inline
+text, use markers that match the first-line width of the formatted fragment.
+Reattach the Blade syntax after formatting the equivalent markup.
+
+For JavaScript statement blocks, use braces for the Blade opening and closing
+directives in an equivalent HTML script. Reattach the directives after
+formatting. Use nested arrays when Blade controls the items of an array.
+For the attribute-order fixtures, feed Oxfmt the HTML with the attributes
+already in the order asserted by upstream. For named slots, use the common
+`x-slot` tag key in the equivalent HTML and restore each source spelling
+after formatting. For `@verbatim`, keep the raw region byte-for-byte and use
+the indentation of a placeholder comment for the opening directive.
+
+A sibling `<case>.mago.expected.blade` covers differences verified with the
+Mago CLI (1.59.0). Some Oxfmt references also use Mago for the PHP portions.
+Wrap each PHP fragment in one `if (true) { … }` per level of expected
+indentation. Add one more level for `@php` bodies. Format Blade echoes as
+parenthesized expression statements and directive argument lists as calls.
+Remove the temporary wrappers and reattach the Blade or PHP delimiters.
+Match the fixture's options and bladefmt's PHP settings, including
+`array-table-style-alignment = false`.
 
 For plain HTML Tailwind cases, use `sortTailwindcss: true`, or set
 `sortTailwindcss.config` to the reference config named in the case. The
@@ -59,7 +84,6 @@ CommonJS config needs Tailwind CSS v3 to resolve `tailwindcss/defaultTheme`
 (the verification used 3.4.19). Default sorting in Oxfmt 0.79.0 places
 `container` after the `z-*` utilities in three of these fixtures. The
 CommonJS and ES module cases with explicit configs retain the upstream
-class order but collapse the empty element to one line. Bladefmt still
-requires a standalone Tailwind sorting implementation to pass those
-sorting tests. Blade-containing class lists keep their upstream
-expectations.
+class order but collapse the empty element to one line. For class lists with
+Blade, restore the complete expressions or conditional groups after checking
+the HTML layout and class whitespace with Oxfmt.

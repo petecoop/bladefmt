@@ -1,13 +1,13 @@
-use std::borrow::Cow;
-use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use oxc_allocator::Allocator;
-use oxc_formatter_core::spec::{parse_front_matter, split_bom};
-use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::{
     Dialect, Parser,
-    ast::{Namespace, NodeKind, Quote},
+    ast::{NodeKind, Quote},
 };
+use oxc_parser::Parser as JsParser;
+use oxc_span::SourceType;
+use regex::Regex;
 
 use super::inline;
 use crate::engine::Engine;
@@ -26,79 +26,35 @@ pub(super) fn is_variable_name(name: &str) -> bool {
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii())
 }
 
-// HTML ignores the slash on custom elements. Supply an end tag for each
-// self-closing Blade component so the HTML tree assigns siblings correctly.
-pub(super) fn component_closers<'a>(
-    source: &'a str,
-    prefixes: &[String],
-    insert: bool,
-) -> Option<(Cow<'a, str>, usize)> {
+pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool) -> Option<String> {
     let allocator = Allocator::default();
-    if parse_front_matter(split_bom(source).1).is_some() {
-        return None;
-    }
-    let root = Parser::new(&allocator, source, Dialect::Html)
+    let root = Parser::new(&allocator, source, Dialect::Xhtml)
         .parse()
         .ok()?;
-    let mut output = String::new();
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else if source.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    };
+    let mut adjusted = String::new();
     let mut copied = 0;
-    let mut count = 0;
     for node in &root.nodes {
         let NodeKind::Element(element) = &node.kind else {
             continue;
         };
-        let name = element.name.slice(source);
-        if !element.self_closing
-            || element.namespace != Namespace::Html
-            || !is_component(name, prefixes)
-        {
-            continue;
-        }
-        let after_open = element.start_tag.end as usize;
-        output.push_str(&source[copied..after_open]);
-        if insert {
-            if element.end_tag.is_some() {
-                return None;
-            }
-            write!(output, "</{name}>").unwrap();
-            copied = after_open;
-        } else {
-            let close = element.end_tag?;
-            if !source[after_open..close.span.start as usize]
-                .trim()
-                .is_empty()
-            {
-                return None;
-            }
-            copied = close.span.end as usize;
-        }
-        count += 1;
-    }
-    if count == 0 {
-        return Some((Cow::Borrowed(source), 0));
-    }
-    output.push_str(&source[copied..]);
-    Some((Cow::Owned(output), count))
-}
-
-pub(super) fn component_bindings(source: &str, engine: &Engine) -> Option<String> {
-    let allocator = Allocator::default();
-    let parsed = parse_for_format(&allocator, source, &HtmlishFormatOptions::default()).ok()?;
-    if parsed.source != source {
-        return None;
-    }
-    let mut adjusted = String::new();
-    let mut copied = 0;
-    for node in &parsed.root.nodes {
-        let NodeKind::Element(element) = &node.kind else {
-            continue;
-        };
-        if !is_component(element.name.slice(source), &engine.component_prefixes) {
+        let tag = element.name.slice(source);
+        let component = is_component(tag, &engine.component_prefixes);
+        if !component && !(element.self_closing && tag.contains('.')) {
             continue;
         }
         for attribute in &element.attributes {
             let name = attribute.name.slice(source);
-            if !name.starts_with(':') || name.starts_with("::") {
+            if !name.starts_with(':')
+                || name.starts_with("::")
+                || (tag.starts_with("livewire:") && name == ":key")
+            {
                 continue;
             }
             let Some(value) = attribute.value else {
@@ -109,9 +65,27 @@ pub(super) fn component_bindings(source: &str, engine: &Engine) -> Option<String
             {
                 continue;
             }
-            let Some(formatted) = engine.php.echo(code) else {
+            if !component
+                && JsParser::new(&Allocator::default(), code, SourceType::mjs())
+                    .parse_expression()
+                    .is_ok()
+            {
+                // An unconfigured dotted tag may use frontend bindings.
+                // Only format when the expression is unambiguously PHP.
                 continue;
+            }
+            let formatted = if multiline {
+                let before = &source[..attribute.name.start as usize];
+                let line = before.rsplit(['\r', '\n']).next()?;
+                let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+                engine
+                    .php
+                    .echo_at(code, indent, newline)
+                    .filter(|formatted| formatted.contains(['\r', '\n']))
+            } else {
+                engine.php.echo(code)
             };
+            let Some(formatted) = formatted else { continue };
             if formatted == code {
                 continue;
             }
@@ -140,4 +114,75 @@ pub(super) fn component_bindings(source: &str, engine: &Engine) -> Option<String
     }
     adjusted.push_str(&source[copied..]);
     Some(adjusted)
+}
+
+// Laravel accepts both </x-slot> and </x-slot:name> for a named slot.
+// Use a single tag key to build the tree, then put the source names back.
+pub(super) struct SlotTags<'a> {
+    pub source: String,
+    names: Vec<(&'a str, bool)>,
+}
+
+impl<'a> SlotTags<'a> {
+    pub fn project(source: &'a str, prefixes: &[String]) -> Option<Self> {
+        if !is_component("x-slot", prefixes) {
+            return None;
+        }
+        static SLOTS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)<(/?)(x-slot(?::[a-z0-9_.-]+)?)[\s/>]").unwrap());
+        let mut projected = String::with_capacity(source.len());
+        let mut names = Vec::new();
+        let mut copied = 0;
+        for capture in SLOTS.captures_iter(source) {
+            let name = capture.get(2)?;
+            projected.push_str(&source[copied..name.start()]);
+            projected.push_str("x-slot");
+            names.push((name.as_str(), !capture.get(1)?.is_empty()));
+            copied = name.end();
+        }
+        if !names.iter().any(|(name, _)| name.contains(':')) {
+            return None;
+        }
+        projected.push_str(&source[copied..]);
+        Some(Self {
+            source: projected,
+            names,
+        })
+    }
+
+    pub fn restore(&self, source: &str) -> Option<String> {
+        let allocator = Allocator::default();
+        let root = Parser::new(&allocator, source, Dialect::Xhtml)
+            .parse()
+            .ok()?;
+        let mut tags = Vec::new();
+        for node in &root.nodes {
+            let NodeKind::Element(element) = &node.kind else {
+                continue;
+            };
+            if element.key != "x-slot" {
+                continue;
+            }
+            tags.push((element.name.start as usize, false));
+            let end = element.end_tag?;
+            tags.push((end.name.start as usize, true));
+        }
+        tags.sort_unstable_by_key(|(start, _)| *start);
+        if tags.len() != self.names.len() {
+            return None;
+        }
+
+        let mut restored = String::with_capacity(source.len());
+        let mut copied = 0;
+        for ((start, closing), &(name, expected_closing)) in tags.into_iter().zip(&self.names) {
+            if closing != expected_closing || !source[start..].starts_with("x-slot") {
+                return None;
+            }
+            restored.push_str(&source[copied..start]);
+            restored.push_str(name);
+            copied = start + "x-slot".len();
+        }
+        restored.push_str(&source[copied..]);
+        Some(restored)
+    }
 }

@@ -2,14 +2,14 @@ use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/blade_formatter"
 );
 
-fn format_fixture(source: &Path, config: &Path) -> Vec<u8> {
+fn format_fixture(source: &Path, config: &Path) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
         .env_remove("PATH")
         .arg("--config")
@@ -26,7 +26,7 @@ fn format_fixture(source: &Path, config: &Path) -> Vec<u8> {
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
-    output.stdout
+    output
 }
 
 fn assert_output(actual: &[u8], expected: &[u8], pass: &str) {
@@ -66,23 +66,30 @@ fn assert_output(actual: &[u8], expected: &[u8], pass: &str) {
 fn check_fixture(group: &str, name: &str, options: &str) {
     let directory = Path::new(FIXTURES).join(group);
     let input_path = directory.join(format!("{name}.input.blade"));
-    let oxfmt_path = directory.join(format!("{name}.oxfmt.expected.blade"));
-    let (expected_path, expected, reference) = match fs::read(&oxfmt_path) {
-        Ok(expected) => (oxfmt_path, expected, "Oxfmt reference"),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let path = directory.join(format!("{name}.expected.blade"));
-            let expected = fs::read(&path).unwrap();
-            (path, expected, "upstream reference")
+    let (expected_path, expected, reference) = [
+        (".oxfmt", "Oxfmt reference"),
+        (".mago", "Mago reference"),
+        ("", "upstream reference"),
+    ]
+    .into_iter()
+    .find_map(|(suffix, reference)| {
+        let path = directory.join(format!("{name}{suffix}.expected.blade"));
+        match fs::read(&path) {
+            Ok(expected) => Some((path, expected, reference)),
+            Err(error) if !suffix.is_empty() && error.kind() == ErrorKind::NotFound => None,
+            Err(error) => panic!("could not read {}: {error}", path.display()),
         }
-        Err(error) => panic!("could not read {}: {error}", oxfmt_path.display()),
-    };
+    })
+    .expect("upstream fixture reference");
 
     let options: Value = serde_json::from_str(options).expect("parse upstream options");
+    let preservation = options["expectPreserved"].as_str();
     let mut config = json!({"tabWidth": 4, "printWidth": 120, "endOfLine": "lf"});
     let mut unmapped = Vec::new();
 
     for (option, value) in options.as_object().expect("upstream options object") {
         match option.as_str() {
+            "expectPreserved" => assert!(preservation.is_some(), "expected a preservation reason"),
             "indentSize" => config["tabWidth"] = value.clone(),
             "wrapLineLength" => config["printWidth"] = value.clone(),
             "useTabs"
@@ -90,18 +97,37 @@ fn check_fixture(group: &str, name: &str, options: &str) {
             | "noSingleQuote"
             | "noTrailingCommaPhp"
             | "noPhpSyntaxCheck"
+            | "noMultipleEmptyLines"
+            | "sortTailwindcssClasses"
+            | "tailwindcssConfig"
             | "componentPrefix"
             | "sortHtmlAttributes"
             | "customHtmlAttributesOrder" => {
                 config[option] = value.clone();
             }
-            "wrapAttributes" if value == "force-expand-multiline" => {
+            "wrapAttributes"
+                if matches!(
+                    value.as_str(),
+                    Some("force-expand-multiline" | "aligned-multiple" | "force-aligned")
+                ) =>
+            {
                 config[option] = value.clone();
             }
-            "wrapAttributesMinAttrs" if options["wrapAttributes"] == "force-expand-multiline" => {
+            "wrapAttributesMinAttrs"
+                if matches!(
+                    options["wrapAttributes"].as_str(),
+                    Some("force-expand-multiline" | "aligned-multiple" | "force-aligned")
+                ) =>
+            {
                 config[option] = value.clone();
             }
             "endOfLine" => config["endOfLine"] = json!(value.as_str().unwrap().to_lowercase()),
+            "tailwindcssConfigPath" => {
+                config[option] = json!(Path::new(FIXTURES).join(value.as_str().unwrap()));
+            }
+            // These settings select the native Oxfmt layout with no extra separators.
+            "indentInnerHtml" if value == true => {}
+            "extraLiners" if value.as_array().is_some_and(Vec::is_empty) => {}
             _ => unmapped.push(option.as_str()),
         }
     }
@@ -115,11 +141,22 @@ fn check_fixture(group: &str, name: &str, options: &str) {
     if !unmapped.is_empty() {
         eprintln!("Upstream options without a bladefmt mapping: {unmapped}");
     }
-    assert_output(&actual, &expected, reference);
+    let (expected_path, expected) = if let Some(reason) = preservation {
+        assert!(
+            String::from_utf8_lossy(&actual.stderr).contains("skipped"),
+            "expected formatter to preserve ambiguous input ({reason})"
+        );
+        let source = fs::read(&input_path).unwrap();
+        assert_output(&actual.stdout, &source, reason);
+        (input_path, source)
+    } else {
+        assert_output(&actual.stdout, &expected, reference);
+        (expected_path, expected)
+    };
 
     // Feed the matched reference back through bladefmt to check idempotence.
     let second_pass = format_fixture(&expected_path, config_file.path());
-    assert_output(&second_pass, &expected, "idempotence check");
+    assert_output(&second_pass.stdout, &expected, "idempotence check");
     assert!(
         unmapped.is_empty(),
         "output matched; these upstream options still need a bladefmt mapping: {unmapped}",

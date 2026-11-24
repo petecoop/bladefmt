@@ -1,8 +1,10 @@
 mod engine;
 mod format;
 mod html_attributes;
+mod html_spacing;
 mod paths;
 mod php;
+mod tailwind;
 
 use std::env;
 use std::ffi::OsString;

@@ -32,38 +32,67 @@ impl PhpFormatter {
         };
         // A Blade directive can take a comma-separated argument list even
         // when the directive name has no PHP equivalent.
+        let placeholder;
         let (wrapped, prefix, suffix) = if let Some(control) = control {
             (format!("{control} {source} {{}}"), control, "{}")
         } else {
-            (format!("__bladefmt{source};"), "__bladefmt", ";")
+            // Match the Blade directive's width, including its leading @.
+            placeholder = "_".repeat(directive.len() + 1);
+            (format!("{placeholder}{source};"), placeholder.as_str(), ";")
         };
         let formatted = self.block(&wrapped, self.depth(indent), newline)?;
         let contents = formatted
             .strip_prefix(indent)?
             .strip_prefix(prefix)?
             .strip_suffix(suffix)?;
-        Some(contents.trim().to_owned())
+        let contents = contents.trim();
+        if control.is_none()
+            && !source.strip_suffix(')')?.trim_end().ends_with(',')
+            && let Some(body) = contents.strip_suffix(')')
+            && let Some(body_without_comma) = body.trim_end().strip_suffix(',')
+        {
+            return Some(format!(
+                "{body_without_comma}{})",
+                &body[body.trim_end().len()..]
+            ));
+        }
+        Some(contents.to_owned())
     }
 
     pub fn echo(&self, source: &str) -> Option<String> {
+        let formatted = self.echo_at(source, "", "\n")?;
+        (!formatted.contains(['\r', '\n'])).then_some(formatted)
+    }
+
+    pub fn echo_at(&self, source: &str, indent: &str, newline: &str) -> Option<String> {
         let source = source.trim();
         if source.is_empty() {
             return Some(String::new());
         }
         let expression = source.strip_suffix(';').unwrap_or(source);
-        let wrapped = format!("<?php echo {expression};");
-        let formatted = self.single_line(&wrapped)?;
+        // A parenthesized expression statement gives Mago the Blade expression
+        // without adding an artificial echo indentation or consuming line width.
+        let wrapped = format!("({expression});");
+        if let Some(formatted) = self.block(&wrapped, self.depth(indent), newline) {
+            return Some(
+                formatted
+                    .strip_prefix(indent)?
+                    .strip_suffix(';')?
+                    .to_owned(),
+            );
+        }
+        let wrapped = format!("echo {expression};");
+        let formatted = self.block(&wrapped, self.depth(indent), newline)?;
+        let expression = formatted
+            .strip_prefix(indent)?
+            .strip_prefix("echo")?
+            .strip_suffix(';')?;
         Some(
-            formatted
-                .strip_prefix("echo ")?
-                .strip_suffix(';')?
+            expression
+                .strip_prefix(' ')
+                .unwrap_or(expression)
                 .to_owned(),
         )
-    }
-
-    fn single_line(&self, source: &str) -> Option<String> {
-        let php = self.format(source)?;
-        (!php.contains(['\r', '\n'])).then_some(php)
     }
 
     pub fn depth(&self, indent: &str) -> usize {
@@ -140,6 +169,57 @@ fn lexer(source: &str) -> Lexer<'_> {
             enable_short_tags: false,
         },
     )
+}
+
+pub fn condition_end(source: &str) -> Option<usize> {
+    if !source.starts_with('(') {
+        return None;
+    }
+    delimiter(source, ")").map(|offset| offset + 1)
+}
+
+pub fn echo_end(source: &str, close: &str) -> Option<usize> {
+    delimiter(source, close)
+}
+
+fn delimiter(source: &str, close: &str) -> Option<usize> {
+    let mut delimiters = Vec::new();
+    let mut tokens = if close == ")" {
+        delimiters.push(TokenKind::RightParenthesis);
+        lexer(&source[1..])
+    } else {
+        lexer(source)
+    };
+    while let Some(token) = tokens.advance() {
+        let token = token.ok()?;
+        let offset = token.start.offset as usize + usize::from(close == ")");
+        let at_boundary = if close == ")" {
+            delimiters.as_slice() == [TokenKind::RightParenthesis]
+                && token.kind == TokenKind::RightParenthesis
+        } else {
+            delimiters.is_empty() && matches!(token.kind, TokenKind::RightBrace | TokenKind::Bang)
+        };
+        if at_boundary && source[offset..].starts_with(close) {
+            return Some(offset);
+        }
+        match token.kind {
+            TokenKind::LeftParenthesis => delimiters.push(TokenKind::RightParenthesis),
+            TokenKind::LeftBracket | TokenKind::HashLeftBracket => {
+                delimiters.push(TokenKind::RightBracket)
+            }
+            TokenKind::LeftBrace | TokenKind::DollarLeftBrace => {
+                delimiters.push(TokenKind::RightBrace)
+            }
+            TokenKind::RightParenthesis | TokenKind::RightBracket | TokenKind::RightBrace => {
+                if delimiters.pop() != Some(token.kind) {
+                    return None;
+                }
+            }
+            TokenKind::CloseTag | TokenKind::PartialLiteralString => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn block_end(source: &str, directive: bool) -> Option<usize> {

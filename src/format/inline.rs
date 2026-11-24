@@ -1,26 +1,34 @@
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectProperty};
+use oxc_ast::ast::{Expression, ObjectProperty, StringLiteral};
 use oxc_ast_visit::{Visit, walk};
-use oxc_htmlish_parser::ast::{Element, NodeKind, Quote, Root};
+use oxc_htmlish_parser::{
+    Dialect, Parser as HtmlParser,
+    ast::{Element, NodeId, NodeKind, Quote, Root},
+};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 use super::{
-    condition_end, has_blade_syntax, is_component, is_leaf, normal_html_context, split_directive,
-    split_line,
+    block_opener, directive_head, has_blade_syntax, is_alternate, is_component, is_custom_leaf,
+    is_leaf, normal_html_context, space_before_arguments, split_line,
 };
-use crate::php::{PhpFormatter, block_end};
+use crate::engine::Engine;
+use crate::php::{PhpFormatter, block_end, echo_end};
 
-pub(super) const MARKER: &str = "bladefmt_inline_";
+pub(crate) const MARKER: &str = "bFmt_";
 
 #[derive(Default)]
 pub(super) struct InlineProjection<'a> {
     fragments: Vec<Fragment<'a>>,
 }
 
+type DirectiveBlocks<'a> = Vec<(&'a str, &'static [&'static str], bool)>;
+
 enum Fragment<'a> {
-    Echo(String),
-    RawPhp(String),
+    Echo(Echo<'a>, usize),
+    RawPhp(&'a str),
+    Escaped(&'a str),
+    Comment(&'a str),
     Directive {
         prefix: &'a str,
         name: String,
@@ -33,16 +41,60 @@ enum Fragment<'a> {
 #[derive(Clone, Copy)]
 enum Site {
     Text,
+    TitleText,
     AttributeName,
+    AttributeWithValue,
     QuotedValue,
     QuotedDataValue,
     QuotedComponentBinding,
     ScriptExpression,
+    ScriptString,
+    ScriptComment,
 }
 
 impl<'a> InlineProjection<'a> {
     pub fn is_empty(&self) -> bool {
         self.fragments.is_empty()
+    }
+
+    pub fn separate_attribute_names(&self, source: &str) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let allocator = Allocator::default();
+        let parsed = HtmlParser::new(&allocator, source, Dialect::Xhtml)
+            .parse()
+            .ok()?;
+        let mut output = String::new();
+        let mut copied = 0;
+        for node in &parsed.nodes {
+            let NodeKind::Element(element) = &node.kind else {
+                continue;
+            };
+            for attribute in &element.attributes {
+                let name = attribute.name.slice(source);
+                let Some((index, suffix)) = name.strip_prefix(MARKER).and_then(fragment_index)
+                else {
+                    continue;
+                };
+                let fragment = self.fragments.get(index)?;
+                if !matches!(fragment, Fragment::Directive { .. })
+                    || attribute.value.is_none()
+                    || suffix.len() <= fragment.padding()
+                {
+                    continue;
+                }
+                let start = attribute.name.end as usize - suffix.len() + fragment.padding();
+                output.push_str(&source[copied..start]);
+                output.push(' ');
+                copied = start;
+            }
+        }
+        if copied == 0 {
+            return None;
+        }
+        output.push_str(&source[copied..]);
+        Some(output)
     }
 
     pub fn project_line(
@@ -53,7 +105,7 @@ impl<'a> InlineProjection<'a> {
         let mut html = String::new();
         loop {
             let (line, next_line) = split_line(source);
-            let Some(start) = ["{{", "{!!", "<?=", "@"]
+            let Some(start) = ["@{{", "{{", "{!!", "<?", "@"]
                 .into_iter()
                 .filter_map(|opening| {
                     line.match_indices(opening)
@@ -74,50 +126,94 @@ impl<'a> InlineProjection<'a> {
                 return Some((html, next_line));
             };
             let (before, fragment) = line.split_at(start);
-            if has_blade_syntax(before) || before.ends_with('@') || fragment.starts_with("{{--") {
+            if has_blade_syntax(before) || before.ends_with('@') {
                 return None;
             }
             html.push_str(before);
-            let marker = format!("{MARKER}{}_", self.fragments.len());
+            let kind = marker_kind(&source[start..]);
+            let marker = format!("{MARKER}{kind}{}_", self.fragments.len());
+            let comment = fragment.starts_with("{{--");
+            if comment {
+                html.push_str("/*");
+            }
             html.push_str(&marker);
-            let (replacement, len) = if fragment.starts_with('@') {
-                let directive = &source[start..];
-                let (name, arguments) = split_directive(directive)?;
-                let prefix = &directive[..directive.len() - arguments.len()];
-                let name = name.to_ascii_lowercase();
-                let arguments = &arguments[..condition_end(arguments)?];
-                if (!is_leaf(&name, arguments) && name != "env") || prefix.contains(['\r', '\n']) {
+            let (replacement, len) = if comment {
+                let comment = &source[start + 4..];
+                let end = comment.find("--}}")?;
+                if comment[..end].trim().starts_with("blade-formatter-")
+                    || comment[..end].trim().starts_with("prettier-ignore")
+                {
                     return None;
                 }
-                let preview = php.arguments(&name, arguments, "", "\n")?;
-                let (first_line, _) = split_line(&preview);
-                let padding = (prefix.len() + first_line.len()).saturating_sub(marker.len());
-                html.extend(std::iter::repeat_n('_', padding));
-                let len = prefix.len() + arguments.len();
-                let at_attribute = name == "php" || is_attribute_directive(&name);
-                (
-                    Fragment::Directive {
-                        prefix,
-                        name,
-                        arguments,
-                        at_attribute,
-                        padding,
-                    },
-                    len,
-                )
-            } else if let Some(code) = fragment.strip_prefix("<?=") {
-                let end = block_end(code, false)? + 5;
-                (Fragment::RawPhp(fragment.get(..end)?.to_owned()), end)
+                let len = end + 8;
+                html.push_str("*/");
+                (Fragment::Comment(&source[start..start + len]), len)
+            } else if fragment.starts_with('@') && !fragment.starts_with("@{{") {
+                let directive = &source[start..];
+                if let Some(end) = blade_php_end(directive) {
+                    (Fragment::RawPhp(&directive[..end]), end)
+                } else if directive.starts_with("@@") {
+                    let (_, _, len) = directive_head(&directive[1..])?;
+                    let len = len + 1;
+                    let text = &directive[..len];
+                    if text.contains(['\r', '\n']) {
+                        return None;
+                    }
+                    (Fragment::Escaped(text), len)
+                } else {
+                    let (name, arguments, len) = directive_head(directive)?;
+                    let prefix = &directive[..len - arguments.len()];
+                    if prefix.contains(['\r', '\n']) {
+                        return None;
+                    }
+                    let preview = if arguments.is_empty() {
+                        String::new()
+                    } else {
+                        php.arguments(&name, arguments, "", "\n")
+                            .unwrap_or_else(|| arguments.to_owned())
+                    };
+                    let (first_line, _) = split_line(&preview);
+                    let prefix_width = if !arguments.is_empty() && space_before_arguments(&name) {
+                        prefix.trim_end().len() + 1
+                    } else {
+                        prefix.len()
+                    };
+                    let padding = (prefix_width + first_line.len()).saturating_sub(marker.len());
+                    html.extend(std::iter::repeat_n('_', padding));
+                    let at_attribute = name == "php" || is_attribute_directive(&name);
+                    (
+                        Fragment::Directive {
+                            prefix,
+                            name,
+                            arguments,
+                            at_attribute,
+                            padding,
+                        },
+                        len,
+                    )
+                }
+            } else if fragment.starts_with("<?") {
+                let php = &source[start..];
+                let end = raw_php_end(php)?;
+                (Fragment::RawPhp(&php[..end]), end)
             } else {
-                let (open, code, close, len) = echo(&source[start..])?;
-                (Fragment::Echo(format_echo(open, code, close, php)?), len)
+                let (echo, len) = Echo::parse(&source[start..])?;
+                let padding = echo.preview_width(php).saturating_sub(marker.len());
+                html.extend(std::iter::repeat_n('_', padding));
+                (Fragment::Echo(echo, padding), len)
             };
             self.fragments.push(replacement);
             source = &source[start + len..];
         }
     }
 
-    pub fn validate(&self, root: &Root<'_>, source: &str, prefixes: &[String]) -> bool {
+    pub fn validate(
+        &self,
+        root: &Root<'_>,
+        source: &str,
+        prefixes: &[String],
+        scripts: &[(NodeId, String)],
+    ) -> bool {
         let mut found = vec![false; self.fragments.len()];
         for node in &root.nodes {
             match &node.kind {
@@ -127,14 +223,22 @@ impl<'a> InlineProjection<'a> {
                         continue;
                     }
                     let parent = node.parent.unwrap();
+                    let projected = scripts.iter().find(|(id, _)| *id == parent);
                     let script_type = match &root[parent].kind {
                         NodeKind::Element(element) if element.key == "script" => {
-                            script_type(element, source)
+                            script_type(element, source, projected.is_some())
                         }
                         _ => None,
                     };
                     let valid = if let Some(script_type) = script_type {
+                        let text = projected.map_or(text, |(_, projected)| projected);
                         self.validate_script(text, script_type, &mut found)
+                    } else if let NodeKind::Element(element) = &root[parent].kind
+                        && element.key == "title"
+                    {
+                        self.record_fragments(text, Site::TitleText, &mut found, || {
+                            normal_html_context(root, root[parent].parent.unwrap(), true)
+                        })
                     } else {
                         self.record_fragments(text, Site::Text, &mut found, || {
                             normal_html_context(root, parent, true)
@@ -145,12 +249,20 @@ impl<'a> InlineProjection<'a> {
                     }
                 }
                 NodeKind::Element(element) => {
+                    let mut blocks = Vec::new();
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
-                        if !self.record_fragments(name, Site::AttributeName, &mut found, || {
-                            attribute.value.is_none()
-                                && normal_html_context(root, node.parent.unwrap(), true)
-                        }) {
+                        if !self.record_fragments_in(
+                            name,
+                            if attribute.value.is_none() {
+                                Site::AttributeName
+                            } else {
+                                Site::AttributeWithValue
+                            },
+                            &mut found,
+                            &mut blocks,
+                            || normal_html_context(root, node.parent.unwrap(), true),
+                        ) {
                             return false;
                         }
                         if let Some(value) = attribute.value
@@ -177,6 +289,9 @@ impl<'a> InlineProjection<'a> {
                             return false;
                         }
                     }
+                    if !blocks.is_empty() {
+                        return false;
+                    }
                 }
                 _ => {}
             }
@@ -184,7 +299,8 @@ impl<'a> InlineProjection<'a> {
         found.into_iter().all(|present| present)
     }
 
-    pub fn restore(&self, mut html: &str, php: &PhpFormatter, newline: &str) -> Option<String> {
+    pub fn restore(&self, mut html: &str, engine: &Engine, newline: &str) -> Option<String> {
+        let php = &engine.php;
         let mut blade = String::with_capacity(html.len());
         let mut found = vec![false; self.fragments.len()];
         while let Some((before, marker)) = html.split_once(MARKER) {
@@ -192,31 +308,53 @@ impl<'a> InlineProjection<'a> {
             if std::mem::replace(found.get_mut(index)?, true) {
                 return None;
             }
+            let fragment = &self.fragments[index];
+            let (before, rest) = if matches!(fragment, Fragment::Comment(_)) {
+                (before.strip_suffix("/*")?, rest.strip_prefix("*/")?)
+            } else {
+                (before, rest)
+            };
             blade.push_str(before);
-            html = rest;
-            match &self.fragments[index] {
-                Fragment::Echo(value) | Fragment::RawPhp(value) => blade.push_str(value),
+            let line = blade.rsplit(['\r', '\n']).next()?;
+            let indent = line.trim_start_matches([' ', '\t']);
+            let indent = &line[..line.len() - indent.len()];
+            let padding = fragment.padding();
+            let (filler, remaining) = rest.split_at_checked(padding)?;
+            if !filler.bytes().all(|byte| byte == b'_') {
+                return None;
+            }
+            html = remaining;
+            match fragment {
+                Fragment::Echo(echo, _) => blade.push_str(&echo.format(engine, indent, newline)?),
+                Fragment::RawPhp(value) | Fragment::Escaped(value) | Fragment::Comment(value) => {
+                    blade.push_str(value)
+                }
                 Fragment::Directive {
                     prefix,
                     name,
                     arguments,
-                    padding,
                     ..
                 } => {
-                    let line = blade.rsplit(['\r', '\n']).next()?;
-                    let indent = line.trim_start_matches([' ', '\t']);
-                    let indent = &line[..line.len() - indent.len()];
-                    let formatted = php.arguments(name, arguments, indent, newline)?;
+                    let formatted = if arguments.is_empty() {
+                        String::new()
+                    } else if let Some(formatted) = php.arguments(name, arguments, indent, newline)
+                    {
+                        formatted
+                    } else if !php.no_syntax_check && arguments.contains(['\r', '\n']) {
+                        return None;
+                    } else {
+                        (*arguments).to_owned()
+                    };
                     if name == "env" && formatted.contains(['"', '\r', '\n']) {
                         return None;
                     }
-                    blade.push_str(prefix);
-                    blade.push_str(&formatted);
-                    let (filler, remaining) = rest.split_at_checked(*padding)?;
-                    if !filler.bytes().all(|byte| byte == b'_') {
-                        return None;
+                    if !arguments.is_empty() && space_before_arguments(name) {
+                        blade.push_str(prefix.trim_end());
+                        blade.push(' ');
+                    } else {
+                        blade.push_str(prefix);
                     }
-                    html = remaining;
+                    blade.push_str(&formatted);
                 }
             }
         }
@@ -235,13 +373,24 @@ impl<'a> InlineProjection<'a> {
         }
         let mut visitor = ScriptExpressions::default();
         visitor.visit_program(&parsed.program);
+        visitor
+            .markers
+            .extend(parsed.program.comments.iter().filter_map(|comment| {
+                let text = comment.span.source_text(source);
+                text.contains(MARKER).then_some((text, Site::ScriptComment))
+            }));
         // There must be one full identifier expression for each marker,
         // including markers the JS parser sees as string or comment content.
-        visitor.markers.len() == source.matches(MARKER).count()
+        visitor
+            .markers
+            .iter()
+            .map(|(marker, _)| marker.matches(MARKER).count())
+            .sum::<usize>()
+            == source.matches(MARKER).count()
             && visitor
                 .markers
                 .into_iter()
-                .all(|marker| self.record_fragments(marker, Site::ScriptExpression, found, || true))
+                .all(|(marker, site)| self.record_fragments(marker, site, found, || true))
     }
 
     fn record_fragments(
@@ -249,6 +398,18 @@ impl<'a> InlineProjection<'a> {
         text: &str,
         site: Site,
         found: &mut [bool],
+        allowed: impl Fn() -> bool,
+    ) -> bool {
+        let mut blocks = Vec::new();
+        self.record_fragments_in(text, site, found, &mut blocks, allowed) && blocks.is_empty()
+    }
+
+    fn record_fragments_in<'b>(
+        &'b self,
+        text: &str,
+        site: Site,
+        found: &mut [bool],
+        blocks: &mut DirectiveBlocks<'b>,
         allowed: impl Fn() -> bool,
     ) -> bool {
         for marker in text.split(MARKER).skip(1) {
@@ -260,24 +421,56 @@ impl<'a> InlineProjection<'a> {
             };
             let supported = match (&self.fragments[index], site) {
                 (
-                    Fragment::Echo(_) | Fragment::RawPhp(_),
+                    Fragment::Echo(..)
+                    | Fragment::RawPhp(_)
+                    | Fragment::Escaped(_)
+                    | Fragment::Comment(_),
                     Site::Text
                     | Site::QuotedValue
                     | Site::QuotedDataValue
                     | Site::QuotedComponentBinding,
                 ) => true,
-                (Fragment::Echo(_), Site::ScriptExpression) => {
-                    text.starts_with(MARKER) && rest.is_empty()
+                (Fragment::Echo(..) | Fragment::RawPhp(_), Site::AttributeName) => {
+                    text.starts_with(MARKER) && rest.len() == self.fragments[index].padding()
                 }
-                (Fragment::Directive { name, .. }, Site::Text) => name != "env",
+                (Fragment::Echo(_, padding), Site::AttributeWithValue) => {
+                    text.starts_with(MARKER) && rest.len() == *padding
+                }
+                (Fragment::Echo(echo, padding), Site::ScriptExpression) => {
+                    echo.open != "@{{" && text.starts_with(MARKER) && rest.len() == *padding
+                }
+                (Fragment::Echo(echo, _), Site::ScriptString) => echo.open != "@{{",
+                (Fragment::Echo(echo, _), Site::TitleText) => echo.open == "{{",
+                (Fragment::Comment(_), Site::ScriptComment) => {
+                    text.starts_with(&format!("/*{MARKER}")) && rest == "*/"
+                }
+                (
+                    Fragment::Directive {
+                        name, arguments, ..
+                    },
+                    Site::Text,
+                ) => is_leaf(name, arguments) || is_custom_leaf(name, arguments),
+                (
+                    Fragment::Directive {
+                        name, arguments, ..
+                    },
+                    Site::QuotedValue | Site::QuotedDataValue | Site::QuotedComponentBinding,
+                ) if name != "env"
+                    && !is_attribute_directive(name)
+                    && (!matches!(site, Site::QuotedDataValue | Site::QuotedComponentBinding)
+                        || !is_script_directive(name)) =>
+                {
+                    (is_leaf(name, arguments) || !text.contains(['\r', '\n']))
+                        && inline_directive(blocks, name, arguments)
+                }
                 (Fragment::Directive { name, padding, .. }, Site::QuotedComponentBinding) => {
                     name == "env" && text.starts_with(MARKER) && rest.len() == *padding
                 }
-                (
-                    Fragment::Directive { name, padding, .. },
-                    Site::ScriptExpression | Site::QuotedDataValue,
-                ) => {
+                (Fragment::Directive { name, padding, .. }, Site::ScriptExpression) => {
                     is_script_directive(name) && text.starts_with(MARKER) && rest.len() == *padding
+                }
+                (Fragment::Directive { name, .. }, Site::QuotedDataValue) => {
+                    is_script_directive(name)
                 }
                 (
                     Fragment::Directive {
@@ -287,6 +480,35 @@ impl<'a> InlineProjection<'a> {
                     },
                     Site::AttributeName,
                 ) => text.starts_with(MARKER) && rest.len() == *padding,
+                (
+                    Fragment::Directive {
+                        name,
+                        arguments,
+                        padding,
+                        ..
+                    },
+                    Site::AttributeName,
+                ) => {
+                    text.starts_with(MARKER)
+                        && rest.len() == *padding
+                        && !is_leaf(name, arguments)
+                        && inline_directive(blocks, name, arguments)
+                }
+                (
+                    Fragment::Directive {
+                        name,
+                        arguments,
+                        padding,
+                        ..
+                    },
+                    Site::AttributeWithValue,
+                ) => {
+                    text.starts_with(MARKER)
+                        && rest.len() > *padding
+                        && !arguments.is_empty()
+                        && block_opener(name, arguments).is_some()
+                        && inline_directive(blocks, name, arguments)
+                }
                 _ => false,
             };
             if !supported || !allowed() || std::mem::replace(present, true) {
@@ -297,9 +519,44 @@ impl<'a> InlineProjection<'a> {
     }
 }
 
+impl Fragment<'_> {
+    fn padding(&self) -> usize {
+        match self {
+            Self::Echo(_, padding) | Self::Directive { padding, .. } => *padding,
+            Self::RawPhp(_) | Self::Escaped(_) | Self::Comment(_) => 0,
+        }
+    }
+}
+
+fn inline_directive<'a>(blocks: &mut DirectiveBlocks<'a>, name: &'a str, arguments: &str) -> bool {
+    if arguments.contains(['\r', '\n']) {
+        return false;
+    }
+    if is_leaf(name, arguments) {
+        return true;
+    }
+    if let Some((opener, ends, saw_else)) = blocks.last_mut() {
+        if ends.contains(&name) && arguments.is_empty() {
+            blocks.pop();
+            return true;
+        }
+        if !*saw_else && is_alternate(opener, name, arguments) {
+            *saw_else = arguments.is_empty();
+            return true;
+        }
+    }
+    if let Some((ends, optional)) = block_opener(name, arguments)
+        && (optional || !arguments.is_empty())
+    {
+        blocks.push((name, ends, false));
+        return true;
+    }
+    false
+}
+
 #[derive(Default)]
 struct ScriptExpressions<'a> {
-    markers: Vec<&'a str>,
+    markers: Vec<(&'a str, Site)>,
 }
 
 impl<'a> Visit<'a> for ScriptExpressions<'a> {
@@ -307,7 +564,8 @@ impl<'a> Visit<'a> for ScriptExpressions<'a> {
         if let Expression::Identifier(identifier) = expression
             && identifier.name.starts_with(MARKER)
         {
-            self.markers.push(identifier.name.as_str());
+            self.markers
+                .push((identifier.name.as_str(), Site::ScriptExpression));
         }
         walk::walk_expression(self, expression);
     }
@@ -317,9 +575,51 @@ impl<'a> Visit<'a> for ScriptExpressions<'a> {
             walk::walk_object_property(self, property);
         }
     }
+
+    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+        if let Some(value) = literal.value.as_str()
+            && value.contains(MARKER)
+        {
+            self.markers.push((value, Site::ScriptString));
+        }
+    }
 }
 
-fn script_type(element: &Element<'_>, source: &str) -> Option<SourceType> {
+pub(super) fn raw_php_end(source: &str) -> Option<usize> {
+    let source = source.strip_prefix("<?")?;
+    let open = if source.starts_with('=') {
+        1
+    } else if source
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"php"))
+        && source[3..].starts_with(char::is_whitespace)
+    {
+        3
+    } else if source.starts_with(char::is_whitespace) {
+        0
+    } else {
+        return None;
+    };
+    Some(2 + open + block_end(&source[open..], false)? + 2)
+}
+
+pub(super) fn blade_php_end(source: &str) -> Option<usize> {
+    if !source.as_bytes().get(..4)?.eq_ignore_ascii_case(b"@php") {
+        return None;
+    }
+    let code = &source[4..];
+    if !code.starts_with(char::is_whitespace) || code.trim_start().starts_with('(') {
+        return None;
+    }
+    Some(4 + block_end(code, true)? + "@endphp".len())
+}
+
+pub(super) fn script_type(
+    element: &Element<'_>,
+    source: &str,
+    allow_src: bool,
+) -> Option<SourceType> {
     let attribute = |name: &str| {
         element.attributes.iter().find_map(|attribute| {
             attribute
@@ -330,7 +630,7 @@ fn script_type(element: &Element<'_>, source: &str) -> Option<SourceType> {
                 .map(|value| value.span.slice(source))
         })
     };
-    if attribute("src").is_some() {
+    if !allow_src && attribute("src").is_some() {
         return None;
     }
     let language = match (attribute("lang"), attribute("type")) {
@@ -344,7 +644,7 @@ fn script_type(element: &Element<'_>, source: &str) -> Option<SourceType> {
     SourceType::from_extension(language).ok()
 }
 
-fn is_attribute_directive(name: &str) -> bool {
+pub(super) fn is_attribute_directive(name: &str) -> bool {
     matches!(
         name,
         "class" | "style" | "checked" | "selected" | "disabled" | "readonly" | "required"
@@ -352,48 +652,116 @@ fn is_attribute_directive(name: &str) -> bool {
 }
 
 fn is_script_directive(name: &str) -> bool {
-    matches!(name, "js" | "json")
+    matches!(name, "js" | "json" | "true" | "false" | "entangle" | "this")
 }
 
 pub(super) fn starts_inline_directive(source: &str) -> bool {
-    split_directive(source).is_some_and(|(name, _)| {
-        let name = name.to_ascii_lowercase();
-        is_attribute_directive(&name) || is_script_directive(&name)
+    directive_head(source).is_some_and(|(name, arguments, end)| {
+        (!arguments.is_empty() && (is_attribute_directive(&name) || is_script_directive(&name)))
+            || (end < source.len()
+                && (is_leaf(&name, arguments) || is_custom_leaf(&name, arguments)))
     })
 }
 
 fn fragment_index(marker: &str) -> Option<(usize, &str)> {
     let (index, rest) = marker.split_once('_')?;
+    let index = index.strip_prefix(['e', 'o', 'c']).unwrap_or(index);
     Some((index.parse().ok()?, rest))
 }
 
-pub(super) fn echo(source: &str) -> Option<(&'static str, &str, &'static str, usize)> {
-    let (open, close) = if source.starts_with("{{") && !source.starts_with("{{--") {
-        ("{{", "}}")
-    } else if source.starts_with("{!!") {
-        ("{!!", "!!}")
-    } else {
-        return None;
+fn marker_kind(fragment: &str) -> &str {
+    if ["{{", "{!!", "@{{"]
+        .iter()
+        .any(|open| fragment.starts_with(open))
+    {
+        return "e";
+    }
+    let Some((name, arguments, _)) = directive_head(fragment) else {
+        return "";
     };
-    let tail = source.strip_prefix(open)?;
-    let end = tail.find(close)?;
-    Some((open, &tail[..end], close, open.len() + end + close.len()))
+    if is_leaf(&name, arguments) {
+        ""
+    } else if block_opener(&name, arguments)
+        .is_some_and(|(_, optional)| optional || !arguments.is_empty())
+    {
+        "o"
+    } else if name.starts_with("end") {
+        "c"
+    } else {
+        ""
+    }
 }
 
-pub(super) fn format_echo(
-    open: &str,
-    code: &str,
-    close: &str,
-    php: &PhpFormatter,
-) -> Option<String> {
-    if code.is_empty() {
-        return Some(format!("{open}{close}"));
+pub(super) struct Echo<'a> {
+    open: &'static str,
+    code: &'a str,
+    close: &'static str,
+}
+
+impl<'a> Echo<'a> {
+    pub fn parse(source: &'a str) -> Option<(Self, usize)> {
+        let (open, close) = if source.starts_with("@{{") {
+            ("@{{", "}}")
+        } else if source.starts_with("{{") && !source.starts_with("{{--") {
+            ("{{", "}}")
+        } else if source.starts_with("{!!") {
+            ("{!!", "!!}")
+        } else {
+            return None;
+        };
+        let tail = &source[open.len()..];
+        let end = echo_end(tail, close)?;
+        let code = &tail[..end];
+        if open == "@{{"
+            && !code.trim().is_empty()
+            && Parser::new(&Allocator::default(), code, SourceType::mjs())
+                .parse_expression()
+                .is_err()
+        {
+            return None;
+        }
+        Some((Self { open, code, close }, open.len() + end + close.len()))
     }
-    match php.echo(code) {
-        Some(formatted) if formatted.is_empty() => Some(format!("{open} {close}")),
-        Some(formatted) => Some(format!("{open} {formatted} {close}")),
-        None if code.contains(['\r', '\n']) => None,
-        None if php.no_syntax_check => Some(format!("{open} {} {close}", code.trim())),
-        None => Some(format!("{open}{code}{close}")),
+
+    fn preview_width(&self, php: &PhpFormatter) -> usize {
+        if self.code.is_empty() {
+            return self.open.len() + self.close.len();
+        }
+        let formatted = (self.open != "@{{")
+            .then(|| php.echo_at(self.code, "", "\n"))
+            .flatten();
+        let code = formatted.as_deref().unwrap_or_else(|| self.code.trim());
+        let (first, rest) = split_line(code);
+        self.open.len()
+            + first.len()
+            + if rest.is_empty() {
+                self.close.len() + 2
+            } else {
+                1
+            }
+    }
+
+    pub fn format(&self, engine: &Engine, indent: &str, newline: &str) -> Option<String> {
+        let Self { open, code, close } = *self;
+        if code.is_empty() {
+            return Some(format!("{open}{close}"));
+        }
+        if open == "@{{" {
+            return Some(engine.format_interpolation(code, indent).map_or_else(
+                || format!("{open}{code}{close}"),
+                |js| format!("{open} {js} {close}"),
+            ));
+        }
+        let php = &engine.php;
+        match php.echo_at(code, indent, newline) {
+            Some(formatted) if formatted.is_empty() => Some(format!("{open} {close}")),
+            Some(formatted) if formatted.starts_with(newline) => {
+                Some(format!("{open}{formatted}{newline}{indent}{close}"))
+            }
+            Some(formatted) => Some(format!("{open} {formatted} {close}")),
+            None if code.contains(['\r', '\n']) => None,
+            None if php.no_syntax_check => Some(format!("{open} {} {close}", code.trim())),
+            None => Some(format!("{open}{code}{close}")),
+        }
     }
 }

@@ -1,0 +1,95 @@
+@switch($type)
+    @case(1)
+        $a = 3;
+    @break
+
+    @case(2)
+    @case(3)
+        $a = 4;
+    @break
+
+    @default
+        $a = null;
+@endswitch
+<div>
+    @switch($type)
+        @case(1)
+            $a = 3;
+        @break
+
+        @case(2)
+        @case(3)
+            $a = 4;
+        @break
+
+        @default
+            $a = null;
+    @endswitch
+</div>
+@switch($type)
+    @case(1)
+        $a = 3;
+    @break
+
+    @case(2)
+    @case(3)
+        $a = 4;
+    @break
+
+    @default
+        $a = null;
+@endswitch
+@section('aaa')
+    @switch($type)
+        @case(1)
+            $a = 3;
+        @break
+
+        @case(2)
+        @case(3)
+            $a = 4;
+        @break
+
+        @default
+            $a = null;
+    @endswitch
+@endsection
+<div>
+    @switch($i)
+        @case(1)
+            @switch($j)
+                @case(1)
+                    First case...
+                @break
+
+                @case(2)
+                    Second case...
+                @break
+
+                @default
+                    Default case...
+            @endswitch
+        @break
+
+        @case(2)
+            hogehoge...
+        @break
+    @endswitch
+</div>
+@switch($type)
+    @case(1)
+        $a = 3;
+    @break
+
+    @case(2)
+    @case(3)
+        $a = 4;
+    @break
+
+    @case(3)
+        $a = 4;
+    @break
+
+    @default
+        $a = null;
+@endswitch

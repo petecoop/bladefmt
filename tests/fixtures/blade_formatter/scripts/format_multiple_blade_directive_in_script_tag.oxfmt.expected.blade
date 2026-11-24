@@ -1,0 +1,13 @@
+<script>
+    @if ($user)
+        let a = 1;
+    @else
+        let b = 0;
+    @endif
+
+    const a = 0;
+
+    @foreach ($users as $user)
+        let b = 1;
+    @endforeach
+</script>
