@@ -1,0 +1,132 @@
+use bladefmt::{Formatter, format};
+use std::fs;
+
+fn stable(source: &str) -> String {
+    let output = format(source).unwrap();
+    assert_eq!(format(&output).unwrap(), output);
+    assert!(!output.contains("bladefmt-alpine-value-"));
+    output
+}
+
+#[test]
+fn formats_alpine_bindings_and_expressions_with_oxc() {
+    let output = stable(
+        r#"<div x-data="{open:false,count:0}" x-bind:class="imageLoaded?'blur-none':'blur-3xl'" :disabled="!open&&count>0" x-show="count>1" x-text="count+1"></div>"#,
+    );
+    for value in [
+        r#"x-data="{ open: false, count: 0 }""#,
+        r#"x-bind:class="imageLoaded ? 'blur-none' : 'blur-3xl'""#,
+        r#":disabled="!open && count > 0""#,
+        r#"x-show="count > 1""#,
+        r#"x-text="count + 1""#,
+    ] {
+        assert!(output.contains(value), "{output}");
+    }
+}
+
+#[test]
+fn event_statements_share_html_handler_layout() {
+    let source = r#"<main><section><button x-on:click.prevent="count++;if(count>10){reset();close()}" @keyup.enter="open=!open">Go</button></section></main>"#;
+    let output = stable(source);
+    let html = stable(
+        &source
+            .replace("x-on:click.prevent", "onclick")
+            .replace("@keyup.enter", "onkeyup"),
+    );
+    assert_eq!(
+        output
+            .replace("x-on:click.prevent", "onclick")
+            .replace("@keyup.enter", "onkeyup"),
+        html
+    );
+    assert!(output.contains("count > 10"), "{output}");
+}
+
+#[test]
+fn alpine_layout_in_blade_matches_html_at_the_same_depth() {
+    let code = r#"<div x-bind:class="{ 'text-gray-500': !enabled, 'bg-red-500': hasFailed, 'font-bold': isSelected }" x-init="start();setup()"></div>"#;
+    let blade = stable(&format!("<main>\n@if($ready)\n{code}\n@endif\n</main>"));
+    let html = stable(&format!("<main><section>{code}</section></main>"));
+    assert_eq!(
+        blade
+            .replace("@if ($ready)", "<section>")
+            .replace("@endif", "</section>"),
+        html
+    );
+}
+
+#[test]
+fn preserves_ambiguous_code_and_component_php_bindings() {
+    for value in [
+        "broken?",
+        "{{ $value }}",
+        "@js($value)",
+        "foo &amp;&amp; bar",
+        "<?php echo $value; ?>",
+    ] {
+        let output = stable(&format!(r#"<div x-bind:class="{value}"></div>"#));
+        // Blade fragments may receive their own existing PHP formatting.
+        assert!(output.contains(value), "{output}");
+    }
+    let output = stable(r#"<x-button :count="$count+1" x-bind:disabled="count>1" />"#);
+    assert!(output.contains(r#":count="$count + 1""#), "{output}");
+    assert!(
+        output.contains(r#"x-bind:disabled="count > 1""#),
+        "{output}"
+    );
+    assert!(
+        stable(r#"<div data-value="count+1" x-unknown="count+1"></div>"#)
+            .contains(r#"data-value="count+1" x-unknown="count+1""#)
+    );
+}
+
+#[test]
+fn respects_ignored_markup_and_preserves_the_file_envelope() {
+    let ignored = "<!-- prettier-ignore -->\n<div x-data=\"{ count:0 }\" x-show=\"count>1\"></div>";
+    assert!(stable(ignored).contains(r#"x-data="{ count:0 }" x-show="count>1""#));
+    let ignored_attribute = "<!-- prettier-ignore-attribute x-show -->\n<div x-show=\"count>1\" x-text=\"count+1\"></div>";
+    let output = stable(ignored_attribute);
+    assert!(output.contains(r#"x-show="count>1""#), "{output}");
+    assert!(output.contains(r#"x-text="count + 1""#), "{output}");
+    let output = stable("\u{feff}---\ntitle: Example\n---\n<div x-show=\"count>1\"></div>");
+    assert!(
+        output.starts_with("\u{feff}---\ntitle: Example\n---\n"),
+        "{output}"
+    );
+}
+
+#[test]
+fn respects_embedded_formatting_and_width_settings() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    fs::write(config.path(), r#"{"embeddedLanguageFormatting":"off"}"#).unwrap();
+    let formatter =
+        Formatter::from_path(std::path::Path::new("view.blade.php"), Some(config.path())).unwrap();
+    assert!(
+        formatter
+            .format(r#"<div x-bind:class="x?'a':'b'"></div>"#)
+            .unwrap()
+            .contains(r#"x-bind:class="x?'a':'b'""#)
+    );
+    fs::write(
+        config.path(),
+        r#"{"printWidth":40,"useTabs":true,"semi":false}"#,
+    )
+    .unwrap();
+    let formatter =
+        Formatter::from_path(std::path::Path::new("view.blade.php"), Some(config.path())).unwrap();
+    let output = formatter.format(r#"<main><div x-data="{ first: 'long first value', second: 'long second value' }"></div></main>"#).unwrap();
+    assert!(output.contains("\n\t"), "{output}");
+    assert!(output.contains("\n\t\t\tfirst:"), "{output}");
+    assert_eq!(formatter.format(&output).unwrap(), output);
+}
+
+#[test]
+fn keeps_quotes_and_multiline_ignored_values_stable() {
+    let output = stable(
+        r#"<div x-text="'Hello &quot;world&quot;'" x-bind:title="`He said &quot;hi&quot;`"></div>"#,
+    );
+    assert!(output.contains("&quot;"), "{output}");
+    let source =
+        "<!-- prettier-ignore -->\n<div x-data=\"{\n  count:0,\n  label:'hello'\n}\"></div>";
+    assert!(stable(source).contains("{\n  count:0,\n  label:'hello'\n}"));
+}

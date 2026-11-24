@@ -12,7 +12,7 @@ use oxc_htmlish_parser::ast::{Element, NodeId};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-use super::{Boundary, MARKER, STYLE_RULE_MARKER, record_parent};
+use super::{Boundary, BoundaryText, MARKER, STYLE_RULE_MARKER, record_parent};
 
 pub(super) fn comment(marker: &str) -> String {
     format!("/*{}*/", &marker[4..marker.len() - 3])
@@ -109,7 +109,10 @@ fn project_as(
             continue;
         }
         let boundary = boundaries.get_mut(parents.len())?;
-        if line.trim() != boundary.marker || !record_parent(boundary, parents, parent) {
+        if line.trim() != boundary.marker
+            || matches!(boundary.text, BoundaryText::BareCustomDirective(_))
+            || !record_parent(boundary, parents, parent)
+        {
             return None;
         }
         let markup = boundary.project();

@@ -1,5 +1,6 @@
 //! Format Laravel Blade templates in-process.
 
+mod alpine;
 mod engine;
 mod format;
 mod html_attributes;
@@ -11,7 +12,7 @@ use std::{io, path::Path};
 
 use engine::Engine;
 
-pub use format::FormatResult;
+pub use format::{FormatResult, SkipReason};
 
 /// Format a Blade template with the built-in settings.
 ///

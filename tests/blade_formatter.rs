@@ -63,6 +63,21 @@ fn assert_output(actual: &[u8], expected: &[u8], pass: &str) {
     );
 }
 
+fn assert_diagnostics(output: &Output, preservation: Option<&str>, pass: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(reason) = preservation {
+        assert!(
+            stderr.contains("skipped"),
+            "{pass}: expected formatter to preserve ambiguous input ({reason})\n{stderr}"
+        );
+    } else {
+        assert!(
+            stderr.is_empty(),
+            "{pass}: unexpected diagnostics\n{stderr}"
+        );
+    }
+}
+
 fn check_fixture(group: &str, name: &str, options: &str) {
     let directory = Path::new(FIXTURES).join(group);
     let input_path = directory.join(format!("{name}.input.blade"));
@@ -135,18 +150,16 @@ fn check_fixture(group: &str, name: &str, options: &str) {
         eprintln!("Upstream options without a bladefmt mapping: {unmapped}");
     }
     if let Some(reason) = preservation {
-        assert!(
-            String::from_utf8_lossy(&actual.stderr).contains("skipped"),
-            "expected formatter to preserve ambiguous input ({reason})"
-        );
         let source = fs::read(&input_path).unwrap();
         assert_output(&expected, &source, reason);
     }
     assert_output(&actual.stdout, &expected, "formatted output");
+    assert_diagnostics(&actual, preservation, "first pass");
 
     // Feed the expected output back through bladefmt to check idempotence.
     let second_pass = format_fixture(&expected_path, config_file.path());
     assert_output(&second_pass.stdout, &expected, "idempotence check");
+    assert_diagnostics(&second_pass, preservation, "second pass");
     assert!(
         unmapped.is_empty(),
         "output matched; these upstream options still need a bladefmt mapping: {unmapped}",

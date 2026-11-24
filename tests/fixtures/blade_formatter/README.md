@@ -1,4 +1,4 @@
-# blade-formatter reference fixtures
+# Blade formatter fixtures
 
 The 322 input and expected-output pairs come from the inline assertions,
 snapshots, and CLI fixture comparisons in [shufo/blade-formatter
@@ -8,7 +8,8 @@ intentional whitespace and line endings. CLI invocations exercising the same
 pair with the same effective formatting options share a case. The corpus covers
 template output comparisons.
 Upstream help, error-only, module-loading, and CLI plumbing tests are outside
-that scope.
+that scope. This directory also contains bladefmt regressions that use the
+same input and expected-output format.
 
 Run the reference suite or filter it by group or case name.
 
@@ -24,9 +25,10 @@ stdout byte for byte with `<case>.expected.blade`, and formats the expected
 output again to check idempotence. Failures report the first differing line
 with whitespace escaped.
 
-For inputs with ambiguous boundaries, `expectPreserved` records the specific
-reason in [cases.rs](cases.rs). The expected output is a byte-for-byte copy of
-the input, and the test also requires a skip diagnostic.
+For inputs that should be preserved, `expectPreserved` records the reason in
+[cases.rs](cases.rs). These cases require a byte-for-byte copy of the input and
+a skip diagnostic on both passes. Formatting cases require both passes to
+produce no diagnostics.
 
 Fixture groups follow the upstream test filenames. The package import tests
 contribute template comparisons under `imports` and `tailwind`. Each case has

@@ -67,3 +67,64 @@ fn project_settings_match_the_cli_for_an_unsaved_buffer() {
     assert_eq!(output.as_bytes(), cli.stdout);
     assert!(!path.exists());
 }
+
+#[test]
+fn skip_diagnostics_locate_the_original_blade_construct() {
+    let cases = [
+        ("<p>é</p>\n@endif\n", 2, "directive @endif"),
+        ("<p>okay</p>\n@if\n", 2, "arguments for @if"),
+        (
+            "\n@if ($show)\n@else\n<p>x</p>\n",
+            2,
+            "unclosed @if block; expected @endif",
+        ),
+        (
+            "<p>okay</p>\n@case(1)\n",
+            2,
+            "@case has no matching @switch",
+        ),
+        ("<p>okay</p>\n<p>{{ $name</p>\n", 2, "Blade echo"),
+        ("<p>{{ $first }}\n{{ $second</p>\n", 2, "Blade echo"),
+        ("<p>okay</p>\n{{-- unclosed\n", 2, "Blade comment"),
+        (
+            "@if ($show)\n<div>\n@else\n<section>\n@endif\n",
+            3,
+            "Blade branches cross HTML tag boundaries",
+        ),
+        (
+            "---\ntitle: example\n---\n\n@endif\n",
+            5,
+            "directive @endif",
+        ),
+        ("<p>é</p>\r\n\r\n@endif\r\n", 3, "directive @endif"),
+        ("<p>é</p>\r\r@endif\r", 3, "directive @endif"),
+        (
+            "<p>okay</p>\n<p>bFmt_reserved</p>\n{{ $name }}\n",
+            2,
+            "reserved formatter marker",
+        ),
+        (
+            "{{-- blade-formatter-disable --}}\n{{ $name }}\n",
+            1,
+            "formatting disabled",
+        ),
+        (
+            "<x-card\n :missing\n/>\n",
+            2,
+            "ambiguous component binding `:missing`",
+        ),
+    ];
+    let formatter = Formatter::new();
+    for (source, line, message) in cases {
+        let FormatResult::Skipped(reason) = formatter.format_with_outcome(source).unwrap() else {
+            panic!("expected source to be skipped: {source:?}");
+        };
+        assert_eq!(reason.line, Some(line), "{source:?}: {reason}");
+        assert!(reason.message.contains(message), "{source:?}: {reason}");
+        assert_eq!(
+            reason.to_string(),
+            format!("line {line}: {}", reason.message)
+        );
+        assert_eq!(formatter.format(source).unwrap(), source);
+    }
+}

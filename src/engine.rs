@@ -8,7 +8,7 @@ use mago_formatter::{
     settings::{FormatSettings, RawFormatSettings},
 };
 use mago_php_version::PHPVersion;
-use oxc_allocator::Allocator;
+use oxc_allocator::{Allocator, ArenaVec};
 use oxc_config::GlobSet;
 use oxc_formatter::{
     ArrowParentheses, AttributePosition, Expand, ExpressionLayout, ExpressionRoot,
@@ -166,10 +166,35 @@ impl Engine {
             variant,
             ..self.html.clone()
         };
-        let formatted = oxc_formatter_htmlish::format_with_session(&session, source, options)
-            .map_err(|diagnostic| {
-                io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string())
-            })?;
+        let alpine = self
+            .embedded
+            .then(|| {
+                crate::alpine::Projection::new(
+                    &session,
+                    source,
+                    &options,
+                    &self.js,
+                    &self.component_prefixes,
+                )
+            })
+            .flatten();
+        let input = alpine
+            .as_ref()
+            .map_or(source, |projection| projection.source.as_str());
+        let formatted =
+            oxc_formatter_htmlish::format_with_session(&session, input, options.clone()).map_err(
+                |diagnostic| io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string()),
+            )?;
+        if let Some(alpine) = alpine {
+            let document = formatted.document();
+            let mut ir = ArenaVec::new_in(&&allocator);
+            ir.extend(document.elements().iter().cloned());
+            let ir = alpine.insert(ir, &allocator, &options);
+            return Document::new(ir, document.sorted_tailwind_classes().to_vec())
+                .print(source.len(), options.as_print_options())
+                .map(|printed| printed.into_code())
+                .map_err(io::Error::other);
+        }
         Ok(formatted.print().map_err(io::Error::other)?.into_code())
     }
 

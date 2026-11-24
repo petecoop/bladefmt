@@ -1,7 +1,7 @@
 // Fixture ids, explicit upstream options, and reasons to preserve ambiguous inputs.
 fixture_cases! {
     alpine {
-        (shorthand_binding_557),
+        (shorthand_binding),
         (x_bind_binding),
     }
     api {
@@ -12,6 +12,9 @@ fixture_cases! {
         (empty_class_atrbitue),
         (empty_class_atrbitue_2),
         (keep_html_attribute_indentation),
+        (svg_echoes_and_attribute_spreads),
+        (svg_unquoted_echo, r#"{"expectPreserved":"The echo supplies an unquoted SVG attribute value"}"#),
+        (svg_conditional_attributes, r#"{"expectPreserved":"The conditional supplies part of an SVG start tag"}"#),
     }
     basic {
         (format_plain_text),
@@ -20,19 +23,19 @@ fixture_cases! {
     }
     behaviour {
         (not_clear_inline_level_directive),
-        (not_clear_php_code_inside_inline_php_directive_3),
+        (not_clear_php_code_inside_inline_php_directive),
         (indent_correctly_even_if_inline_directive_and_div_tags_are_mixed),
         (not_pad_original_blankline),
-        (preserve_multiline_php_tag_57),
-        (preserve_inline_php_tag_57),
-        (preserve_inline_php_tag_in_script),
-        (be_ignore_script_tag_4),
-        (be_ignore_short_tag_56),
+        (preserve_multiline_php_tag),
+        (preserve_inline_php_tag, r#"{"expectPreserved":"The body start tag is unterminated"}"#),
+        (preserve_inline_php_tag_in_script, r#"{"expectPreserved":"Raw PHP supplies a JavaScript expression"}"#),
+        (be_ignore_script_tag, r#"{"expectPreserved":"Raw PHP supplies a JavaScript expression"}"#),
+        (be_ignore_short_tag),
         (remove_semicolon_in_end_of_line),
-        (method_call_should_not_indented_in_blade_brackets_2),
-        (indented_call_should_be_inline_in_blade_brackets_2),
-        (method_call_in_directive_should_not_be_multiline_2),
-        (remain_tags_even_if_php_tag_exists_vscode_blade_formattere_2),
+        (method_call_should_not_indented_in_blade_brackets),
+        (indented_call_should_be_inline_in_blade_brackets),
+        (method_call_in_directive_should_not_be_multiline),
+        (remain_tags_even_if_php_tag_exists),
         (not_format_nbsp),
         (not_occurs_error_with_if_directive),
         (not_occurs_error_on_directive_inside_html_tag),
@@ -47,28 +50,30 @@ fixture_cases! {
         (inline_if_endif_directive_should_keep_its_format),
         (order_aware_nested_directive),
         (include_directive_should_format_its_parameter),
-        (include_directive_should_not_add_an_extra_comma_on_long_view_name_504),
+        (include_directive_should_not_add_an_extra_comma_on_long_view_name),
         (whitespace_sensitive_tag_should_keep_its_content_unformatted),
         (inline_directive_should_format_its_inside_expression),
         (long_inline_directive_should_format_its_inside_expression),
-        (not_time_out_on_isset_endif_directive_in_html_tag_585),
+        (not_time_out_on_isset_endif_directive_in_html_tag),
         (keep_format_even_if_sort_target_class_string_is_empty),
         (not_match_x_bind_class_sort_class_regex, r#"{"sortTailwindcssClasses":true}"#),
-        (not_be_stuck_even_if_equal_character_exists_issue_474),
+        (not_be_stuck_even_if_equal_character_exists),
         (not_timeout_even_if_there_is_a_quote_in_php_expression),
     }
     braces {
-        (escaped_brace_without_line_return_issue_shufo_vscode_blade_formatter_12),
+        (escaped_brace_without_line_return),
         (braces_without_content_should_not_occurs_error),
         (long_expression_blade_brace),
         (sort_blade_brace_mixes_classes, r#"{"sortTailwindcssClasses":true}"#),
         (long_inline_brade_braces),
-        (multiline_blade_brace_581),
-        (raw_blade_brace_losts_indentation_issue_474),
+        (multiline_blade_brace),
+        (raw_blade_brace_losts_indentation),
         (long_raw_blade_brace_line_should_be_formatted_into_multiple_lines),
         (do_not_preserve_unnecessary_spaces_in_blade_braces),
+        (standalone_title_echo),
     }
     builtin_directives {
+        (include_without_arguments, r#"{"expectPreserved":"@include requires arguments"}"#),
         (auth),
         (component),
         (empty),
@@ -101,8 +106,8 @@ fixture_cases! {
         (switch_directive_should_work),
         (forelse_directive_should_work),
         (format_within_php_directive),
-        (forelse_inside_if_directive_should_work_254),
-        (directives_with_optional_endtags),
+        (forelse_inside_if_directive_should_work),
+        (directives_with_optional_endtags, r#"{"expectPreserved":"The template mixes two-argument stack declarations with a paired @push block"}"#),
         (class_directive),
         (class_directive_2),
         (class_directive_3),
@@ -114,11 +119,11 @@ fixture_cases! {
         (disabled_directive),
         (includeif_includewhen_includeunless_and_includefirst_directive),
         (includeisolated_directive),
-        (aware_directive_576),
+        (aware_directive),
         (pushonce_directive),
         (prependonce_directive),
         (nested_hassection_endif),
-        (disabled_directive_with_method_access_issue_429),
+        (disabled_directive_with_method_access),
         (foreach_directive_with_nested_method),
         (unless_directive_with_arrowed_method, r#"{"sortHtmlAttributes":"idiomatic"}"#),
         (if_break_structure),
@@ -131,7 +136,7 @@ fixture_cases! {
         (index),
         (edit),
         (indent_size_2, r#"{"indentSize":2}"#),
-        (ignore_commented_lines_8),
+        (ignore_commented_lines),
         (format_php_tag_mixed_file, r#"{"expectPreserved":"Raw PHP control flow splits HTML elements across tags"}"#),
         (consider_longline_line_wrap),
         (properly_formatted_even_if_directive_nested),
@@ -145,16 +150,16 @@ fixture_cases! {
         (fomrat_alpine_attributes),
         (complicated_directive_in_script_tag),
         (case_directive_should_be_indented),
-        (not_indent_twice_on_multiline_templating_string_in_script_tag_279),
-        (not_indent_after_inline_php_directive_299),
-        (raw_php_tag_should_keep_indent_304),
-        (raw_php_tag_should_keep_indent_313),
-        (support_overwrite_directive_327),
-        (nested_for_loop_335),
-        (class_attributes_nesting_forever_333),
+        (not_indent_twice_on_multiline_templating_string_in_script_tag),
+        (not_indent_after_inline_php_directive),
+        (raw_php_tag_should_keep_indent),
+        (append_directive_preserves_style_indentation),
+        (support_overwrite_directive),
+        (nested_for_loop),
+        (class_attributes_nesting_forever),
         (class_button_directive),
-        (multiline_blade_brace_382),
-        (ignore_entire_file),
+        (multiline_blade_brace),
+        (ignore_entire_file, r#"{"expectPreserved":"The first line disables Blade formatting for the entire file"}"#),
         (specify_sort_tailwindcss_classes_config_by_rc_file, r#"{"sortTailwindcssClasses":true}"#),
         (component_attribute),
         (custom_directives),
@@ -179,10 +184,10 @@ fixture_cases! {
         (cli_argument_test_php_version, r#"{"phpVersion":"8.2"}"#),
     }
     components {
-        (component_attribute_name_346),
-        (component_attribute_name_346_2),
+        (component_attribute_name),
+        (component_attribute_name_2),
         (directive_inside_component_attribute),
-        (colon_prefixed_attribute_552),
+        (colon_prefixed_attribute),
         (component_directive_indentation),
         (without_component_prefix_declared_return_syntax_incorrect_code, r#"{"componentPrefix":[]}"#),
         (component_prefix_option_correct_format, r#"{"componentPrefix":["foo:"]}"#),
@@ -196,19 +201,27 @@ fixture_cases! {
         (button_directive_3),
         (button_directive_4),
         (button_directive_5),
-        (set_directive_542),
+        (set_directive),
         (line_break_custom_directive),
         (upper_case_lower_case_mixed_custom_directive),
         (custom_directive_with_raw_string_parameter_should_be_work),
         (formfield_directive),
         (comma_should_not_inserted_for_lastline_of_inline_custom_directive),
+        (standalone_bare_directives),
+        (bare_directive_block),
+        (bare_directive_in_inline_text, r#"{"expectPreserved":"The directive is embedded in a line of text"}"#),
+        (bare_directive_in_script, r#"{"expectPreserved":"The directive appears inside a JavaScript body"}"#),
+        (bare_directive_in_style, r#"{"expectPreserved":"The name could be a CSS at-rule"}"#),
+        (bare_directive_in_comment, r#"{"expectPreserved":"The directive is inside an HTML comment"}"#),
+        (bare_directive_crosses_html_tags, r#"{"expectPreserved":"The block opens outside the section and closes inside it"}"#),
+        (unmatched_custom_closer, r#"{"expectPreserved":"@enddisplayOffer has no matching opener"}"#),
     }
     escape {
         (escaped_blade_directive),
     }
     escaped_character {
-        (special_character_in_replacement_parameter_565),
-        (dollar_sign_with_nested_directive_569),
+        (special_character_in_replacement_parameter),
+        (dollar_sign_with_nested_directive),
     }
     exception {
         (not_throw_exception_even_if_inline_component_attribute_has_syntax_error),
@@ -221,7 +234,7 @@ fixture_cases! {
     ignore {
         (ignore_formatting_between_blade_formatter_disable_and_blade_formatter_enable),
         (ignore_formatting_after_blade_formatter_disable_next_line),
-        (ignore_formatting_entire_file_if_blade_formatter_disable_on_a_first_line),
+        (ignore_formatting_entire_file_if_blade_formatter_disable_on_a_first_line, r#"{"expectPreserved":"The first line disables Blade formatting for the entire file"}"#),
         (ignore_formatting_within_front_matter_blocks),
         (prettier_ignore_syntax),
     }
@@ -236,7 +249,7 @@ fixture_cases! {
         (directive_in_html_attribute_should_not_occurs_error),
         (consider_directive_in_html_tag),
         (not_occurs_error_on_inline_if_to_end_directive_on_long_line),
-        (raw_php_inlined_comment_493),
+        (raw_php_inlined_comment),
         (inline_json_directive),
         (inline_php_with_multiline_match_expression_should_not_insert_trailing_comma),
     }
@@ -256,21 +269,21 @@ fixture_cases! {
         (livewire_tag),
     }
     mixed {
-        (mixed_html_tag_and_directive_5),
+        (mixed_html_tag_and_directive),
     }
     nested {
         (nested_unless_condition, r#"{"wrapAttributes":"force-expand-multiline"}"#),
-        (nested_forelse_issue_425),
+        (nested_forelse),
         (nested_condition),
     }
     nested_parenthesis {
-        (inline_nested_parenthesis_350),
-        (three_more_level_nested_parenthesis_340, r#"{"expectPreserved":"@foreach is closed with @endif"}"#),
+        (inline_nested_parenthesis),
+        (three_more_level_nested_parenthesis, r#"{"expectPreserved":"@foreach is closed with @endif"}"#),
     }
     options {
         (force_expand_multilines, r#"{"wrapAttributes":"force-expand-multiline"}"#),
-        (textarea_wrapping_issue_414, r#"{"wrapAttributes":"aligned-multiple"}"#),
-        (textarea_wrapping_issue_414_force_aligned, r#"{"wrapAttributes":"force-aligned"}"#),
+        (textarea_wrapping, r#"{"wrapAttributes":"aligned-multiple"}"#),
+        (textarea_wrapping_force_aligned, r#"{"wrapAttributes":"force-aligned"}"#),
         (no_multiple_empty_lines_formatter_option, r#"{"noMultipleEmptyLines":true}"#),
         (disable_no_multiple_empty_lines_formatter_option, r#"{"noMultipleEmptyLines":false}"#),
         (use_tabs_inside_script_tag_if_usetabs_option_passed, r#"{"useTabs":true}"#),
@@ -298,17 +311,17 @@ fixture_cases! {
         (break_chained_method_in_directive),
         (break_chained_method_in_directive_2, r#"{"expectPreserved":"@foreach is closed with @endif"}"#),
         (string_literal_with_line_break_in_raw_php_directive),
-        (escaped_quote_in_raw_php_directive_669),
+        (escaped_quote_in_raw_php_directive),
         (html_tag_in_raw_php_block),
         (indent_inside_php_directive),
         (multi_line_comment_in_raw_php_tag),
-        (fix_shufo_prettier_plugin_blade_166),
+        (php_directive_docblock_annotations),
         (raw_php_comment_block),
         (php_directive_comment_block),
-        (php_blocks_should_wrap_long_statements_908),
+        (php_blocks_should_wrap_long_statements),
         (php_blocks_should_attempt_to_respect_to_current_indent_level),
         (php_blocks_should_attempt_to_respect_to_current_indent_level_2),
-        (php_blocks_respect_indent_level_for_deeply_indented_code_issue_915),
+        (php_blocks_respect_indent_level_for_deeply_indented_code),
         (php_block_keeps_indentation_when_a_line_comment_contains_a_single_quote),
         (php_block_keeps_indentation_when_a_hash_comment_contains_a_single_quote),
         (php_block_keeps_indentation_when_a_block_comment_contains_a_single_quote),
@@ -327,10 +340,10 @@ fixture_cases! {
     scripts {
         (format_blade_directive_in_scripts),
         (format_multiple_blade_directive_in_script_tag),
-        (format_inline_directive_in_scripts_231),
+        (format_inline_directive_in_scripts),
         (format_inline_function_directives_in_scripts),
         (forelse_empty_endforelse_directive_in_scripts),
-        (inline_script_tag_should_keep_its_element_508),
+        (inline_script_tag_should_keep_its_element),
         (inline_php_directive_in_script_tag),
         (nested_directive_in_script_tag, r#"{"expectPreserved":"An @elseif in a JavaScript array has no condition"}"#),
         (custom_directive_in_script_tag),
@@ -343,10 +356,10 @@ fixture_cases! {
         (handle_custom_directives_in_scripts),
     }
     shorthand_attributes {
-        (keep_format_if_shorthand_attribute_includes_arrow_operator_998),
+        (keep_format_if_shorthand_attribute_includes_arrow_operator),
     }
     slot {
-        (slot_without_endslot_directive_issue_304),
+        (slot_without_endslot_directive),
         (unmatched_x_slot_close_tag),
     }
     snapshot {
@@ -370,7 +383,7 @@ fixture_cases! {
         (wrap_attributes_min_attrs, r#"{"wrapAttributesMinAttrs":0,"wrapAttributes":"force-expand-multiline"}"#),
     }
     styles {
-        (css_at_rule_issue_430),
+        (css_at_rule),
     }
     tailwind {
         (sort_classes_with_esmodule_config, r#"{"sortTailwindcssClasses":true,"tailwindcssConfigPath":"reference/tailwind.config.esmodule.js"}"#),
@@ -392,8 +405,12 @@ fixture_cases! {
         (support_laravel_permission_directives_5),
         (support_laravel_permission_directives_6),
         (permission_directive),
+        (asset_directives_and_persist),
+        (persist_crosses_html_tags, r#"{"expectPreserved":"@persist opens outside the section and closes inside it"}"#),
     }
     unbalanced {
-        (overrided_unbalanced_directive_554),
+        (overrided_unbalanced_directive),
+        (unmatched_section_closer, r#"{"expectPreserved":"@show has no enclosing section"}"#),
+        (conditional_inside_title, r#"{"expectPreserved":"The conditional appears inside title text"}"#),
     }
 }

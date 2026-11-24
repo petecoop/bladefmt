@@ -3,7 +3,7 @@ use oxc_ast::ast::{Expression, ObjectProperty, StringLiteral};
 use oxc_ast_visit::{Visit, walk};
 use oxc_htmlish_parser::{
     Dialect, Parser as HtmlParser,
-    ast::{Element, NodeId, NodeKind, Quote, Root},
+    ast::{Content, Element, Namespace, NodeId, NodeKind, Quote, Root},
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -20,6 +20,7 @@ pub(crate) const MARKER: &str = "bFmt_";
 #[derive(Default)]
 pub(super) struct InlineProjection<'a> {
     fragments: Vec<Fragment<'a>>,
+    pub(super) failure: Option<(&'a str, &'static str)>,
     strings: Vec<Preserved>,
     attributes: Vec<Preserved>,
 }
@@ -52,6 +53,8 @@ enum Site {
     TitleText,
     AttributeName,
     AttributeWithValue,
+    SvgAttributeName,
+    SvgQuotedValue,
     QuotedValue,
     QuotedDataValue,
     QuotedComponentBinding,
@@ -112,6 +115,7 @@ impl<'a> InlineProjection<'a> {
         inside_tag: bool,
     ) -> Option<(String, &'a str)> {
         let mut html = String::new();
+        self.failure = None;
         loop {
             let (line, next_line) = split_line(source);
             let Some(start) = ["@{{", "{{", "{!!", "<?", "@"]
@@ -132,6 +136,19 @@ impl<'a> InlineProjection<'a> {
                 return Some((html, next_line));
             };
             let (before, fragment) = line.split_at(start);
+            let message = if fragment.starts_with("{{--") {
+                "unterminated or unsupported Blade comment"
+            } else if fragment.starts_with("{{")
+                || fragment.starts_with("@{{")
+                || fragment.starts_with("{!!")
+            {
+                "unterminated or unsupported Blade echo"
+            } else if fragment.starts_with("<?") || fragment.starts_with("@php") {
+                "unterminated or unsupported PHP block"
+            } else {
+                "malformed or unsupported inline Blade directive"
+            };
+            self.failure = Some((&source[start..], message));
             if has_blade_syntax_in_tag(before, inside_tag) || before.ends_with('@') {
                 return None;
             }
@@ -255,26 +272,37 @@ impl<'a> InlineProjection<'a> {
                     }
                 }
                 NodeKind::Element(element) => {
+                    if !element.start_tag.slice(source).contains(MARKER) {
+                        continue;
+                    }
+                    let parent = node.parent.unwrap();
+                    let html_context = normal_html_context(root, parent, true);
+                    let svg_context = !html_context
+                        && element.namespace == Namespace::Svg
+                        && element.content == Content::Normal
+                        && svg_attribute_context(root, parent);
                     let mut blocks = Vec::new();
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
                         if !self.record_fragments_in(
                             name,
-                            if attribute.value.is_none() {
-                                Site::AttributeName
-                            } else {
-                                Site::AttributeWithValue
+                            match (attribute.value.is_some(), svg_context) {
+                                (true, _) => Site::AttributeWithValue,
+                                (false, true) => Site::SvgAttributeName,
+                                (false, false) => Site::AttributeName,
                             },
                             &mut found,
                             &mut blocks,
-                            || normal_html_context(root, node.parent.unwrap(), true),
+                            || html_context || (svg_context && attribute.value.is_none()),
                         ) {
                             return false;
                         }
                         if let Some(value) = attribute.value
                             && !self.record_fragments(
                                 value.span.slice(source),
-                                if name == "x-data" && value.quote == Quote::Double {
+                                if svg_context {
+                                    Site::SvgQuotedValue
+                                } else if name == "x-data" && value.quote == Quote::Double {
                                     Site::QuotedDataValue
                                 } else if name.starts_with(':')
                                     && !name.starts_with("::")
@@ -286,10 +314,7 @@ impl<'a> InlineProjection<'a> {
                                     Site::QuotedValue
                                 },
                                 &mut found,
-                                || {
-                                    value.quote != Quote::None
-                                        && normal_html_context(root, node.parent.unwrap(), true)
-                                },
+                                || value.quote != Quote::None && (html_context || svg_context),
                             )
                         {
                             return false;
@@ -654,7 +679,9 @@ impl<'a> InlineProjection<'a> {
                     | Site::QuotedDataValue
                     | Site::QuotedComponentBinding,
                 ) => true,
-                (Fragment::Echo(..) | Fragment::RawPhp(_), Site::AttributeName) => {
+                (Fragment::Echo(..), Site::SvgQuotedValue) => true,
+                (Fragment::Echo(..), Site::SvgAttributeName)
+                | (Fragment::Echo(..) | Fragment::RawPhp(_), Site::AttributeName) => {
                     text.starts_with(MARKER) && rest.len() == self.fragments[index].padding()
                 }
                 (Fragment::Echo(_, padding), Site::AttributeWithValue) => {
@@ -741,6 +768,16 @@ impl<'a> InlineProjection<'a> {
         }
         true
     }
+}
+
+fn svg_attribute_context(root: &Root<'_>, mut parent: NodeId) -> bool {
+    while let NodeKind::Element(element) = &root[parent].kind {
+        if element.namespace != Namespace::Svg || element.content != Content::Normal {
+            break;
+        }
+        parent = root[parent].parent.unwrap();
+    }
+    normal_html_context(root, parent, true)
 }
 
 impl Fragment<'_> {

@@ -29,7 +29,62 @@ pub enum FormatResult {
     /// The formatted output, which may match the original text.
     Formatted(String),
     /// The source was preserved. The message explains why formatting was skipped.
-    Skipped(&'static str),
+    Skipped(SkipReason),
+}
+
+/// Why a template was preserved instead of formatted.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SkipReason {
+    /// The unsupported construct or boundary that prevented formatting.
+    pub message: String,
+    /// One-based line in the original source, when it can be located reliably.
+    pub line: Option<usize>,
+}
+
+impl SkipReason {
+    fn new(message: impl Into<String>, line: Option<usize>) -> Self {
+        Self {
+            message: message.into(),
+            line,
+        }
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+// Projection slices borrow the original source. Synthetic boundaries (such as
+// an implicit @break) have no source location. Index once for large templates.
+struct SourceLines<'a> {
+    source: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> SourceLines<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut starts = vec![0];
+        for (index, byte) in source.bytes().enumerate() {
+            if byte == b'\n' || (byte == b'\r' && source.as_bytes().get(index + 1) != Some(&b'\n'))
+            {
+                starts.push(index + 1);
+            }
+        }
+        Self { source, starts }
+    }
+
+    fn line(&self, fragment: &str) -> Option<usize> {
+        let offset = (fragment.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
+        if offset.checked_add(fragment.len())? > self.source.len() {
+            return None;
+        }
+        Some(self.starts.partition_point(|start| *start <= offset))
+    }
 }
 
 pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
@@ -82,17 +137,24 @@ fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
         return engine.format_html(source).map(with_preamble);
     }
     let projection =
-        TemplateProjection::from_source(source, engine, component, false).or_else(|| {
+        TemplateProjection::from_source(source, engine, component, false).or_else(|reason| {
             if source.lines().any(starts_section) {
                 TemplateProjection::from_source(source, engine, component, true)
             } else {
-                None
+                Err(reason)
             }
         });
-    let Some(projection) = projection else {
-        return Ok(FormatResult::Skipped(
-            "unsupported or ambiguous Blade syntax",
-        ));
+    let projection = match projection {
+        Ok(projection) => projection,
+        Err(mut reason) => {
+            if let Some(line) = &mut reason.line {
+                *line += SourceLines::new(preamble)
+                    .line(&preamble[preamble.len()..])
+                    .unwrap_or(1)
+                    - 1;
+            }
+            return Ok(FormatResult::Skipped(reason));
+        }
     };
     let layout = if projection.has_self_closing_html {
         engine.format_blade_markup(&projection.html)
@@ -102,18 +164,20 @@ fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     let formatted = match layout {
         Ok(formatted) => formatted,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            return Ok(FormatResult::Skipped(
+            return Ok(FormatResult::Skipped(SkipReason::new(
                 "template could not be parsed as independent HTML fragments",
-            ));
+                None,
+            )));
         }
         Err(error) => return Err(error),
     };
     let formatted = component_bindings(&formatted, engine, true).unwrap_or(formatted);
     match projection.restore(&formatted, engine) {
         Some(restored) => Ok(with_preamble(restored)),
-        None => Ok(FormatResult::Skipped(
+        None => Ok(FormatResult::Skipped(SkipReason::new(
             "could not restore the original Blade syntax boundaries",
-        )),
+            None,
+        ))),
     }
 }
 
@@ -206,6 +270,7 @@ enum BoundaryKind {
 }
 
 struct Boundary<'a> {
+    line: Option<usize>,
     kind: BoundaryKind,
     text: BoundaryText<'a>,
     marker: String,
@@ -214,6 +279,7 @@ struct Boundary<'a> {
 
 enum BoundaryText<'a> {
     Line(Cow<'a, str>),
+    BareCustomDirective(&'a str),
     Omitted,
     Protected {
         opening: &'a str,
@@ -246,6 +312,7 @@ struct PhpTag<'a> {
 }
 
 struct Chain {
+    line: Option<usize>,
     name: String,
     ends: Vec<String>,
     branch: usize,
@@ -267,19 +334,30 @@ impl<'a> TemplateProjection<'a> {
         engine: &Engine,
         component: bool,
         adjacent_sections_are_declarations: bool,
-    ) -> Option<Self> {
+    ) -> Result<Self, SkipReason> {
         let php = &engine.php;
-        if source.contains(MARKER)
-            || source.contains(inline::MARKER)
-            || source.contains(SCRIPT_SOURCE_MARKER)
-            || split_line(source.trim_start_matches('\u{feff}'))
-                .0
-                .trim()
-                .strip_prefix("{{--")
-                .and_then(|line| line.strip_suffix("--}}"))
-                .is_some_and(|body| body.trim() == "blade-formatter-disable")
+        let source_lines = SourceLines::new(source);
+        if let Some(offset) = [MARKER, inline::MARKER, SCRIPT_SOURCE_MARKER]
+            .iter()
+            .filter_map(|marker| source.find(marker))
+            .min()
         {
-            return None;
+            return Err(SkipReason::new(
+                "source contains a reserved formatter marker",
+                source_lines.line(&source[offset..]),
+            ));
+        }
+        if split_line(source.trim_start_matches('\u{feff}'))
+            .0
+            .trim()
+            .strip_prefix("{{--")
+            .and_then(|line| line.strip_suffix("--}}"))
+            .is_some_and(|body| body.trim() == "blade-formatter-disable")
+        {
+            return Err(SkipReason::new(
+                "formatting disabled by blade-formatter-disable",
+                Some(1),
+            ));
         }
 
         let mut projection = Self {
@@ -291,6 +369,7 @@ impl<'a> TemplateProjection<'a> {
             script_sources: Vec::new(),
         };
         let mut masked = String::with_capacity(source.len());
+        let mut masked_locations = Vec::new();
         let mut chains = Vec::new();
         let custom_ends = CustomEnds::from_source(source);
         let mut pending = vec![source];
@@ -301,6 +380,8 @@ impl<'a> TemplateProjection<'a> {
             }
             let (line, next_line) = split_line(unprocessed);
             let content = line.trim();
+            let location = source_lines.line(content);
+            let issue = |message: String| SkipReason::new(message, location);
             if chains
                 .last()
                 .is_some_and(|chain: &Chain| chain.name == "case")
@@ -320,6 +401,7 @@ impl<'a> TemplateProjection<'a> {
             let html_ignore = comments::is_html_ignored_directive(content);
             if !has_blade_syntax_in_tag(line, tag.inside) && !html_ignore {
                 tag.consume(line);
+                masked_locations.push((masked.len(), location));
                 writeln!(masked, "{line}").unwrap();
                 writeln!(projection.html, "{line}").unwrap();
                 pending.push(next_line);
@@ -327,6 +409,8 @@ impl<'a> TemplateProjection<'a> {
             }
 
             if let Some((masked_line, count)) = mask_style_rules(line) {
+                tag.consume(&masked_line);
+                masked_locations.push((masked.len(), location));
                 writeln!(masked, "{masked_line}").unwrap();
                 writeln!(projection.html, "{line}").unwrap();
                 projection.style_rules += count;
@@ -337,7 +421,10 @@ impl<'a> TemplateProjection<'a> {
             let index = projection.boundaries.len();
             let mut add_blank_line = false;
             let (kind, text) = if content == END_CASE {
-                let previous = chains.pop()?.branch;
+                let previous = chains
+                    .pop()
+                    .ok_or_else(|| issue("unexpected case boundary".into()))?
+                    .branch;
                 unprocessed = next_line;
                 (BoundaryKind::Close { previous }, BoundaryText::Omitted)
             } else if !tag.inside
@@ -351,6 +438,7 @@ impl<'a> TemplateProjection<'a> {
                 unprocessed = remainder;
                 (BoundaryKind::Literal, text)
             } else if !tag.inside
+                && tag.raw_text != Some("title")
                 && let Some((echo, remainder)) = standalone_echo(unprocessed)
             {
                 unprocessed = remainder;
@@ -373,7 +461,9 @@ impl<'a> TemplateProjection<'a> {
                     BoundaryText::Line(Cow::Borrowed(content)),
                 )
             } else if !tag.inside && (content.starts_with("{{--") || html_ignore) {
-                let (text, remaining) = standalone_comment(unprocessed, php)?;
+                let (text, remaining) = standalone_comment(unprocessed, php).ok_or_else(|| {
+                    issue("unterminated or unsupported Blade comment or ignore region".into())
+                })?;
                 unprocessed = remaining;
                 (BoundaryKind::Literal, text)
             } else if !tag.inside
@@ -390,26 +480,35 @@ impl<'a> TemplateProjection<'a> {
                     closing_directive_with_text(content, chains.last()).unwrap_or(content),
                     "",
                 ));
-                let (name, arguments) = split_directive(head)?;
+                let (name, arguments) = split_directive(head).ok_or_else(|| {
+                    issue("malformed Blade directive or unterminated arguments".into())
+                })?;
                 let keyword = name.to_ascii_lowercase();
                 let section_declaration = adjacent_sections_are_declarations
                     && keyword == "section"
                     && is_condition(arguments)
                     && starts_section(unprocessed);
+                let mut bare_custom = false;
                 let kind = if keyword == "case" || keyword == "default" {
-                    let chain = chains.last_mut()?;
+                    let chain = chains
+                        .last_mut()
+                        .ok_or_else(|| issue(format!("@{name} has no matching @switch")))?;
                     let valid = match keyword.as_str() {
                         "case" => is_condition(arguments),
                         _ => arguments.is_empty() && !chain.saw_else,
                     };
                     if chain.name != "switch" || !valid {
-                        return None;
+                        return Err(issue(format!(
+                            "unexpected @{name} in @{} block",
+                            chain.name
+                        )));
                     }
                     if keyword == "default" {
                         chain.saw_else = true;
                     }
                     let switch = chain.branch;
                     chains.push(Chain {
+                        line: location,
                         name: "case".into(),
                         ends: vec!["break".into()],
                         branch: index,
@@ -420,7 +519,10 @@ impl<'a> TemplateProjection<'a> {
                     && arguments.is_empty()
                     && chains.last().is_some_and(|chain| chain.name == "case")
                 {
-                    let previous = chains.pop()?.branch;
+                    let previous = chains
+                        .pop()
+                        .ok_or_else(|| issue("unexpected case boundary".into()))?
+                        .branch;
                     add_blank_line =
                         starts_case_label(following(unprocessed, &pending).trim_start());
                     BoundaryKind::Close { previous }
@@ -433,9 +535,10 @@ impl<'a> TemplateProjection<'a> {
                     .or_else(|| custom_ends.opener(&keyword).map(|end| (vec![end], true)))
                 {
                     if !(optional && arguments.is_empty() || is_condition(arguments)) {
-                        return None;
+                        return Err(issue(format!("invalid or missing arguments for @{name}")));
                     }
                     chains.push(Chain {
+                        line: location,
                         name: keyword.clone(),
                         ends,
                         branch: index,
@@ -460,8 +563,11 @@ impl<'a> TemplateProjection<'a> {
                         BoundaryKind::Switch { previous }
                     } else if is_custom_leaf(&keyword, arguments) {
                         BoundaryKind::Literal
+                    } else if arguments.is_empty() && is_bare_custom_directive(&keyword) {
+                        bare_custom = true;
+                        BoundaryKind::Literal
                     } else {
-                        return None;
+                        return Err(issue(format!("unmatched or unsupported directive @{name}")));
                     }
                 };
                 let prefix = if space_before_arguments(&keyword) {
@@ -471,7 +577,9 @@ impl<'a> TemplateProjection<'a> {
                 } else {
                     Cow::Borrowed(&head[..head.len() - arguments.len()])
                 };
-                let text = if arguments.is_empty() {
+                let text = if bare_custom {
+                    BoundaryText::BareCustomDirective(content)
+                } else if arguments.is_empty() {
                     BoundaryText::Line(Cow::Borrowed(content))
                 } else {
                     BoundaryText::Directive {
@@ -484,11 +592,18 @@ impl<'a> TemplateProjection<'a> {
                 };
                 (kind, text)
             } else {
-                let (html, remaining) =
-                    projection
-                        .inline
-                        .project_line(unprocessed, php, tag.inside)?;
+                let (html, remaining) = projection
+                    .inline
+                    .project_line(unprocessed, php, tag.inside)
+                    .ok_or_else(|| {
+                        let (fragment, message) = projection.inline.failure.unwrap_or((
+                            unprocessed,
+                            "unterminated or unsupported inline Blade syntax",
+                        ));
+                        SkipReason::new(message, source_lines.line(fragment))
+                    })?;
                 tag.consume(&html);
+                masked_locations.push((masked.len(), location));
                 writeln!(masked, "{html}").unwrap();
                 writeln!(projection.html, "{html}").unwrap();
                 pending.push(remaining);
@@ -496,8 +611,10 @@ impl<'a> TemplateProjection<'a> {
             };
 
             let marker = format!("<!--{MARKER}-{index}-->");
+            masked_locations.push((masked.len(), location));
             writeln!(masked, "{marker}").unwrap();
             let boundary = Boundary {
+                line: location,
                 kind,
                 text,
                 marker,
@@ -516,36 +633,84 @@ impl<'a> TemplateProjection<'a> {
             pending.push(unprocessed);
         }
 
-        if (projection.boundaries.is_empty()
+        if let Some(chain) = chains.first() {
+            return Err(SkipReason::new(
+                format!(
+                    "unclosed @{} block; expected {}",
+                    chain.name,
+                    chain
+                        .ends
+                        .iter()
+                        .map(|end| format!("@{end}"))
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                ),
+                chain.line,
+            ));
+        }
+        if projection.boundaries.is_empty()
             && projection.inline.is_empty()
             && projection.style_rules == 0
-            && !component)
-            || !chains.is_empty()
-            || !projection.has_supported_contexts(&masked, &engine.component_prefixes)
+            && !component
         {
-            return None;
+            return Err(SkipReason::new(
+                "no safely formattable Blade syntax found",
+                None,
+            ));
         }
+        projection.has_supported_contexts(
+            &masked,
+            &masked_locations,
+            &engine.component_prefixes,
+        )?;
         if let Some(html) = projection.inline.separate_attribute_names(&projection.html) {
             projection.html = html;
         }
         if let Some(html) = component_bindings(&projection.html, engine, false) {
             projection.html = html;
         }
-        Some(projection)
+        Ok(projection)
     }
 
-    fn has_supported_contexts(&mut self, masked: &str, prefixes: &[String]) -> bool {
+    fn has_supported_contexts(
+        &mut self,
+        masked: &str,
+        locations: &[(usize, Option<usize>)],
+        prefixes: &[String],
+    ) -> Result<(), SkipReason> {
+        let issue = |line| {
+            SkipReason::new(
+                "Blade syntax is in an unsupported HTML, attribute, script, or style context",
+                line,
+            )
+        };
         let allocator = Allocator::default();
-        let Ok(parsed) = parse_for_format(
+        let location = |offset: usize| {
+            locations
+                .get(
+                    locations
+                        .partition_point(|(start, _)| *start <= offset)
+                        .checked_sub(1)?,
+                )
+                .and_then(|(_, line)| *line)
+        };
+        let parsed = parse_for_format(
             &allocator,
             masked,
             &HtmlishFormatOptions {
                 variant: HtmlishVariant::Xhtml,
                 ..HtmlishFormatOptions::default()
             },
-        ) else {
-            return false;
-        };
+        )
+        .map_err(|error| {
+            SkipReason::new(
+                format!("template HTML could not be parsed: {error}"),
+                error
+                    .labels
+                    .first()
+                    .and_then(|label| location(label.offset() as usize)),
+            )
+        })?;
         // Every sentinel must be a whole HTML comment in normal markup. In
         // particular, a sentinel in an attribute, comment, script, or style
         // will not be a comment node of its own.
@@ -578,8 +743,18 @@ impl<'a> TemplateProjection<'a> {
                     } else {
                         embedded::style_variant(element, parsed.source).map(Language::Style)
                     };
+                    let boundary_line = self
+                        .boundaries
+                        .get(parents.len())
+                        .and_then(|boundary| boundary.line);
                     let Some(language) = language else {
-                        return false;
+                        return Err(SkipReason::new(
+                            format!(
+                                "unsupported language for Blade directives in <{}>",
+                                element.key
+                            ),
+                            boundary_line,
+                        ));
                     };
                     let first = self
                         .boundaries
@@ -594,7 +769,13 @@ impl<'a> TemplateProjection<'a> {
                         parent,
                         &mut replacements,
                     ) else {
-                        return false;
+                        return Err(SkipReason::new(
+                            format!(
+                                "Blade boundaries split unsupported code in <{}>",
+                                element.key
+                            ),
+                            boundary_line,
+                        ));
                     };
                     if matches!(language, Language::Script(_)) {
                         if let Some(attribute) = element.attributes.iter().find(|attribute| {
@@ -607,7 +788,7 @@ impl<'a> TemplateProjection<'a> {
                             let Some((prefix, _)) =
                                 first.as_deref().and_then(|marker| text.split_once(marker))
                             else {
-                                return false;
+                                return Err(issue(location(node.span.start as usize)));
                             };
                             let tag = element.start_tag.slice(parsed.source);
                             let name = attribute.name.slice(parsed.source);
@@ -630,15 +811,21 @@ impl<'a> TemplateProjection<'a> {
             if let NodeKind::Element(element) = &node.kind
                 && is_component(element.name.slice(parsed.source), prefixes)
             {
-                let ambiguous_binding = element.attributes.iter().any(|attribute| {
+                let ambiguous_binding = element.attributes.iter().find(|attribute| {
                     let name = attribute.name.slice(parsed.source);
                     if let Some(variable) = name.strip_prefix(":$") {
                         return attribute.value.is_some() || !is_variable_name(variable);
                     }
                     name.starts_with(':') && !name.starts_with("::") && attribute.value.is_none()
                 });
-                if ambiguous_binding {
-                    return false;
+                if let Some(attribute) = ambiguous_binding {
+                    return Err(SkipReason::new(
+                        format!(
+                            "ambiguous component binding `{}`",
+                            attribute.name.slice(parsed.source)
+                        ),
+                        location(attribute.name.start as usize),
+                    ));
                 }
             }
             if !matches!(node.kind, NodeKind::Comment(_)) {
@@ -649,20 +836,23 @@ impl<'a> TemplateProjection<'a> {
                 continue;
             }
             let Some(boundary) = self.boundaries.get_mut(parents.len()) else {
-                return false;
+                return Err(issue(location(node.span.start as usize)));
             };
             let Some(parent) = node.parent else {
-                return false;
+                return Err(issue(location(node.span.start as usize)));
             };
             if comment != boundary.marker {
-                return false;
+                return Err(issue(location(node.span.start as usize)));
             }
             if !normal_html_context(parsed.root, parent, true) {
-                return false;
+                return Err(issue(boundary.line));
             }
 
             if !record_parent(boundary, &mut parents, parent) {
-                return false;
+                return Err(SkipReason::new(
+                    "Blade branches cross HTML tag boundaries",
+                    boundary.line,
+                ));
             }
             if !matches!(boundary.kind, BoundaryKind::Literal)
                 && !normal_html_context(parsed.root, parent, false)
@@ -678,14 +868,14 @@ impl<'a> TemplateProjection<'a> {
                 .inline
                 .validate(parsed.root, parsed.source, prefixes, &scripts)
         {
-            return false;
+            return Err(issue(None));
         }
         if !replacements.is_empty() {
             let mut html = String::with_capacity(self.html.len());
             let mut remaining = self.html.as_str();
             for (markup, script) in replacements {
                 let Some((before, after)) = remaining.split_once(&markup) else {
-                    return false;
+                    return Err(issue(None));
                 };
                 html.push_str(before);
                 html.push_str(&script);
@@ -695,10 +885,10 @@ impl<'a> TemplateProjection<'a> {
             self.html = html;
         }
         let Some(html) = self.inline.protect_literals(&self.html) else {
-            return false;
+            return Err(issue(None));
         };
         self.html = html;
-        true
+        Ok(())
     }
 
     fn restore(&self, html: &str, engine: &Engine) -> Option<String> {
@@ -781,6 +971,7 @@ impl<'a> TemplateProjection<'a> {
             let mut last_separator = newline;
             match &boundary.text {
                 BoundaryText::Line(text) => blade.push_str(text),
+                BoundaryText::BareCustomDirective(text) => blade.push_str(text),
                 BoundaryText::Omitted => unreachable!(),
                 BoundaryText::Protected {
                     opening,
@@ -1372,6 +1563,7 @@ struct OpenTag {
     inside: bool,
     quote: Option<char>,
     comment: bool,
+    raw_text: Option<&'static str>,
 }
 
 impl OpenTag {
@@ -1387,6 +1579,24 @@ impl OpenTag {
                 text = after;
                 continue;
             }
+            if !self.inside
+                && let Some(raw) = self.raw_text
+            {
+                let Some(end) = text.match_indices("</").find_map(|(offset, _)| {
+                    let tail = &text[offset + 2..];
+                    let (name, rest) = tail.split_at_checked(raw.len())?;
+                    (name.eq_ignore_ascii_case(raw)
+                        && (rest.is_empty()
+                            || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>')))
+                    .then_some(rest)
+                }) else {
+                    return;
+                };
+                self.raw_text = None;
+                self.inside = true;
+                text = end;
+                continue;
+            }
             let rest = &text[character.len_utf8()..];
             if !self.inside && text.starts_with("<!--") {
                 self.comment = true;
@@ -1397,6 +1607,7 @@ impl OpenTag {
                 match self.quote {
                     Some(delimiter) if character == delimiter => self.quote = None,
                     None if matches!(character, '\'' | '"') => self.quote = Some(character),
+                    None if text.starts_with("/>") => self.raw_text = None,
                     None if character == '>' => self.inside = false,
                     _ => {}
                 }
@@ -1404,6 +1615,13 @@ impl OpenTag {
                 && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
             {
                 self.inside = true;
+                let name = rest
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+                    .next()
+                    .unwrap();
+                self.raw_text = ["script", "style", "textarea", "title"]
+                    .into_iter()
+                    .find(|raw| name.eq_ignore_ascii_case(raw));
             }
             text = rest;
         }
@@ -1511,6 +1729,7 @@ fn block_opener(name: &str, arguments: &str) -> Option<(&'static [&'static str],
         "guest" => (&["endguest"], true),
         "production" => (&["endproduction"], true),
         "env" => (&["endenv"], false),
+        "persist" => (&["endpersist"], false),
         "can" => (&["endcan"], false),
         "cannot" => (&["endcannot"], false),
         "canany" => (&["endcanany"], false),
@@ -1580,6 +1799,16 @@ fn is_custom_leaf(name: &str, arguments: &str) -> bool {
         && is_condition(arguments)
 }
 
+fn is_bare_custom_directive(name: &str) -> bool {
+    !name.starts_with("end")
+        && !name.starts_with("else")
+        && !matches!(
+            name,
+            "verbatim" | "empty" | "show" | "stop" | "append" | "overwrite"
+        )
+        && !is_argument_leaf(name)
+}
+
 fn escaped_directive(source: &str) -> bool {
     split_directive(&source[1..])
         .is_some_and(|(_, arguments)| arguments.is_empty() || is_condition(arguments))
@@ -1622,6 +1851,7 @@ fn is_alternate(opener: &str, name: &str, arguments: &str) -> bool {
             | "prepend"
             | "pushonce"
             | "prependonce"
+            | "persist"
     ) {
         return false;
     }
@@ -1648,14 +1878,45 @@ fn is_alternate(opener: &str, name: &str, arguments: &str) -> bool {
 fn is_leaf(name: &str, arguments: &str) -> bool {
     match name {
         "csrf" | "true" | "false" | "this" => arguments.is_empty(),
+        "fonts" | "fluxscripts" | "fluxappearance" => {
+            arguments.is_empty() || is_condition(arguments)
+        }
         "section" | "slot" => is_condition(arguments) && has_multiple_arguments(arguments),
         "break" | "continue" => arguments.is_empty() || is_condition(arguments),
-        "extends" | "include" | "includeif" | "includewhen" | "includeunless" | "includefirst"
-        | "includeisolated" | "yield" | "stack" | "lang" | "choice" | "json" | "js" | "method"
-        | "props" | "aware" | "php" | "class" | "style" | "checked" | "selected" | "disabled"
-        | "readonly" | "required" | "script" | "entangle" => is_condition(arguments),
-        _ => false,
+        _ => is_argument_leaf(name) && is_condition(arguments),
     }
+}
+
+fn is_argument_leaf(name: &str) -> bool {
+    matches!(
+        name,
+        "extends"
+            | "include"
+            | "includeif"
+            | "includewhen"
+            | "includeunless"
+            | "includefirst"
+            | "includeisolated"
+            | "yield"
+            | "stack"
+            | "lang"
+            | "choice"
+            | "json"
+            | "js"
+            | "method"
+            | "props"
+            | "aware"
+            | "php"
+            | "class"
+            | "style"
+            | "checked"
+            | "selected"
+            | "disabled"
+            | "readonly"
+            | "required"
+            | "script"
+            | "entangle"
+    )
 }
 
 fn is_condition(expression: &str) -> bool {

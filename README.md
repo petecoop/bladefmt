@@ -126,6 +126,15 @@ string if the formatter skips the template. Use
 settings as the CLI. The path can refer to an unsaved buffer. Reuse the
 formatter for inputs that share those settings, or call
 `format_with_outcome` to get the reason a template was skipped.
+`FormatResult::Skipped` contains a `SkipReason` with a `message` and an optional
+one-based `line` in the original source. The CLI includes these details too:
+
+```text
+view.blade.php skipped (line 12: unclosed @if block; expected @endif)
+```
+
+For failures where a source location cannot be determined reliably, the message
+omits the line number. Skipped templates are preserved unchanged.
 
 ## License
 
