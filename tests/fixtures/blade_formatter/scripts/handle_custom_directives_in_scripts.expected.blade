@@ -2,13 +2,13 @@
 
 @section('scripts')
     <script>
-        $(document).ready(function() {
+        $(document).ready(function () {
             @foo('submitSuccessInit', 2, new Foo()->bar())
 
             @if (request('token'))
-                foo
+                foo;
             @else
-                bar
+                bar;
             @endif
         });
     </script>

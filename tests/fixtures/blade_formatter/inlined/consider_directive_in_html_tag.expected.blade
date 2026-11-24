@@ -16,15 +16,17 @@
                     <li class="division"></li>
                 </ul>
                 <div class="contentarea">
-                    <details-tab previous-page-url="{{ route('frontend.element_list.index') }}"
+                    <details-tab
+                        previous-page-url="{{ route('frontend.element_list.index') }}"
                         :is-next-end-date="{{ $isNextEndDate }}"
-                        @if ($detail['element_id'] !== null) cancellation-date-registration-url="{{ route('frontend.element_list.detail..cancel', [$detail['id'], $detail['element_id']]) }}" @endif>
+                        @if ($detail['element_id'] !== null)
+                        cancellation-date-registration-url="{{ route('frontend.element_list.detail..cancel', [$detail['id'], $detail['element_id']]) }}"
+                        @endif
+                    >
                         <template v-slot:tab1>
                             <div class="app-info-list">
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['currentor_type'] }}
@@ -32,9 +34,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['room_number'] === 'foo' ? '-' : $detail['room_number'] }}
@@ -42,9 +42,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['or_last_name'] }}
@@ -53,9 +51,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['status'] }}
@@ -63,9 +59,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['start_date'] }}
@@ -73,9 +67,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['end_date'] ?: '-' }}
@@ -83,9 +75,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['proratable'] }}
@@ -93,9 +83,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        foo
-                                    </p>
+                                    <p class="title">foo</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             <span class="smalltitle">type</span>
@@ -125,9 +113,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        note
-                                    </p>
+                                    <p class="title">note</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['note'] ?: 'none' }}
@@ -135,15 +121,21 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        bar
-                                    </p>
+                                    <p class="title">bar</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             @if ($detail['element_id'] !== null)
-                                                <box :="{{ $detail->details($detail['element_id'])->get() }}"
-                                                    delete-url="{{ route('frontend.element_list.detail.delete', [request()->route('element_id'), $detail['element_id']]) }}"
-                                                    upload-url="{{ route('frontend.element_list.detail.create', [request()->route('element_id'), $detail['element_id']]) }}">
+                                                <box
+                                                    :="{{ $detail->details($detail['element_id'])->get() }}"
+                                                    delete-url="{{ route('frontend.element_list.detail.delete', [
+                                                        request()->route('element_id'),
+                                                        $detail['element_id'],
+                                                    ]) }}"
+                                                    upload-url="{{ route('frontend.element_list.detail.create', [
+                                                        request()->route('element_id'),
+                                                        $detail['element_id'],
+                                                    ]) }}"
+                                                >
                                                 </box>
                                             @else
                                                 error
@@ -156,9 +148,7 @@
                         <template v-slot:tab2>
                             <div class="app-info-list">
                                 <div class="item">
-                                    <p class="title">
-                                        type
-                                    </p>
+                                    <p class="title">type</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['next_type'] }}
@@ -166,9 +156,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        title
-                                    </p>
+                                    <p class="title">title</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['next_room'] === 'external' ? '-' : $detail['next_room'] }}
@@ -176,9 +164,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        name
-                                    </p>
+                                    <p class="title">name</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['last_name'] }}
@@ -187,9 +173,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        condition
-                                    </p>
+                                    <p class="title">condition</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['status'] }}
@@ -197,9 +181,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        start
-                                    </p>
+                                    <p class="title">start</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['next_start_date'] }}
@@ -207,9 +189,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        end
-                                    </p>
+                                    <p class="title">end</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['next_end_date'] ?: '-' }}
@@ -217,9 +197,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        proratable
-                                    </p>
+                                    <p class="title">proratable</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['proratable'] }}
@@ -227,9 +205,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        info
-                                    </p>
+                                    <p class="title">info</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             <span class="smalltitle">size</span>
@@ -259,9 +235,7 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        note
-                                    </p>
+                                    <p class="title">note</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             {{ $detail['next_note'] ?: 'none' }}
@@ -269,15 +243,21 @@
                                     </div>
                                 </div>
                                 <div class="item">
-                                    <p class="title">
-                                        none
-                                    </p>
+                                    <p class="title">none</p>
                                     <div class="app-info-list-content">
                                         <p class="item -bggray">
                                             @if ($detail['next_element_id'] !== null)
-                                                <box :="{{ $detail->details($detail['next_element_id'])->get() }}"
-                                                    delete-url="{{ route('frontend.element_list.detail.delete', [request()->route('element_id'), $detail['next_element_id']]) }}"
-                                                    upload-url="{{ route('frontend.element_list.detail.create', [request()->route('element_id'), $detail['next_element_id']]) }}">
+                                                <box
+                                                    :="{{ $detail->details($detail['next_element_id'])->get() }}"
+                                                    delete-url="{{ route('frontend.element_list.detail.delete', [
+                                                        request()->route('element_id'),
+                                                        $detail['next_element_id'],
+                                                    ]) }}"
+                                                    upload-url="{{ route('frontend.element_list.detail.create', [
+                                                        request()->route('element_id'),
+                                                        $detail['next_element_id'],
+                                                    ]) }}"
+                                                >
                                                 </box>
                                             @else
                                                 error

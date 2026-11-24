@@ -5,21 +5,21 @@
                 "id": {{ $coin->id }},
                 "name": "{{ $coin->name }}"
             },
-        @empty
-            @if ($user)
-                {
-                    "id": {{ $coin->id }},
-                    "name": "{{ $coin->name }}"
+                @empty
+        @if ($user)
+            {
+                "id": {{ $coin->id }},
+              "name": "{{ $coin->name }}"
                 },
             @else
-                aaa
-                @if ($foo)
-                    array.push([
-                        "foo",
-                        "bar",
-                        "zzz"
-                    ]);
-                @endif
+            aaa
+@if($foo)
+array.push([
+"foo",
+"bar",
+"zzz"
+]);
+@endif
             @endif
         @endforelse
 
@@ -27,9 +27,9 @@
             aaa
         @endif
         @empty($aaa)
-            aaa
-        @endempty
+    aaa
+    @endempty
         @empty($aaa)
-        @endempty
+    @endempty
     ];
 </script>

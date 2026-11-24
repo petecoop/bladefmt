@@ -6,11 +6,7 @@
 @section('content')
     <section id="content">
         <div class="container mod-users-pd-h">
-            <div @class([
-                'pf-users-branch__list',
-                'pf-1' => $active,
-                'pf-2' => !$active,
-            ])>
+            <div @class(['pf-users-branch__list', 'pf-1' => $active, 'pf-2' => !$active])>
                 <div></div>
                 <p>@lang('users.index')</p>
             </div>
@@ -19,7 +15,7 @@
                 <ul @class(['pf-users-branch__list'])>
                     @foreach ($tree as $users)
                         <li>
-                            <img src="{{ asset('img/frontend/icon/branch-arrow.svg') }}" alt="branch_arrow">
+                            <img src="{{ asset('img/frontend/icon/branch-arrow.svg') }}" alt="branch_arrow" />
                             {{ link_to_route('frontend.users.user.show', $users['name'], $users['_id']) }}
                         </li>
                     @endforeach

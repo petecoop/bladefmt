@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -66,22 +66,9 @@ fn assert_output(actual: &[u8], expected: &[u8], pass: &str) {
 fn check_fixture(group: &str, name: &str, options: &str) {
     let directory = Path::new(FIXTURES).join(group);
     let input_path = directory.join(format!("{name}.input.blade"));
-    let (expected_path, expected, reference) = [
-        (".bladefmt", "Blade preservation reference"),
-        (".oxfmt", "Oxfmt reference"),
-        (".mago", "Mago reference"),
-        ("", "upstream reference"),
-    ]
-    .into_iter()
-    .find_map(|(suffix, reference)| {
-        let path = directory.join(format!("{name}{suffix}.expected.blade"));
-        match fs::read(&path) {
-            Ok(expected) => Some((path, expected, reference)),
-            Err(error) if !suffix.is_empty() && error.kind() == ErrorKind::NotFound => None,
-            Err(error) => panic!("could not read {}: {error}", path.display()),
-        }
-    })
-    .expect("upstream fixture reference");
+    let expected_path = directory.join(format!("{name}.expected.blade"));
+    let expected = fs::read(&expected_path)
+        .unwrap_or_else(|error| panic!("could not read {}: {error}", expected_path.display()));
 
     let options: Value = serde_json::from_str(options).expect("parse upstream options");
     let preservation = options["expectPreserved"].as_str();
@@ -147,20 +134,17 @@ fn check_fixture(group: &str, name: &str, options: &str) {
     if !unmapped.is_empty() {
         eprintln!("Upstream options without a bladefmt mapping: {unmapped}");
     }
-    let (expected_path, expected) = if let Some(reason) = preservation {
+    if let Some(reason) = preservation {
         assert!(
             String::from_utf8_lossy(&actual.stderr).contains("skipped"),
             "expected formatter to preserve ambiguous input ({reason})"
         );
         let source = fs::read(&input_path).unwrap();
-        assert_output(&actual.stdout, &source, reason);
-        (input_path, source)
-    } else {
-        assert_output(&actual.stdout, &expected, reference);
-        (expected_path, expected)
-    };
+        assert_output(&expected, &source, reason);
+    }
+    assert_output(&actual.stdout, &expected, "formatted output");
 
-    // Feed the matched reference back through bladefmt to check idempotence.
+    // Feed the expected output back through bladefmt to check idempotence.
     let second_pass = format_fixture(&expected_path, config_file.path());
     assert_output(&second_pass.stdout, &expected, "idempotence check");
     assert!(

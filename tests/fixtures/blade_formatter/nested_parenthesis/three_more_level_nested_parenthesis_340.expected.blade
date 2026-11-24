@@ -1,14 +1,14 @@
 <div>
     @if (count($foo->bar(Auth::user(), Request::path())) >= 1)
-        foo
+    foo
     @endif
     @if (count($foo->bar(Auth::user($baz->method()), Request::path())) >= 1)
-        foo
+    foo
     @endif
     @foreach (Auth::users($my->users($as->foo)) as $user)
-        foo
+    foo
     @endif
     @isset($user->foo($user->bar($user->baz())))
-        foo
+    foo
     @endisset
 </div>

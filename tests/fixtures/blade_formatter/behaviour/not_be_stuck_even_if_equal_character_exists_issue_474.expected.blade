@@ -2,18 +2,14 @@
     <table>
         <tr>
             @if ($potRR == true)
-                <td wire:key='{{ $this->getRandomStr() }}'>
-                    -
-                </td>
+                <td wire:key="{{ $this->getRandomStr() }}">-</td>
             @else
                 @if ($tasks->isNotEmpty())
                     @foreach ($tasks->where('id', '=', 1) as $task)
                         <p>dd</p>
                     @endforeach
                 @else
-                    <td wire:key='{{ $this->getRandomStr() }}' wire:click='openAssignTaskModal({{ $pot->id }})'>
-                        -
-                    </td>
+                    <td wire:key="{{ $this->getRandomStr() }}" wire:click="openAssignTaskModal({{ $pot->id }})">-</td>
                 @endif
             @endif
         </tr>

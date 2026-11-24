@@ -3,10 +3,10 @@
 The 322 input and expected-output pairs come from the inline assertions,
 snapshots, and CLI fixture comparisons in [shufo/blade-formatter
 1.44.6](https://github.com/shufo/blade-formatter/tree/92098fbdc2dbaa139d1c3bccf2ef1d48b47de037/__tests__).
-The upstream MIT license is in [LICENSE](LICENSE). Each pair preserves the
-strings used in the upstream comparison, including intentional whitespace and
-line endings. CLI invocations exercising the same pair with the same effective
-formatting options share a case. The corpus covers template output comparisons.
+The upstream MIT license is in [LICENSE](LICENSE). The fixtures preserve
+intentional whitespace and line endings. CLI invocations exercising the same
+pair with the same effective formatting options share a case. The corpus covers
+template output comparisons.
 Upstream help, error-only, module-loading, and CLI plumbing tests are outside
 that scope.
 
@@ -19,16 +19,14 @@ cargo test --test blade_formatter -- --list
 ```
 
 These fixtures run by default as part of `cargo test` and are the main
-formatting suite. Use upstream indentation and directive placement when
-implementing formatter behavior. Each test compares bladefmt's stdout
-to the expected bytes, then checks that formatting the matched output again
-leaves it unchanged. Failures report the first differing line with whitespace
-escaped.
+formatting suite. Each test formats `<case>.input.blade`, compares bladefmt's
+stdout byte for byte with `<case>.expected.blade`, and formats the expected
+output again to check idempotence. Failures report the first differing line
+with whitespace escaped.
 
 For inputs with ambiguous boundaries, `expectPreserved` records the specific
-reason in [cases.rs](cases.rs). The test exercises the same CLI path and
-requires both unchanged source bytes and its skip diagnostic. The imported
-expected output remains available alongside the input.
+reason in [cases.rs](cases.rs). The expected output is a byte-for-byte copy of
+the input, and the test also requires a skip diagnostic.
 
 Fixture groups follow the upstream test filenames. The package import tests
 contribute template comparisons under `imports` and `tailwind`. Each case has
@@ -45,13 +43,20 @@ case that depends on an unmapped option.
 The harness disables Tailwind sorting unless a case enables it, matching
 the options used to produce the reference outputs.
 
-## Independently verified formatter output
+## Reviewing upstream differences
 
-A sibling `<case>.oxfmt.expected.blade` takes precedence when the pinned
-Oxfmt CLI (0.79.0) verifies a difference in shared formatting, such as
-CSS spacing, HTML line wrapping, or class order. The original
-upstream bytes remain in `<case>.expected.blade`. The harness still requires
-a bladefmt mapping for every upstream option the case uses.
+When bladefmt's expected output differs from the original blade-formatter
+output, `<case>.reference.blade` holds the original bytes for review.
+Compare those files directly. The harness reads the input and expected files.
+
+```sh
+cd tests/fixtures/blade_formatter
+rg --files -g '*.reference.blade'
+diff -u builtin_directives/verbatim.reference.blade builtin_directives/verbatim.expected.blade
+```
+
+Differences in shared formatting, such as CSS spacing, HTML line wrapping,
+and class order, were checked with the pinned Oxfmt CLI (0.79.0).
 
 For plain HTML, feed the input to Oxfmt with `--stdin-filepath input.html`
 and the same line width, indentation, and line ending settings the harness
@@ -71,8 +76,8 @@ already in the order asserted by upstream. For named slots, use the common
 after formatting. For `@verbatim`, keep the raw region byte-for-byte and use
 the indentation of a placeholder comment for the opening directive.
 
-A sibling `<case>.mago.expected.blade` covers differences verified with the
-Mago CLI (1.59.0). Some Oxfmt references also use Mago for the PHP portions.
+Differences in PHP formatting were checked with the Mago CLI (1.59.0).
+Some Oxfmt-verified outputs also use Mago for the PHP portions.
 Wrap each PHP fragment in one `if (true) { … }` per level of expected
 indentation. Add one more level for `@php` bodies. Format Blade echoes as
 parenthesized expression statements and directive argument lists as calls.
@@ -90,13 +95,10 @@ class order but collapse the empty element to one line. For class lists with
 Blade, restore the complete expressions or conditional groups after checking
 the HTML layout and class whitespace with Oxfmt.
 
-## Blade preservation references
+## Blade preservation differences
 
-A `.bladefmt.expected.blade` sibling takes precedence over the independent
-formatter references when restoring Blade requires different output for safety.
-The original upstream and Oxfmt references remain unchanged. These references
-retain Oxfmt's layout while preserving source delimiters in JavaScript literals
-containing echoes (`cli/complicated_directive_in_script_tag`, `cli/large_file`,
+Some expected outputs retain Oxfmt's layout while preserving source delimiters
+in JavaScript literals containing echoes (`cli/complicated_directive_in_script_tag`, `cli/large_file`,
 and `options/use_tabs_inside_script_tag_if_usetabs_option_passed`), or choosing
 an HTML attribute delimiter using its restored PHP value
 (`cli/runtime_config_test_no_single_quote`).

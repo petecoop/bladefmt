@@ -19,17 +19,14 @@
 
     const a = 0;
 
-
     @foreach ($users as $user)
         let b = 1;
     @endforeach
 
     var rows = prompt("How many rows for your multiplication table?");
     var cols = prompt("How many columns for your multiplication table?");
-    if (rows == "" || rows == null)
-        rows = 10;
-    if (cols == "" || cols == null)
-        cols = 10;
+    if (rows == "" || rows == null) rows = 10;
+    if (cols == "" || cols == null) cols = 10;
 
     @if ($user)
         createTable(rows, cols);
@@ -43,8 +40,7 @@
         for (i = 1; i <= rows; i++) {
             output = output + "<tr>";
             while (j <= cols) {
-                output = output + "<td>" + i * j +
-                    "</td>";
+                output = output + "<td>" + i * j + "</td>";
                 j = j + 1;
             }
             output = output + "</tr>";

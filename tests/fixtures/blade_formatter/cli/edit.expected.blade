@@ -1,7 +1,9 @@
 @extends('frontend.layouts.app')
 @section('head')
 @endsection
-@section('title') bar @endsection
+@section('title')
+    bar
+@endsection
 @section('content')
     <section id="content">
         <div class="container mod-user-pd-h">
@@ -19,9 +21,11 @@
                 <li>
                     <p>{!! Form::label('parent_id', __('user.parent')) !!}</p>
                     <div class="mod-width">
-                        <user-auto-complete name="parent_user_name"
+                        <user-auto-complete
+                            name="parent_user_name"
                             user_name="{{ \Illuminate\Support\Arr::first($parents)['name'] }}"
-                            dusk="user-auto-complete"></user-auto-complete>
+                            dusk="user-auto-complete"
+                        ></user-auto-complete>
                     </div>
                 </li>
                 <li>

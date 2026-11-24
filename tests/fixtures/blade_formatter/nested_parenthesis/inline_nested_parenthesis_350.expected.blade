@@ -5,6 +5,13 @@
         {{ asset(auth()->user($aaaa['bbb'])->aaa('aaa')) }}
         {{ $user }}
         {{ auth()->user(['bar', 'ccc'])->foo('aaa') }}
-        {{ asset(auth()->user(['bar', 'ccc'])->tooooooooooooooooooooooooooooooooooolongmethod('aaa')->chained()->tooooooooooooooooooooooooooo()->long()) }}
+        {{ asset(
+            auth()
+                ->user(['bar', 'ccc'])
+                ->tooooooooooooooooooooooooooooooooooolongmethod('aaa')
+                ->chained()
+                ->tooooooooooooooooooooooooooo()
+                ->long(),
+        ) }}
     </div>
 @endif

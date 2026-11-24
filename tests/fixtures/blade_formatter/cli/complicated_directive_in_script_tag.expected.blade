@@ -10,8 +10,8 @@
             maxFilesize: 2,
             filesizeBase: 1024,
             acceptedFiles: "image/jpg,image/jpeg,image/png",
-            init: function() {
-                this.renderExistingServerFiles = function(files, fileUrls, response) {
+            init: function () {
+                this.renderExistingServerFiles = function (files, fileUrls, response) {
                     for (const file in files) {
                         if (Object.hasOwnProperty.call(files, file)) {
                             const element = files[file];
@@ -23,16 +23,12 @@
                         }
                     }
                     this.emit("successmultiple", files, response, false);
-                }
+                };
 
                 @isset($item->images)
                     let files = [];
                     let fileUrls = [];
-                    let response = {
-                        status: "success",
-                        fileHashes: [],
-                        imageIds: []
-                    };
+                    let response = { status: "success", fileHashes: [], imageIds: [] };
                     @foreach ($item->images as $image)
                         @php
                             $imageUrl = asset('img/' . $image->image_hash);
@@ -51,13 +47,13 @@
                             status: Dropzone.SUCCESS,
                         });
 
-                        fileUrls.push("{{ $imageUrl }}")
-                        response.fileHashes.push("{{ $image->image_hash }}")
-                        response.imageIds.push("{{ $image->id }}")
+                        fileUrls.push("{{ $imageUrl }}");
+                        response.fileHashes.push("{{ $image->image_hash }}");
+                        response.imageIds.push("{{ $image->id }}");
                     @endforeach
                     this.renderExistingServerFiles(files, fileUrls, response);
                 @endisset
             },
-        }
+        };
     </script>
 @endpush

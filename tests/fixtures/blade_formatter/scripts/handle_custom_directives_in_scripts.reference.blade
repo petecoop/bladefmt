@@ -1,0 +1,15 @@
+@extends('layouts.parent-layout')
+
+@section('scripts')
+    <script>
+        $(document).ready(function() {
+            @foo('submitSuccessInit', 2, new Foo()->bar())
+
+            @if (request('token'))
+                foo
+            @else
+                bar
+            @endif
+        });
+    </script>
+@endsection
