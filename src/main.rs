@@ -12,6 +12,7 @@ use bladefmt::{FormatResult, Formatter};
 const HELP: &str = "\
 Usage: bladefmt [--check | --write] [--config PATH] [PATH]...
        bladefmt [--config PATH] --stdin-filepath FILE.blade.php
+       bladefmt version | -v | --version
 
 PATH accepts files, directories, and quoted globs. Prefix an exclusion with
 '!', for example '!**/fixtures/*.blade.php'. With no positive paths, search
@@ -35,7 +36,13 @@ struct Options {
     allow_empty: bool,
 }
 
-fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>, String> {
+enum Command {
+    Format(Options),
+    Help,
+    Version,
+}
+
+fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut mode = None;
     let mut targets = Vec::new();
     let mut stdin_path = None;
@@ -49,7 +56,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
                 .ok_or_else(|| format!("missing value for {}", arg.to_string_lossy()))
         };
         match arg.to_str() {
-            Some("-h" | "--help") => return Ok(None),
+            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("version" | "-v" | "--version") => return Ok(Command::Version),
             Some("--check" | "--write") if mode.is_none() => {
                 mode = Some(if arg == "--check" {
                     Mode::Check
@@ -90,7 +98,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
             return Err("--stdin-filepath expects a .blade.php path".into());
         }
     }
-    Ok(Some(Options {
+    Ok(Command::Format(Options {
         mode: mode.unwrap_or(Mode::Write),
         targets,
         stdin_path,
@@ -170,9 +178,13 @@ fn format_file(path: &Path, config: Option<&Path>, mode: Mode) -> io::Result<boo
 
 fn main() -> ExitCode {
     let result = match parse_args(env::args_os().skip(1)) {
-        Ok(Some(options)) => run(options).map_err(|error| error.to_string()),
-        Ok(None) => {
+        Ok(Command::Format(options)) => run(options).map_err(|error| error.to_string()),
+        Ok(Command::Help) => {
             println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Command::Version) => {
+            println!("bladefmt ({})", env!("BLADEFMT_COMMIT"));
             return ExitCode::SUCCESS;
         }
         Err(error) => Err(format!("{error}\n\n{HELP}")),
