@@ -42,6 +42,8 @@ into bladefmt's config. [cases.rs](cases.rs) records explicit upstream
 settings. When an option has no bladefmt mapping, the harness still checks
 the bytes and reports the unmapped option. A byte match alone cannot pass a
 case that depends on an unmapped option.
+The harness disables Tailwind sorting unless a case enables it, matching
+the options used to produce the reference outputs.
 
 ## Independently verified formatter output
 

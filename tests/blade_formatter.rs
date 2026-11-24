@@ -84,7 +84,12 @@ fn check_fixture(group: &str, name: &str, options: &str) {
 
     let options: Value = serde_json::from_str(options).expect("parse upstream options");
     let preservation = options["expectPreserved"].as_str();
-    let mut config = json!({"tabWidth": 4, "printWidth": 120, "endOfLine": "lf"});
+    let mut config = json!({
+        "tabWidth": 4,
+        "printWidth": 120,
+        "endOfLine": "lf",
+        "sortTailwindcssClasses": false,
+    });
     let mut unmapped = Vec::new();
 
     for (option, value) in options.as_object().expect("upstream options object") {

@@ -9,11 +9,13 @@ use mago_formatter::{
 use mago_php_version::PHPVersion;
 use mago_syntax::{lexer::Lexer, settings::LexerSettings, token::TokenKind};
 use mago_syntax_core::input::Input;
+use oxc_formatter_core::{CoreFormatOptions, IndentStyle};
 
 #[derive(Clone)]
 pub struct PhpFormatter {
     pub version: PHPVersion,
     pub settings: FormatSettings,
+    pub template_layout: CoreFormatOptions,
     pub no_syntax_check: bool,
 }
 
@@ -33,18 +35,24 @@ impl PhpFormatter {
         // A Blade directive can take a comma-separated argument list even
         // when the directive name has no PHP equivalent.
         let placeholder;
-        let (wrapped, prefix, suffix) = if let Some(control) = control {
-            (format!("{control} {source} {{}}"), control, "{}")
+        let (wrapped, prefix) = if let Some(control) = control {
+            (format!("{control} {source} {{}}"), control)
         } else {
             // Match the Blade directive's width, including its leading @.
             placeholder = "_".repeat(directive.len() + 1);
-            (format!("{placeholder}{source};"), placeholder.as_str(), ";")
+            (format!("{placeholder}{source};"), placeholder.as_str())
         };
-        let formatted = self.block(&wrapped, self.depth(indent), newline)?;
+        let depth = self.depth(indent);
+        let formatted = self.block(&wrapped, depth, newline)?;
         let contents = formatted
-            .strip_prefix(indent)?
-            .strip_prefix(prefix)?
-            .strip_suffix(suffix)?;
+            .strip_prefix(&self.indent(depth))?
+            .strip_prefix(prefix)?;
+        let contents = if control.is_some() {
+            let (arguments, body) = contents.rsplit_once('{')?;
+            (body.trim() == "}").then_some(arguments)?
+        } else {
+            contents.strip_suffix(';')?
+        };
         let contents = contents.trim();
         if control.is_none()
             && !source.strip_suffix(')')?.trim_end().ends_with(',')
@@ -70,21 +78,23 @@ impl PhpFormatter {
             return Some(String::new());
         }
         let expression = source.strip_suffix(';').unwrap_or(source);
+        let depth = self.depth(indent);
+        let indent = self.indent(depth);
         // A parenthesized expression statement gives Mago the Blade expression
         // without adding an artificial echo indentation or consuming line width.
         let wrapped = format!("({expression});");
-        if let Some(formatted) = self.block(&wrapped, self.depth(indent), newline) {
+        if let Some(formatted) = self.block(&wrapped, depth, newline) {
             return Some(
                 formatted
-                    .strip_prefix(indent)?
+                    .strip_prefix(&indent)?
                     .strip_suffix(';')?
                     .to_owned(),
             );
         }
         let wrapped = format!("echo {expression};");
-        let formatted = self.block(&wrapped, self.depth(indent), newline)?;
+        let formatted = self.block(&wrapped, depth, newline)?;
         let expression = formatted
-            .strip_prefix(indent)?
+            .strip_prefix(&indent)?
             .strip_prefix("echo")?
             .strip_suffix(';')?;
         Some(
@@ -96,13 +106,21 @@ impl PhpFormatter {
     }
 
     pub fn depth(&self, indent: &str) -> usize {
-        if self.settings.use_tabs {
+        if self.template_layout.indent_style == IndentStyle::Tab {
             indent.len()
         } else {
             indent
                 .len()
-                .checked_div(self.settings.tab_width)
+                .checked_div(self.template_layout.indent_width.value().into())
                 .unwrap_or(0)
+        }
+    }
+
+    fn indent(&self, depth: usize) -> String {
+        if self.settings.use_tabs {
+            "\t".repeat(depth)
+        } else {
+            " ".repeat(depth * self.settings.tab_width)
         }
     }
 
@@ -111,7 +129,7 @@ impl PhpFormatter {
         // distinguish code lines from newlines within multiline strings.
         let mut wrapped = String::from("<?php\n");
         for _ in 0..depth {
-            wrapped.push_str("if (true) {\n");
+            wrapped.push_str("{\n");
         }
         wrapped.push_str(source);
         wrapped.push('\n');
@@ -135,10 +153,7 @@ impl PhpFormatter {
             return None;
         }
         lines.truncate(end);
-        if lines[..depth]
-            .iter()
-            .any(|line| line.trim() != "if (true) {")
-        {
+        if lines[..depth].iter().any(|line| line.trim() != "{") {
             return None;
         }
         Some(lines[depth..].join(newline))

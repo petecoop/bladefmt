@@ -225,7 +225,11 @@ impl Config {
             ] {
                 let path = directory.join(name);
                 if path.try_exists()? {
-                    return Self::from_path(&path).map(Some);
+                    return match Self::from_path(&path) {
+                        // Automatically discovered configs can contain executable JavaScript.
+                        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+                        result => result.map(Some),
+                    };
                 }
             }
         }

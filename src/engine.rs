@@ -3,7 +3,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mago_formatter::{
+    presets::FormatterPreset,
+    settings::{FormatSettings, RawFormatSettings},
+};
+use mago_php_version::PHPVersion;
 use oxc_allocator::Allocator;
+use oxc_config::GlobSet;
 use oxc_formatter::{
     ArrowParentheses, AttributePosition, Expand, ExpressionLayout, ExpressionRoot,
     HtmlInJsTemplate, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout, ProgramSemicolons,
@@ -49,23 +55,28 @@ pub struct Engine {
 
 impl Engine {
     pub fn load(path: &Path, explicit: Option<&Path>) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
         let config_path = match explicit {
-            Some(path) => Some(path.to_owned()),
-            None => find_config(path)?,
+            Some(path) => Some(std::path::absolute(path)?),
+            None => find_config(&path, &[".oxfmtrc.json", ".oxfmtrc.jsonc"])?,
         };
-        let Some(config_path) = config_path else {
-            return Config::default().into_engine(None);
+        let mago = match find_config(&path, &["mago.toml"])? {
+            Some(path) => read_config(&path, |source| {
+                toml::from_str(source)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            })?,
+            None => MagoConfig::default(),
         };
 
-        let load = || {
-            let source = fs::read(&config_path)?;
-            let reader = json_strip_comments::StripComments::new(source.as_slice());
-            let mut config: Config = serde_json::from_reader(reader)?;
-            let tailwind = config.tailwind_config(path, &config_path)?;
-            config.into_engine(tailwind)
+        let Some(config_path) = config_path else {
+            let mut config = Config::default();
+            let tailwind = config.tailwind_sorter(&path, None)?;
+            return config.into_engine(mago, tailwind);
         };
-        load().map_err(|error: io::Error| {
-            io::Error::new(error.kind(), format!("{}: {error}", config_path.display()))
+        read_config(&config_path, |source| {
+            let mut config = Config::from_json(source, &path, &config_path)?;
+            let tailwind = config.tailwind_sorter(&path, config_path.parent())?;
+            config.into_engine(mago, tailwind)
         })
     }
 
@@ -322,13 +333,9 @@ impl Engine {
     }
 }
 
-fn find_config(path: &Path) -> io::Result<Option<PathBuf>> {
-    let path = std::path::absolute(path)?;
-    let Some(directory) = path.parent() else {
-        return Ok(None);
-    };
-    for directory in directory.ancestors() {
-        for filename in [".oxfmtrc.json", ".oxfmtrc.jsonc"] {
+fn find_config(path: &Path, filenames: &[&str]) -> io::Result<Option<PathBuf>> {
+    for directory in path.ancestors().skip(1) {
+        for filename in filenames {
             let config = directory.join(filename);
             if config.try_exists()? {
                 return Ok(Some(config));
@@ -336,6 +343,36 @@ fn find_config(path: &Path) -> io::Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+fn read_config<T>(path: &Path, parse: impl FnOnce(&str) -> io::Result<T>) -> io::Result<T> {
+    fs::read_to_string(path)
+        .and_then(|source| parse(source.trim_start_matches('\u{feff}')))
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct MagoConfig {
+    php_version: Option<PHPVersion>,
+    formatter: MagoFormatterConfig,
+}
+
+#[derive(Default, Deserialize)]
+struct MagoFormatterConfig {
+    preset: Option<FormatterPreset>,
+    #[serde(flatten)]
+    settings: RawFormatSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigOverride {
+    files: GlobSet,
+    #[serde(default)]
+    exclude_files: GlobSet,
+    #[serde(default)]
+    options: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -362,11 +399,11 @@ struct Config {
     object_wrap: Option<ObjectWrap>,
     component_prefix: Option<Vec<String>>,
     php_version: Option<String>,
-    no_single_quote: bool,
-    no_trailing_comma_php: bool,
+    no_single_quote: Option<bool>,
+    no_trailing_comma_php: Option<bool>,
     no_php_syntax_check: bool,
     no_multiple_empty_lines: Option<bool>,
-    sort_tailwindcss_classes: bool,
+    sort_tailwindcss_classes: Option<bool>,
     tailwindcss_config_path: Option<PathBuf>,
     tailwindcss_config: Option<tailwind::Config>,
     sort_html_attributes: SortHtmlAttributes,
@@ -429,25 +466,51 @@ enum ObjectWrap {
 }
 
 impl Config {
-    fn tailwind_config(
-        &mut self,
-        source: &Path,
-        config: &Path,
-    ) -> io::Result<Option<tailwind::Config>> {
-        if !self.sort_tailwindcss_classes {
-            return Ok(None);
+    fn from_json(source: &str, path: &Path, config_path: &Path) -> io::Result<Self> {
+        let mut source = source.to_owned();
+        json_strip_comments::strip(&mut source)?;
+        let mut options: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&source)?;
+        if let Some(overrides) = options.remove("overrides") {
+            let relative = path
+                .strip_prefix(config_path.parent().unwrap_or(Path::new("")))
+                .unwrap_or(path)
+                .to_string_lossy();
+            for entry in serde_json::from_value::<Option<Vec<ConfigOverride>>>(overrides)?
+                .unwrap_or_default()
+            {
+                if entry.files.is_match(&relative) && !entry.exclude_files.is_match(&relative) {
+                    options.extend(entry.options);
+                }
+            }
         }
-        if let Some(options) = self.tailwindcss_config.take() {
-            return Ok(Some(options));
-        }
-        if let Some(path) = &self.tailwindcss_config_path {
-            let path = config.parent().unwrap_or_else(|| Path::new("")).join(path);
-            return tailwind::Config::from_path(&path).map(Some);
-        }
-        tailwind::Config::find(source)
+        Ok(serde_json::from_value(serde_json::Value::Object(options))?)
     }
 
-    fn into_engine(self, tailwind_config: Option<tailwind::Config>) -> io::Result<Engine> {
+    fn tailwind_sorter(
+        &mut self,
+        source: &Path,
+        config_dir: Option<&Path>,
+    ) -> io::Result<Option<Arc<tailwind::Sorter>>> {
+        if self.sort_tailwindcss_classes == Some(false) {
+            return Ok(None);
+        }
+        let options = if let Some(options) = self.tailwindcss_config.take() {
+            Some(options)
+        } else if let Some(path) = &self.tailwindcss_config_path {
+            let path = config_dir.unwrap_or(Path::new("")).join(path);
+            Some(tailwind::Config::from_path(&path)?)
+        } else {
+            tailwind::Config::find(source)?
+        };
+        Ok(Some(Arc::new(tailwind::Sorter::new(options))))
+    }
+
+    fn into_engine(
+        self,
+        mago: MagoConfig,
+        tailwind: Option<Arc<tailwind::Sorter>>,
+    ) -> io::Result<Engine> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         let mut core = CoreFormatOptions::default();
         if self.use_tabs {
@@ -484,7 +547,7 @@ impl Config {
             single_attribute_per_line: self.single_attribute_per_line
                 || wrap_minimum.is_some_and(|minimum| minimum <= 2),
             bracket_same_line: self.bracket_same_line,
-            sort_tailwindcss: self.sort_tailwindcss_classes.then(Vec::new),
+            sort_tailwindcss: tailwind.is_some().then(Vec::new),
             ..HtmlishFormatOptions::default()
         };
         html.apply_core(core);
@@ -567,23 +630,36 @@ impl Config {
         let php_version = self
             .php_version
             .as_deref()
-            .map_or(Ok(mago_php_version::PHPVersion::PHP84), str::parse)
+            .map_or(
+                Ok(mago.php_version.unwrap_or(PHPVersion::PHP84)),
+                str::parse,
+            )
             .map_err(|error| invalid(format!("phpVersion: {error}")))?;
-        let php_settings = mago_formatter::settings::FormatSettings {
+        let php_defaults = FormatSettings {
             print_width: core.line_width.value().into(),
             tab_width: core.indent_width.value().into(),
             use_tabs: self.use_tabs,
-            single_quote: !self.no_single_quote,
-            trailing_comma: !self.no_trailing_comma_php,
-            parentheses_in_new_expression: php_version < mago_php_version::PHPVersion::PHP84,
+            parentheses_in_new_expression: php_version < PHPVersion::PHP84,
             inline_empty_control_braces: true,
             inline_single_breaking_value_argument: true,
             array_table_style_alignment: false,
             ..Default::default()
         };
+        let mut php_settings = mago.formatter.settings.merge_with(
+            mago.formatter
+                .preset
+                .map_or(php_defaults, FormatterPreset::settings),
+        );
+        if let Some(no_single_quote) = self.no_single_quote {
+            php_settings.single_quote = !no_single_quote;
+        }
+        if let Some(no_trailing_comma) = self.no_trailing_comma_php {
+            php_settings.trailing_comma = !no_trailing_comma;
+        }
         let php = PhpFormatter {
             version: php_version,
             settings: php_settings,
+            template_layout: core,
             no_syntax_check: self.no_php_syntax_check,
         };
 
@@ -599,9 +675,7 @@ impl Config {
             ),
             final_newline: self.insert_final_newline.unwrap_or(true),
             no_multiple_empty_lines: self.no_multiple_empty_lines,
-            tailwind: self
-                .sort_tailwindcss_classes
-                .then(|| Arc::new(tailwind::Sorter::new(tailwind_config))),
+            tailwind,
             attribute_order: self
                 .sort_html_attributes
                 .compile(self.custom_html_attributes_order)

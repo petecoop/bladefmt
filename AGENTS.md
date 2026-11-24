@@ -9,3 +9,7 @@ bladefmt is a standalone Rust formatter for Laravel Blade. For plain markup and 
 - `ConditionalProjection` uses temporary HTML wrappers for standalone conditional directives. This is a prototype. For broader support, model Blade syntax in the template tree. Branches can cross HTML tag boundaries, and Blade can appear inside attributes and scripts. Preserve the original source when the formatter cannot safely identify those boundaries.
 
 Add regressions for new Blade syntax that check idempotence and preservation of ambiguous input. For shared layout rules, compare against equivalent HTML at the same depth.
+
+## Verification
+
+Run `cargo test` from the repository root to verify changes.
