@@ -98,6 +98,35 @@ Thanks to [shufo/blade-formatter](https://github.com/shufo/blade-formatter) for
 its work on Blade formatting and the reference fixtures used by bladefmt's
 regression suite. The imported fixtures retain their upstream MIT license.
 
+## Rust library
+
+Add bladefmt as a Git dependency. Put the allocator patch in your workspace
+root's `Cargo.toml` so Oxc's formatters and external parsers use the same
+allocator type.
+
+```toml
+[dependencies]
+bladefmt = { git = "https://github.com/petecoop/bladefmt.git" }
+
+[patch.crates-io]
+oxc_allocator = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v0.79.0" }
+```
+
+```rust
+fn main() -> std::io::Result<()> {
+    let output = bladefmt::format("<p>{{  $name }}</p>")?;
+    assert_eq!(output, "<p>{{ $name }}</p>\n");
+    Ok(())
+}
+```
+
+`bladefmt::format` uses the built-in settings and preserves the original
+string if the formatter skips the template. Use
+`bladefmt::Formatter::from_path(template_path, None)` to load the same project
+settings as the CLI. The path can refer to an unsaved buffer. Reuse the
+formatter for inputs that share those settings, or call
+`format_with_outcome` to get the reason a template was skipped.
+
 ## License
 
 bladefmt is released under the [MIT License](LICENSE).

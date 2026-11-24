@@ -54,6 +54,15 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub(super) fn with_defaults() -> Self {
+        Config::default()
+            .into_engine(
+                MagoConfig::default(),
+                Some(Arc::new(tailwind::Sorter::new(None))),
+            )
+            .expect("built-in formatting settings are valid")
+    }
+
     pub fn load(path: &Path, explicit: Option<&Path>) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let config_path = match explicit {

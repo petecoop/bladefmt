@@ -2,13 +2,15 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{ArrayExpression, ArrayExpressionElement, BlockStatement};
+use oxc_ast::ast::{
+    ArrayExpression, ArrayExpressionElement, BlockStatement, Statement as JsStatement,
+};
 use oxc_ast_visit::{Visit, walk};
 use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
 use oxc_htmlish_parser::ast::{Element, NodeId};
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 
 use super::{Boundary, MARKER, STYLE_RULE_MARKER, record_parent};
 
@@ -167,6 +169,30 @@ fn validate_script(
     {
         return false;
     }
+    if !arrays {
+        // Removing Blade's temporary blocks must not join expressions or
+        // change ASI. Compare statement spans while retaining source offsets.
+        let mut unwrapped = projected.as_bytes().to_vec();
+        for &(start, end) in wrapper_spans {
+            unwrapped[start] = b' ';
+            unwrapped[end - 1] = b' ';
+        }
+        let unwrapped = String::from_utf8(unwrapped).unwrap();
+        let plain = Parser::new(&allocator, &unwrapped, source_type).parse();
+        if !plain.diagnostics.is_empty() {
+            return false;
+        }
+        let mut wrapped_statements = Statements::default();
+        wrapped_statements.visit_program(&parsed.program);
+        for span in wrapper_spans {
+            wrapped_statements.spans.remove(span);
+        }
+        let mut plain_statements = Statements::default();
+        plain_statements.visit_program(&plain.program);
+        if wrapped_statements.spans != plain_statements.spans {
+            return false;
+        }
+    }
     let mut blocks = Blocks {
         spans: HashSet::new(),
         arrays,
@@ -274,5 +300,18 @@ impl<'a> Visit<'a> for Blocks {
             }
         }
         walk::walk_array_expression(self, array);
+    }
+}
+
+#[derive(Default)]
+struct Statements {
+    spans: HashSet<(usize, usize)>,
+}
+
+impl<'a> Visit<'a> for Statements {
+    fn visit_statement(&mut self, statement: &JsStatement<'a>) {
+        let span = statement.span();
+        self.spans.insert((span.start as usize, span.end as usize));
+        walk::walk_statement(self, statement);
     }
 }

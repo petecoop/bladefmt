@@ -89,3 +89,18 @@ CommonJS and ES module cases with explicit configs retain the upstream
 class order but collapse the empty element to one line. For class lists with
 Blade, restore the complete expressions or conditional groups after checking
 the HTML layout and class whitespace with Oxfmt.
+
+## Blade preservation references
+
+A `.bladefmt.expected.blade` sibling takes precedence over the independent
+formatter references when restoring Blade requires different output for safety.
+The original upstream and Oxfmt references remain unchanged. These references
+retain Oxfmt's layout while preserving source delimiters in JavaScript literals
+containing echoes (`cli/complicated_directive_in_script_tag`, `cli/large_file`,
+and `options/use_tabs_inside_script_tag_if_usetabs_option_passed`), or choosing
+an HTML attribute delimiter using its restored PHP value
+(`cli/runtime_config_test_no_single_quote`).
+
+`line_break/else_token_auto_line_breaking` is preserved because `Baz@endif`
+contains a word-adjacent `@` that Laravel does not compile as a directive.
+Moving it onto a new line would change the rendered template.

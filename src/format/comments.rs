@@ -149,7 +149,7 @@ fn independent_protected_body(source: &str, php: &PhpFormatter) -> bool {
     while !rest.is_empty() {
         let (line, next) = split_line(rest);
         if has_blade_syntax(line) {
-            let Some((html, remaining)) = inline.project_line(rest, php) else {
+            let Some((html, remaining)) = inline.project_line(rest, php, false) else {
                 return false;
             };
             writeln!(masked, "{html}").unwrap();

@@ -248,7 +248,7 @@ fixture_cases! {
         (line_break_before_and_after_directives),
         (complex_line_break),
         (line_break_around_case_break_and_default),
-        (else_token_auto_line_breaking),
+        (else_token_auto_line_breaking, r#"{"expectPreserved":"Baz@endif is literal under Laravel word-boundary rules, leaving the branch unclosed"}"#),
         (line_breaking_with_html_tag),
         (preserve_line_break_of_multi_line_comment),
     }

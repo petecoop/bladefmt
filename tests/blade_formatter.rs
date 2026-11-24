@@ -67,6 +67,7 @@ fn check_fixture(group: &str, name: &str, options: &str) {
     let directory = Path::new(FIXTURES).join(group);
     let input_path = directory.join(format!("{name}.input.blade"));
     let (expected_path, expected, reference) = [
+        (".bladefmt", "Blade preservation reference"),
         (".oxfmt", "Oxfmt reference"),
         (".mago", "Mago reference"),
         ("", "upstream reference"),

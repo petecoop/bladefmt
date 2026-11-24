@@ -729,3 +729,124 @@ fn check_and_write_agree() {
     let checked = blade().arg("--check").arg(&path).output().unwrap();
     assert!(checked.status.success());
 }
+
+#[test]
+fn preserves_scripts_when_blade_boundaries_split_expressions() {
+    for source in [
+        "<script>\nconst x = 1\n@if(true)\n+ 2\n@endif\n;\n</script>\n",
+        "<script>\n@if(true)\nconst x = 1\n@endif\n+ 2;\n</script>\n",
+        "<script>\nlet x = 1\n@if(true)\n(consume)(x)\n@endif\n;\n</script>\n",
+        "<script>\nfunction f() {\nreturn\n@if(true)\n42;\n@endif\n}\n</script>\n",
+    ] {
+        let output = blade_output(source);
+        // `return` followed by a newline is already a complete statement.
+        if !source.contains("return\n") {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("skipped"));
+            assert_eq!(successfully_formatted(output), source);
+        } else {
+            let formatted = successfully_formatted(output);
+            assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+        }
+    }
+}
+
+#[test]
+fn chooses_attribute_quotes_after_restoring_echoes() {
+    for (source, attribute) in [
+        (
+            r#"<x-demo label='{{ "hello $name" }}' />"#,
+            r#"label='{{ "hello $name" }}'"#,
+        ),
+        (
+            r#"<x-demo label="{{ 'hello' }}" />"#,
+            r#"label="{{ 'hello' }}"#,
+        ),
+        (
+            r#"<div title='{!! "hello $name" !!}'></div>"#,
+            r#"title='{!! "hello $name" !!}'"#,
+        ),
+    ] {
+        let formatted = successfully_formatted(blade_output(source));
+        assert!(formatted.contains(attribute), "{formatted}");
+        assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+    }
+    // Neither delimiter is safe after restoration: preserve the original.
+    let ambiguous =
+        r#"<main><x-demo   label='{{ "hello $name's" }}' /><p   id='after'>After</p></main>"#;
+    let output = blade_output(ambiguous);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("skipped"),
+        "{output:?}"
+    );
+    let formatted = successfully_formatted(output);
+    assert!(
+        formatted.contains(r#"label='{{ "hello $name's" }}'"#),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains(r#"<p id="after">After</p>"#),
+        "{formatted}"
+    );
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn leaves_word_adjacent_directives_and_html_event_attributes_literal() {
+    for source in [
+        "<p>foo@if(false) bar@endif</p>",
+        "<p>café@if(false) bar@endif</p>",
+        "<p>cafe\u{301}@if(false) bar@endif</p>",
+        "<p>foo_@if(false) bar@endif</p>",
+        "<p>person@example.com</p>",
+        "<button @click=\"count++\">Click</button>",
+        "<button @click>Click</button>",
+        "<button\n@click.prevent=\"count++\"\n>Click</button>",
+        "<main>\n@if($ok)\n<p>person@example.com</p>\n<button @click=\"count++\">Click</button>\n@endif\n</main>",
+    ] {
+        let output = blade_output(source);
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("skipped"),
+            "{output:?}"
+        );
+        let formatted = successfully_formatted(output);
+        if source.contains("foo@if") {
+            assert!(formatted.contains("foo@if(false) bar@endif"));
+        }
+        assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+    }
+}
+
+#[test]
+fn preserves_javascript_literals_containing_unknown_echo_output() {
+    for single_quote in [false, true] {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            config.path(),
+            format!(r#"{{"singleQuote":{single_quote}}}"#),
+        )
+        .unwrap();
+        let run = |source: &str| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_bladefmt"));
+            command
+                .env_remove("PATH")
+                .arg("--config")
+                .arg(config.path())
+                .args(["--stdin-filepath", "view.blade.php"]);
+            successfully_formatted(stdin_output(&mut command, source))
+        };
+        for literal in [
+            "'{!! $msg !!}'",
+            "'{!!$msg!!}'",
+            "\"{!! $msg !!}\"",
+            "'before {!! $msg !!} after'",
+            "'{{ $msg }}'",
+            "'it\\'s {!! $msg !!}'",
+        ] {
+            let source = format!("<script>const msg={literal};const data={{x:1}};</script>");
+            let formatted = run(&source);
+            assert!(formatted.contains(literal), "{formatted}");
+            assert!(formatted.contains("const data = { x: 1 }"), "{formatted}");
+            assert_eq!(run(&formatted), formatted);
+        }
+    }
+}

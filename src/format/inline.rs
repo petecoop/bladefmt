@@ -9,8 +9,8 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 
 use super::{
-    block_opener, directive_head, has_blade_syntax, is_alternate, is_component, is_custom_leaf,
-    is_leaf, normal_html_context, space_before_arguments, split_line,
+    block_opener, directive_at_in_tag, directive_head, has_blade_syntax_in_tag, is_alternate,
+    is_component, is_custom_leaf, is_leaf, normal_html_context, space_before_arguments, split_line,
 };
 use crate::engine::Engine;
 use crate::php::{PhpFormatter, block_end, echo_end};
@@ -20,6 +20,14 @@ pub(crate) const MARKER: &str = "bFmt_";
 #[derive(Default)]
 pub(super) struct InlineProjection<'a> {
     fragments: Vec<Fragment<'a>>,
+    strings: Vec<Preserved>,
+    attributes: Vec<Preserved>,
+}
+
+struct Preserved {
+    marker: String,
+    source: String,
+    fragments: Vec<usize>,
 }
 
 type DirectiveBlocks<'a> = Vec<(&'a str, &'static [&'static str], bool)>;
@@ -101,6 +109,7 @@ impl<'a> InlineProjection<'a> {
         &mut self,
         mut source: &'a str,
         php: &PhpFormatter,
+        inside_tag: bool,
     ) -> Option<(String, &'a str)> {
         let mut html = String::new();
         loop {
@@ -110,23 +119,20 @@ impl<'a> InlineProjection<'a> {
                 .filter_map(|opening| {
                     line.match_indices(opening)
                         .find(|(index, _)| {
-                            opening != "@"
-                                || line.as_bytes().get(index + 1).is_some_and(|byte| {
-                                    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'@')
-                                })
+                            opening != "@" || directive_at_in_tag(line, *index, inside_tag)
                         })
                         .map(|(index, _)| index)
                 })
                 .min()
             else {
-                if has_blade_syntax(line) || html.is_empty() {
+                if has_blade_syntax_in_tag(line, inside_tag) || html.is_empty() {
                     return None;
                 }
                 html.push_str(line);
                 return Some((html, next_line));
             };
             let (before, fragment) = line.split_at(start);
-            if has_blade_syntax(before) || before.ends_with('@') {
+            if has_blade_syntax_in_tag(before, inside_tag) || before.ends_with('@') {
                 return None;
             }
             html.push_str(before);
@@ -299,10 +305,228 @@ impl<'a> InlineProjection<'a> {
         found.into_iter().all(|present| present)
     }
 
-    pub fn restore(&self, mut html: &str, engine: &Engine, newline: &str) -> Option<String> {
+    // Keep source attributes for the ambiguous-quote fallback, and hide each
+    // JS literal whose delimiter and escapes depend on unknown echo output.
+    pub fn protect_literals(&mut self, html: &str) -> Option<String> {
+        const PREFIX: &str = "__bFs";
+        let original = self.preserve(html, String::new())?;
+        if original.source.contains(PREFIX) || original.source.contains("__bladefmt_attribute_") {
+            return None;
+        }
+        let allocator = Allocator::default();
+        let parsed = HtmlParser::new(&allocator, html, Dialect::Xhtml)
+            .parse()
+            .ok()?;
+        let mut spans = Vec::new();
+        for node in &parsed.nodes {
+            if let NodeKind::Element(element) = &node.kind {
+                for attribute in &element.attributes {
+                    if attribute
+                        .value
+                        .is_some_and(|value| value.span.slice(html).contains(MARKER))
+                    {
+                        let text = attribute.span().slice(html);
+                        let marker = format!("__bladefmt_attribute_{}__", self.attributes.len());
+                        self.attributes.push(self.preserve(text, marker)?);
+                    }
+                }
+            }
+            let NodeKind::Text(_) = &node.kind else {
+                continue;
+            };
+            let Some(parent) = node.parent else { continue };
+            let NodeKind::Element(element) = &parsed[parent].kind else {
+                continue;
+            };
+            if element.key != "script" {
+                continue;
+            }
+            let Some(source_type) = script_type(element, html, false) else {
+                continue;
+            };
+            let body = node.span.slice(html);
+            let script = Parser::new(&allocator, body, source_type).parse();
+            let mut strings = LiteralStrings::default();
+            strings.visit_program(&script.program);
+            for (start, end) in strings.spans {
+                spans.push((
+                    node.span.start as usize + start,
+                    node.span.start as usize + end,
+                ));
+            }
+        }
+        spans.sort_unstable();
+        let mut protected = String::new();
+        let mut copied = 0;
+        for (start, end) in spans {
+            protected.push_str(&html[copied..start]);
+            let mut marker = format!("{PREFIX}{}__", self.strings.len());
+            marker.extend(std::iter::repeat_n(
+                '_',
+                (end - start).saturating_sub(marker.len() + 2),
+            ));
+            protected.push('\'');
+            protected.push_str(&marker);
+            protected.push('\'');
+            self.strings.push(self.preserve(&html[start..end], marker)?);
+            copied = end;
+        }
+        protected.push_str(&html[copied..]);
+        Some(protected)
+    }
+
+    fn preserve(&self, mut text: &str, marker: String) -> Option<Preserved> {
+        let mut source = String::new();
+        let mut fragments = Vec::new();
+        while let Some((before, tail)) = text.split_once(MARKER) {
+            let (index, rest) = fragment_index(tail)?;
+            let fragment = self.fragments.get(index)?;
+            let (before, rest) = if matches!(fragment, Fragment::Comment(_)) {
+                (before.strip_suffix("/*")?, rest.strip_prefix("*/")?)
+            } else {
+                (before, rest)
+            };
+            source.push_str(before);
+            match fragment {
+                Fragment::Echo(echo, _) => {
+                    source.push_str(echo.open);
+                    source.push_str(echo.code);
+                    source.push_str(echo.close);
+                }
+                Fragment::RawPhp(raw) | Fragment::Escaped(raw) | Fragment::Comment(raw) => {
+                    source.push_str(raw)
+                }
+                Fragment::Directive {
+                    prefix, arguments, ..
+                } => {
+                    source.push_str(prefix);
+                    source.push_str(arguments);
+                }
+            }
+            let (padding, rest) = rest.split_at_checked(fragment.padding())?;
+            if !padding.bytes().all(|byte| byte == b'_') {
+                return None;
+            }
+            fragments.push(index);
+            text = rest;
+        }
+        source.push_str(text);
+        Some(Preserved {
+            marker,
+            source,
+            fragments,
+        })
+    }
+
+    pub fn restore(&self, html: &str, engine: &Engine, newline: &str) -> Option<String> {
+        let mut consumed = Vec::new();
+        let mut preserved = Vec::new();
+        for item in self.strings.iter().chain(&self.attributes) {
+            let count = html.matches(&item.marker).count();
+            if count > 1 || (count == 0 && self.strings.iter().any(|s| s.marker == item.marker)) {
+                return None;
+            }
+            if count == 1 {
+                consumed.extend_from_slice(&item.fragments);
+                preserved.push(item);
+            }
+        }
+        let mut restored = self.restore_fragments(html, engine, newline, true, &consumed)?;
+        for item in preserved {
+            // Oxc may change string quotes or unquote a property name.
+            let single = format!("'{}'", item.marker);
+            let double = format!("\"{}\"", item.marker);
+            let marker = if restored.contains(&single) {
+                &single
+            } else if restored.contains(&double) {
+                &double
+            } else {
+                &item.marker
+            };
+            restored = restored.replace(marker, &item.source);
+        }
+        Some(restored)
+    }
+
+    pub fn restore_quotes(&self, html: &str, engine: &Engine, newline: &str) -> Option<String> {
+        let mut html = html.to_owned();
+        // Inspect values after restoring PHP, before committing to the HTML
+        // printer's delimiter. A placeholder alone cannot inform this choice.
+        let allocator = Allocator::default();
+        let parsed = HtmlParser::new(&allocator, &html, Dialect::Xhtml)
+            .parse()
+            .ok()?;
+        let mut quotes = Vec::new();
+        for node in &parsed.nodes {
+            let NodeKind::Element(element) = &node.kind else {
+                continue;
+            };
+            for attribute in &element.attributes {
+                let Some(value) = attribute.value else {
+                    continue;
+                };
+                let text = value.span.slice(&html);
+                if value.quote == Quote::None || !text.contains(MARKER) {
+                    continue;
+                }
+                let restored = self.restore_fragments(text, engine, newline, false, &[])?;
+                let preferred = if value.quote == Quote::Single {
+                    '\''
+                } else {
+                    '"'
+                };
+                let alternate = if preferred == '"' { '\'' } else { '"' };
+                let quote = if !restored.contains(preferred) {
+                    preferred
+                } else if !restored.contains(alternate) {
+                    alternate
+                } else {
+                    let original = self.preserve(attribute.span().slice(&html), String::new())?;
+                    let item = self
+                        .attributes
+                        .iter()
+                        .find(|item| item.fragments == original.fragments)?;
+                    quotes.push((
+                        attribute.span().start as usize,
+                        attribute.span().end as usize,
+                        item.marker.clone(),
+                    ));
+                    continue;
+                };
+                quotes.push((
+                    value.span.start as usize - 1,
+                    value.span.start as usize,
+                    quote.to_string(),
+                ));
+                quotes.push((
+                    value.span.end as usize,
+                    value.span.end as usize + 1,
+                    quote.to_string(),
+                ));
+            }
+        }
+        for (start, end, replacement) in quotes.into_iter().rev() {
+            html.replace_range(start..end, &replacement);
+        }
+        Some(html)
+    }
+
+    fn restore_fragments(
+        &self,
+        mut html: &str,
+        engine: &Engine,
+        newline: &str,
+        complete: bool,
+        consumed: &[usize],
+    ) -> Option<String> {
         let php = &engine.php;
         let mut blade = String::with_capacity(html.len());
         let mut found = vec![false; self.fragments.len()];
+        for &index in consumed {
+            if std::mem::replace(found.get_mut(index)?, true) {
+                return None;
+            }
+        }
         while let Some((before, marker)) = html.split_once(MARKER) {
             let (index, rest) = fragment_index(marker)?;
             if std::mem::replace(found.get_mut(index)?, true) {
@@ -358,7 +582,7 @@ impl<'a> InlineProjection<'a> {
                 }
             }
         }
-        if found.into_iter().any(|present| !present) {
+        if complete && found.into_iter().any(|present| !present) {
             return None;
         }
         blade.push_str(html);
@@ -762,6 +986,24 @@ impl<'a> Echo<'a> {
             None if code.contains(['\r', '\n']) => None,
             None if php.no_syntax_check => Some(format!("{open} {} {close}", code.trim())),
             None => Some(format!("{open}{code}{close}")),
+        }
+    }
+}
+
+#[derive(Default)]
+struct LiteralStrings {
+    spans: Vec<(usize, usize)>,
+}
+
+impl<'a> Visit<'a> for LiteralStrings {
+    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+        if literal
+            .value
+            .as_str()
+            .is_some_and(|value| value.contains(MARKER))
+        {
+            self.spans
+                .push((literal.span.start as usize, literal.span.end as usize));
         }
     }
 }

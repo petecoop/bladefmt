@@ -23,8 +23,12 @@ use embedded::{Language, Layout};
 use inline::InlineProjection;
 pub(crate) use inline::MARKER as INLINE_MARKER;
 
+/// The result of formatting a template with [`crate::Formatter::format_with_outcome`].
+#[derive(Debug, PartialEq, Eq)]
 pub enum FormatResult {
+    /// The formatted output, which may match the original text.
     Formatted(String),
+    /// The source was preserved. The message explains why formatting was skipped.
     Skipped(&'static str),
 }
 
@@ -132,12 +136,60 @@ fn front_matter_prefix(source: &str) -> Option<(&str, &str)> {
 }
 
 fn has_blade_syntax(source: &str) -> bool {
+    has_blade_syntax_in_tag(source, false)
+}
+
+fn has_blade_syntax_in_tag(source: &str, inside_tag: bool) -> bool {
     source.contains("{{")
         || source.contains("{!!")
         || source.contains("<?")
-        || source.as_bytes().windows(2).any(|pair| {
-            pair[0] == b'@' && (pair[1].is_ascii_alphabetic() || matches!(pair[1], b'_' | b'@'))
-        })
+        || source
+            .match_indices('@')
+            .any(|(index, _)| directive_at_in_tag(source, index, inside_tag))
+}
+
+// Laravel's statement matcher requires a non-word character before `@`.
+fn directive_at(source: &str, index: usize) -> bool {
+    directive_at_in_tag(source, index, false)
+}
+
+fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) -> bool {
+    static WORD_END: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\w$").unwrap());
+    if WORD_END.is_match(&source[..index]) {
+        return false;
+    }
+    let tail = &source[index + 1..];
+    if !tail
+        .as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'@'))
+    {
+        return false;
+    }
+    let mut tag = OpenTag {
+        inside: inside_tag,
+        ..OpenTag::default()
+    };
+    tag.consume(&source[..index]);
+    if tag.inside {
+        let end = tail
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(tail.len());
+        // Alpine event names and modifiers are HTML attribute names.
+        if tail[end..].starts_with(['=', '.', ':', '-'])
+            || (directive_head(&source[index..]).is_some_and(|(name, arguments, _)| {
+                arguments.is_empty()
+                    && !is_leaf(&name, "")
+                    && block_opener(&name, "").is_none()
+                    && !name.starts_with("end")
+                    && !name.starts_with("else")
+            }))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 const MARKER: &str = "blade-oxc-boundary";
@@ -266,7 +318,7 @@ impl<'a> TemplateProjection<'a> {
                 continue;
             }
             let html_ignore = comments::is_html_ignored_directive(content);
-            if !has_blade_syntax(line) && !html_ignore {
+            if !has_blade_syntax_in_tag(line, tag.inside) && !html_ignore {
                 tag.consume(line);
                 writeln!(masked, "{line}").unwrap();
                 writeln!(projection.html, "{line}").unwrap();
@@ -432,7 +484,10 @@ impl<'a> TemplateProjection<'a> {
                 };
                 (kind, text)
             } else {
-                let (html, remaining) = projection.inline.project_line(unprocessed, php)?;
+                let (html, remaining) =
+                    projection
+                        .inline
+                        .project_line(unprocessed, php, tag.inside)?;
                 tag.consume(&html);
                 writeln!(masked, "{html}").unwrap();
                 writeln!(projection.html, "{html}").unwrap();
@@ -639,6 +694,10 @@ impl<'a> TemplateProjection<'a> {
             html.push_str(remaining);
             self.html = html;
         }
+        let Some(html) = self.inline.protect_literals(&self.html) else {
+            return false;
+        };
+        self.html = html;
         true
     }
 
@@ -651,6 +710,7 @@ impl<'a> TemplateProjection<'a> {
         } else {
             "\n"
         };
+        let html = self.inline.restore_quotes(html, engine, newline)?;
         let lines: Vec<_> = html.split_terminator(newline).collect();
         let mut lines = lines.as_slice();
         let mut blade = String::with_capacity(html.len());
@@ -1239,7 +1299,7 @@ fn shorthand_parts<'a>(
             continue;
         }
         cursor = offset + 1;
-        if !token.starts_with('@') || line[..offset].ends_with('@') {
+        if !token.starts_with('@') || !directive_at(line, offset) || line[..offset].ends_with('@') {
             continue;
         }
         let Some((name, arguments, end)) = directive_head(token) else {

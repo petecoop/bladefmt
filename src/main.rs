@@ -1,10 +1,4 @@
-mod engine;
-mod format;
-mod html_attributes;
-mod html_spacing;
 mod paths;
-mod php;
-mod tailwind;
 
 use std::env;
 use std::ffi::OsString;
@@ -13,8 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use engine::Engine;
-use format::{FormatResult, format};
+use bladefmt::{FormatResult, Formatter};
 
 const HELP: &str = "\
 Usage: bladefmt [--check | --write] [--config PATH] [PATH]...
@@ -107,8 +100,8 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options
 }
 
 fn format_source(source: &str, path: &Path, config: Option<&Path>) -> io::Result<Option<String>> {
-    let engine = Engine::load(path, config)?;
-    match format(source, &engine)? {
+    let formatter = Formatter::from_path(path, config)?;
+    match formatter.format_with_outcome(source)? {
         FormatResult::Formatted(output) => Ok(Some(output)),
         FormatResult::Skipped(reason) => {
             eprintln!("{} skipped ({reason})", path.display());
