@@ -18,6 +18,31 @@ bladefmt --stdin-filepath view.blade.php < view.blade.php
 
 `--check` lists files that would change. `--stdin-filepath` writes formatted output to stdout.
 
+### VS Code
+
+Install [Custom Local Formatters](https://marketplace.visualstudio.com/items?itemName=jkillian.custom-local-formatters)
+and make sure `bladefmt` is on your `PATH`. Add this to your VS Code `settings.json`
+(merge with any existing formatter settings):
+
+```json
+{
+  "customLocalFormatters.formatters": [
+    {
+      "command": "bladefmt --stdin-filepath \"${file}\"",
+      "languages": ["blade"],
+      "patterns": ["**/*.blade.php"]
+    }
+  ],
+  "[blade]": {
+    "editor.defaultFormatter": "jkillian.custom-local-formatters",
+    "editor.formatOnSave": true
+  }
+}
+```
+
+Open your templates in Blade language mode. They will format on save, or you can
+run **Format Document** from the Command Palette.
+
 ## Configuration
 
 For each template, bladefmt searches its parent directories for the nearest
