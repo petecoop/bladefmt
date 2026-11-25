@@ -1,121 +1,28 @@
-use std::borrow::Cow;
-use std::fmt::Write as _;
-
 use oxc_allocator::Allocator;
 use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::NodeKind;
 
-use super::{BoundaryText, has_blade_syntax, inline::InlineProjection, split_line};
-use crate::php::PhpFormatter;
+use super::{BoundaryText, has_blade_syntax, inline::InlineProjection};
+use crate::ast::template::markup_chunks;
 
-pub(super) fn standalone_comment<'a>(
-    source: &'a str,
-    php: &PhpFormatter,
-) -> Option<(BoundaryText<'a>, &'a str)> {
-    let source = source.trim_start_matches([' ', '\t']);
-    let (open, close) = if source.starts_with("{{--") {
-        ("{{--", "--}}")
-    } else if is_html_ignored_directive(split_line(source).0) {
-        ("<!--", "-->")
-    } else {
-        return None;
-    };
-    let comment = source.strip_prefix(open)?;
-    let end = comment.find(close)?;
-    let body = &comment[..end];
-    let (trailing, remaining) = split_line(&comment[end + close.len()..]);
-    if !trailing.trim().is_empty() {
-        return None;
-    }
-
-    let opening = &source[..open.len() + end + close.len()];
-    let separator = &source[opening.len() + trailing.len()..source.len() - remaining.len()];
-    let mut closing = None;
-    let mut last_separator = "";
-    let (protected, rest) = match body.trim() {
-        "blade-formatter-disable-next-line" | "prettier-ignore" => {
-            if remaining.is_empty() {
-                return None;
-            }
-            let (line, rest) = split_line(remaining);
-            last_separator = &remaining[line.len()..remaining.len() - rest.len()];
-            (line, rest)
+pub(super) fn validate(boundary: &BoundaryText<'_>) -> Option<&'static str> {
+    match boundary {
+        BoundaryText::Verbatim { body, .. }
+            if !independent_markup(body, &InlineProjection::new(&[], None)) =>
+        {
+            Some("verbatim block crosses a markup boundary")
         }
-        "blade-formatter-disable" | "prettier-ignore-start" => {
-            let end_marker = if body.trim() == "prettier-ignore-start" {
-                "prettier-ignore-end"
-            } else {
-                "blade-formatter-enable"
-            };
-            let mut rest = remaining;
-            loop {
-                if rest.is_empty() {
-                    return None;
-                }
-                let (line, next) = split_line(rest);
-                if line
-                    .trim()
-                    .strip_prefix(open)
-                    .and_then(|text| text.strip_suffix(close))
-                    .is_some_and(|text| text.trim() == end_marker)
-                {
-                    closing = Some(line.trim());
-                    break (&remaining[..remaining.len() - rest.len()], next);
-                }
-                rest = next;
-            }
-        }
-        "blade-formatter-enable" | "prettier-ignore-end" => {
-            return None;
-        }
-        _ => {
-            let text = if body.contains(['\r', '\n']) {
-                let before = if body.starts_with(char::is_whitespace) {
-                    ""
-                } else {
-                    " "
-                };
-                let after = if body.ends_with(char::is_whitespace) {
-                    ""
-                } else {
-                    " "
-                };
-                Cow::Owned(format!("{{{{--{before}{body}{after}--}}}}"))
-            } else {
-                Cow::Borrowed(opening)
-            };
-            return Some((BoundaryText::Line(text), remaining));
-        }
-    };
-    if !independent_protected_body(protected, php)
-        && !(body.trim() == "prettier-ignore"
-            && (rest.is_empty() || rest.trim_start().starts_with("{{-- prettier-ignore --}}"))
-            && terminal_self_closing_tag(protected))
-    {
-        return None;
-    }
-    Some((
         BoundaryText::Protected {
-            opening,
-            separator,
-            body: protected,
-            closing,
-            last_separator,
-        },
-        rest,
-    ))
-}
-
-pub(super) fn is_html_ignored_directive(line: &str) -> bool {
-    line.trim()
-        .strip_prefix("<!--")
-        .and_then(|body| body.strip_suffix("-->"))
-        .is_some_and(|body| {
-            matches!(
-                body.trim(),
-                "prettier-ignore" | "prettier-ignore-start" | "prettier-ignore-end"
-            )
-        })
+            body,
+            allow_terminal_tag,
+            ..
+        } if !(independent_protected_body(body)
+            || *allow_terminal_tag && terminal_self_closing_tag(body)) =>
+        {
+            Some("unterminated or unsupported Blade comment or ignore region")
+        }
+        _ => None,
+    }
 }
 
 fn terminal_self_closing_tag(source: &str) -> bool {
@@ -139,30 +46,22 @@ fn terminal_self_closing_tag(source: &str) -> bool {
         })
 }
 
-fn independent_protected_body(source: &str, php: &PhpFormatter) -> bool {
-    // Parse a protected region on its own before replacing it with a comment.
-    // A branch or a tag spanning either edge would otherwise disappear from
-    // the template boundary check.
+fn independent_protected_body(source: &str) -> bool {
+    // A branch or a tag spanning an edge would otherwise disappear from
+    // the host boundary check when this region is replaced with a comment.
+    let Some((chunks, fragments)) = markup_chunks(source) else {
+        return false;
+    };
+    let inline = InlineProjection::new(&fragments, None);
     let mut masked = String::new();
-    let mut inline = InlineProjection::default();
-    let mut rest = source;
-    while !rest.is_empty() {
-        let (line, next) = split_line(rest);
-        if has_blade_syntax(line) {
-            let Some((html, remaining)) = inline.project_line(rest, php, false) else {
-                return false;
-            };
-            writeln!(masked, "{html}").unwrap();
-            rest = remaining;
-        } else {
-            writeln!(masked, "{line}").unwrap();
-            rest = next;
-        }
+    for chunk in chunks {
+        inline.write_chunk(&chunk, &mut masked);
+        masked.push('\n');
     }
     independent_markup(&masked, &inline)
 }
 
-pub(super) fn independent_markup(source: &str, inline: &InlineProjection<'_>) -> bool {
+pub(super) fn independent_markup(source: &str, inline: &InlineProjection<'_, '_>) -> bool {
     let allocator = Allocator::default();
     let Ok(parsed) = parse_for_format(&allocator, source, &HtmlishFormatOptions::default()) else {
         return false;

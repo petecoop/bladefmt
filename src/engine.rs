@@ -53,6 +53,12 @@ pub struct Engine {
     pub component_prefixes: Vec<String>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MarkupContext<'a> {
+    pub(crate) layout: Option<&'a crate::format::layout::Layout>,
+    pub(crate) alpine_values: &'a [(usize, crate::ast::AlpineBladeValue)],
+}
+
 impl Engine {
     pub(super) fn with_defaults() -> Self {
         Config::default()
@@ -90,16 +96,21 @@ impl Engine {
     }
 
     pub fn format_html(&self, source: &str) -> io::Result<String> {
-        self.format_markup(source, HtmlishVariant::Html)
+        self.format_markup(source, HtmlishVariant::Html, MarkupContext::default())
     }
 
-    pub fn format_blade_markup(&self, source: &str) -> io::Result<String> {
-        // Blade permits an explicit slash to close component markup. XHTML
-        // uses the same Oxc printer with that start-tag parsing rule enabled.
-        self.format_markup(source, HtmlishVariant::Xhtml)
+    pub(crate) fn supports_ast_layout(&self) -> bool {
+        matches!(self.attribute_order, AttributeOrder::AsWritten)
+            && self.expand_attributes_at.is_none()
+            && self.aligned_attributes.is_none()
     }
 
-    fn format_markup(&self, source: &str, variant: HtmlishVariant) -> io::Result<String> {
+    pub(crate) fn format_markup(
+        &self,
+        source: &str,
+        variant: HtmlishVariant,
+        context: MarkupContext<'_>,
+    ) -> io::Result<String> {
         if source.trim().is_empty() {
             return Ok(String::new());
         }
@@ -108,12 +119,12 @@ impl Engine {
         let mut code = if let Some(part) = self
             .no_multiple_empty_lines
             .and_then(|collapse| BlankLines::project(&source, collapse))
-            && let Ok(projected) = self.print_html(&part.html, variant)
+            && let Ok(projected) = self.print_html(&part.html, variant, context)
             && let Some(restored) = part.restore(&projected)
         {
             restored
         } else {
-            self.print_html(&source, variant)?
+            self.print_html(&source, variant, context)?
         };
         if let Some(minimum) = self.expand_attributes_at {
             let indent = match self.core.indent_style {
@@ -143,7 +154,12 @@ impl Engine {
         Ok(code)
     }
 
-    fn print_html(&self, source: &str, variant: HtmlishVariant) -> io::Result<String> {
+    fn print_html(
+        &self,
+        source: &str,
+        variant: HtmlishVariant,
+        context: MarkupContext<'_>,
+    ) -> io::Result<String> {
         let allocator = Allocator::default();
         let dispatcher = self.embedded.then(|| self.dispatcher());
         let session = FormatSession::with_services(
@@ -175,6 +191,7 @@ impl Engine {
                     &options,
                     &self.js,
                     &self.component_prefixes,
+                    context.alpine_values,
                 )
             })
             .flatten();
@@ -185,11 +202,23 @@ impl Engine {
             oxc_formatter_htmlish::format_with_session(&session, input, options.clone()).map_err(
                 |diagnostic| io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string()),
             )?;
-        if let Some(alpine) = alpine {
+        if alpine.is_some() || context.layout.is_some() {
             let document = formatted.document();
             let mut ir = ArenaVec::new_in(&&allocator);
             ir.extend(document.elements().iter().cloned());
-            let ir = alpine.insert(ir, &allocator, &options);
+            if let Some(alpine) = alpine {
+                ir = alpine.insert(ir, &allocator, &options);
+            }
+            if let Some(layout) = context.layout {
+                ir = layout
+                    .insert(ir, &allocator, options.indent_width)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "could not place Blade nodes in the HTML layout",
+                        )
+                    })?;
+            }
             return Document::new(ir, document.sorted_tailwind_classes().to_vec())
                 .print(source.len(), options.as_print_options())
                 .map(|printed| printed.into_code())

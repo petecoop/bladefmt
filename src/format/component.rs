@@ -10,13 +10,8 @@ use oxc_span::SourceType;
 use regex::Regex;
 
 use super::inline;
+use crate::ast::{AttributeKind, ElementKind};
 use crate::engine::Engine;
-
-pub(super) fn is_component(name: &str, prefixes: &[String]) -> bool {
-    prefixes
-        .iter()
-        .any(|prefix| !prefix.is_empty() && name.starts_with(prefix))
-}
 
 pub(super) fn is_variable_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -45,15 +40,16 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
             continue;
         };
         let tag = element.name.slice(source);
-        let component = is_component(tag, &engine.component_prefixes);
-        if !component && !(element.self_closing && tag.contains('.')) {
+        let owner = ElementKind::classify(tag, &engine.component_prefixes);
+        let dotted_fallback = element.self_closing && tag.contains('.');
+        if !owner.is_component() && !dotted_fallback {
             continue;
         }
         for attribute in &element.attributes {
             let name = attribute.name.slice(source);
-            if !name.starts_with(':')
-                || name.starts_with("::")
-                || (tag.starts_with("livewire:") && name == ":key")
+            let kind = owner.attribute(name);
+            if kind != AttributeKind::BladeBinding
+                && !(dotted_fallback && kind == AttributeKind::UnknownBinding)
             {
                 continue;
             }
@@ -65,7 +61,7 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
             {
                 continue;
             }
-            if !component
+            if kind == AttributeKind::UnknownBinding
                 && JsParser::new(&Allocator::default(), code, SourceType::mjs())
                     .parse_expression()
                     .is_ok()
@@ -125,7 +121,7 @@ pub(super) struct SlotTags<'a> {
 
 impl<'a> SlotTags<'a> {
     pub fn project(source: &'a str, prefixes: &[String]) -> Option<Self> {
-        if !is_component("x-slot", prefixes) {
+        if !ElementKind::classify("x-slot", prefixes).is_component() {
             return None;
         }
         static SLOTS: LazyLock<Regex> =

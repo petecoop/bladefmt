@@ -1,0 +1,167 @@
+//! Source-backed Blade tokens inside a mixed-language chunk.
+
+use super::{
+    Echo,
+    grammar::{Directive, directive_head},
+    template::{OpenTag, directive_at_in_tag, has_blade_syntax_in_tag, split_line, verbatim_end},
+};
+use crate::php::block_end;
+
+#[derive(Default)]
+pub(super) struct InlineParser<'a> {
+    pub(super) fragments: Vec<Fragment<'a>>,
+    pub(super) failure: Option<(&'a str, &'static str)>,
+}
+
+/// A mixed-language leaf. The language text stays opaque and Blade parts
+/// refer to the typed fragments collected by the same template parser.
+pub(crate) struct InlineChunk<'a> {
+    pub(crate) parts: Vec<InlinePart<'a>>,
+}
+
+pub(crate) enum InlinePart<'a> {
+    Text(&'a str),
+    Blade(usize),
+}
+
+pub(crate) enum Fragment<'a> {
+    Echo(Echo<'a>),
+    RawPhp(&'a str),
+    Verbatim(&'a str),
+    Escaped(&'a str),
+    Comment(&'a str),
+    Directive(Directive<'a>),
+}
+
+impl<'a> InlineParser<'a> {
+    pub(super) fn parse_line(
+        &mut self,
+        mut source: &'a str,
+        tag: &mut OpenTag,
+    ) -> Option<(InlineChunk<'a>, &'a str)> {
+        let mut parts = Vec::new();
+        self.failure = None;
+        loop {
+            let (line, next_line) = split_line(source);
+            let Some(start) = ["@{{", "@{!!", "{{", "{!!", "<?", "@"]
+                .into_iter()
+                .filter_map(|opening| {
+                    line.match_indices(opening)
+                        .find(|(index, _)| {
+                            opening != "@" || directive_at_in_tag(line, *index, tag.inside)
+                        })
+                        .map(|(index, _)| index)
+                })
+                .min()
+            else {
+                if has_blade_syntax_in_tag(line, tag.inside) || parts.is_empty() {
+                    return None;
+                }
+                if !line.is_empty() {
+                    parts.push(InlinePart::Text(line));
+                }
+                tag.consume(line);
+                return Some((InlineChunk { parts }, next_line));
+            };
+            let (before, fragment) = line.split_at(start);
+            let message = if fragment.starts_with("{{--") {
+                "unterminated or unsupported Blade comment"
+            } else if fragment.starts_with("{{")
+                || fragment.starts_with("@{{")
+                || fragment.starts_with("@{!!")
+                || fragment.starts_with("{!!")
+            {
+                "unterminated or unsupported Blade echo"
+            } else if fragment.starts_with("<?") || fragment.starts_with("@php") {
+                "unterminated or unsupported PHP block"
+            } else {
+                "malformed or unsupported inline Blade directive"
+            };
+            self.failure = Some((&source[start..], message));
+            if has_blade_syntax_in_tag(before, tag.inside) || before.ends_with('@') {
+                return None;
+            }
+            if !before.is_empty() {
+                parts.push(InlinePart::Text(before));
+            }
+            let index = self.fragments.len();
+            let (node, len) = if fragment.starts_with("{{--") {
+                let comment = &source[start + 4..];
+                let end = comment.find("--}}")?;
+                if comment[..end].trim().starts_with("blade-formatter-")
+                    || comment[..end].trim().starts_with("prettier-ignore")
+                {
+                    return None;
+                }
+                let len = end + 8;
+                (Fragment::Comment(&source[start..start + len]), len)
+            } else if fragment.starts_with('@')
+                && !fragment.starts_with("@{{")
+                && !fragment.starts_with("@{!!")
+            {
+                let directive = &source[start..];
+                if let Some((_, end)) = verbatim_end(directive) {
+                    (Fragment::Verbatim(&directive[..end]), end)
+                } else if let Some(end) = blade_php_end(directive) {
+                    (Fragment::RawPhp(&directive[..end]), end)
+                } else if directive.starts_with("@@") {
+                    let len = directive_head(&directive[1..])?.source.len() + 1;
+                    let text = &directive[..len];
+                    if text.contains(['\r', '\n']) {
+                        return None;
+                    }
+                    (Fragment::Escaped(text), len)
+                } else {
+                    let directive = directive_head(directive)?;
+                    let len = directive.source.len();
+                    if directive.prefix().contains(['\r', '\n']) {
+                        return None;
+                    }
+                    (Fragment::Directive(directive), len)
+                }
+            } else if fragment.starts_with("<?") {
+                let php = &source[start..];
+                let end = raw_php_end(php)?;
+                (Fragment::RawPhp(&php[..end]), end)
+            } else {
+                let (echo, len) = Echo::parse(&source[start..])?;
+                (Fragment::Echo(echo), len)
+            };
+            self.fragments.push(node);
+            parts.push(InlinePart::Blade(index));
+            tag.consume(before);
+            tag.consume("_");
+            source = &source[start + len..];
+        }
+    }
+}
+
+pub(super) fn raw_php_end(source: &str) -> Option<usize> {
+    let source = source.strip_prefix("<?")?;
+    let open = if source.starts_with('=') {
+        1
+    } else if source
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(b"php"))
+        && source[3..].starts_with(char::is_whitespace)
+    {
+        3
+    } else if source.starts_with(char::is_whitespace) {
+        0
+    } else {
+        return None;
+    };
+    Some(2 + open + block_end(&source[open..], false)? + 2)
+}
+
+pub(super) fn blade_php_end(source: &str) -> Option<usize> {
+    if !source.as_bytes().get(..4)?.eq_ignore_ascii_case(b"@php") {
+        return None;
+    }
+    let code = &source[4..];
+    if !code.starts_with(char::is_whitespace) || code.trim_start().starts_with('(') {
+        return None;
+    }
+    Some(4 + block_end(code, true)? + "@endphp".len())
+}

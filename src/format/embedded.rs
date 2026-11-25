@@ -53,7 +53,7 @@ pub(super) enum Language {
 pub(super) fn project(
     text: &str,
     language: Language,
-    boundaries: &mut [Boundary<'_>],
+    boundaries: &mut [Boundary<'_, '_>],
     parents: &mut Vec<NodeId>,
     parent: NodeId,
     replacements: &mut Vec<(String, String)>,
@@ -89,7 +89,7 @@ fn project_as(
     text: &str,
     language: Language,
     layout: Layout,
-    boundaries: &mut [Boundary<'_>],
+    boundaries: &mut [Boundary<'_, '_>],
     parents: &mut Vec<NodeId>,
     parent: NodeId,
     replacements: &mut Vec<(String, String)>,

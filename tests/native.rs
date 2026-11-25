@@ -647,6 +647,48 @@ fn preserves_blade_echo_whitespace_in_raw_html_bodies() {
 }
 
 #[test]
+fn formats_a_named_slot_containing_a_raw_blade_echo() {
+    let source = "<x-card>\n<x-slot:title>\n<pre>Hello {{  $name }}   </pre>\n</x-slot>\n</x-card>";
+    let output = blade_output(source);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let formatted = successfully_formatted(output);
+    assert_eq!(
+        formatted,
+        "<x-card>\n    <x-slot:title>\n        <pre>Hello {{  $name }}   </pre>\n    </x-slot>\n</x-card>\n",
+    );
+    let second_pass = blade_output(&formatted);
+    assert!(second_pass.stderr.is_empty(), "{second_pass:?}");
+    assert_eq!(successfully_formatted(second_pass), formatted);
+}
+
+#[test]
+fn formats_a_conditional_tag_pair_around_a_raw_echo_inside_a_named_slot() {
+    let source = concat!(
+        "<x-card>\n<x-slot:title>\n",
+        "@if($visible)\n<section>\n@endif\n",
+        "<pre>Hello {{  $name }}   </pre>\n",
+        "@if($visible)\n</section>\n@endif\n",
+        "</x-slot>\n</x-card>",
+    );
+    let output = blade_output(source);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let formatted = successfully_formatted(output);
+    assert_eq!(
+        formatted,
+        concat!(
+            "<x-card>\n    <x-slot:title>\n",
+            "        @if ($visible)\n            <section>\n        @endif\n",
+            "        <pre>Hello {{  $name }}   </pre>\n",
+            "        @if ($visible)\n            </section>\n        @endif\n",
+            "    </x-slot>\n</x-card>\n",
+        ),
+    );
+    let second_pass = blade_output(&formatted);
+    assert!(second_pass.stderr.is_empty(), "{second_pass:?}");
+    assert_eq!(successfully_formatted(second_pass), formatted);
+}
+
+#[test]
 fn preserves_ambiguous_conditional_boundaries() {
     for source in [
         "<script>\nconst settings = '@js($settings)';\n</script>\n",
@@ -669,6 +711,7 @@ fn preserves_ambiguous_conditional_boundaries() {
         "<main>\n@if($enabled) <div> @else </div> @endif\n</main>",
         "<!--\n@if($enabled)\n<p>Commented out</p>\n@endif\n-->",
         "<main>\n<pre>\n@if($enabled)\n  literal whitespace\n</pre>\n@endif\n</main>",
+        "<x-card>\n<x-slot:title>\n<pre>\n@if($enabled)\n</pre>\n@endif\n</x-slot>\n</x-card>",
         "<script>\nconst literal = `\n@if($enabled)\nconsole.log('enabled');\n@endif\n`;\n</script>",
         "<script>\nconst f = () =>\n@if($enabled)\nfoo();\n@endif\n</script>",
         "<main>\n@widget($enabled)\n<section>\n@endwidget\n</section>\n</main>",
@@ -676,6 +719,7 @@ fn preserves_ambiguous_conditional_boundaries() {
         "<script>\nif (ready) {\n@if($enabled)\n}\n{\n@endif\n}\n</script>",
         "<main>\n@media(max-width: 40rem)\n<p>Possible custom directive</p>\n</main>",
         "<main>\n@if($enabled)\n@else\n@elseif($loading)\n@endif\n</main>",
+        "<input @if($enabled) checked @else disabled @elseif($loading) readonly @endif>",
         "<main>\n@auth\n@elseauth\n@else\n@endauth\n</main>",
         "@if($open)\n<div>\n@endif\n<span>Content</span>\n@if($close)\n</div>\n@endif\n",
         "@if($enabled)\n<div>\n@endif\n<span>Content</span>\n@if($enabled)\n</section>\n@endif\n",
@@ -849,4 +893,106 @@ fn preserves_javascript_literals_containing_unknown_echo_output() {
             assert_eq!(run(&formatted), formatted);
         }
     }
+}
+
+#[test]
+fn livewire_blocks_keep_the_same_layout_as_equivalent_html() {
+    let source = concat!(
+        "<main>\n@assets\n<style>.label{color:red}</style>\n@endassets\n",
+        "@script\n<script>const options={open:true}</script>\n@endscript\n",
+        "@teleport('body')\n<div wire:click=\"dismiss()\">Close</div>\n@endteleport\n</main>\n",
+    );
+    let html = source
+        .replace("@assets", "<div>")
+        .replace("@endassets", "</div>")
+        .replace("@script", "<div>")
+        .replace("@endscript", "</div>")
+        .replace("@teleport('body')", "<div>")
+        .replace("@endteleport", "</div>");
+    let expected = successfully_formatted(blade_output(&html));
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(
+        formatted
+            .replace("@assets", "<div>")
+            .replace("@endassets", "</div>")
+            .replace("@script", "<div>")
+            .replace("@endscript", "</div>")
+            .replace("@teleport('body')", "<div>")
+            .replace("@endteleport", "</div>"),
+        expected
+    );
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn livewire_block_crossing_a_tag_reports_the_original_boundary() {
+    let source = "<main>\n@teleport('body')\n</main>\n@endteleport\n";
+    let output = blade_output(source);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("skipped"));
+    assert_eq!(successfully_formatted(output), source);
+}
+
+#[test]
+fn typed_echo_attributes_wrap_like_equivalent_html_at_the_same_depth() {
+    let source = concat!(
+        "<main>\n<section>\n",
+        "<x-demo id=\"keep-the-following-attributes-wrapped-at-the-same-depth\" ",
+        "label='{{ \"Hello $name\" }}' data-status=\"{{ $status }}\" />\n",
+        "</section>\n</main>\n",
+    );
+    // Match the rendered attribute widths so the comparison includes wrapping.
+    let equivalent = source
+        .replace("'{{ \"Hello $name\" }}'", "\"abcdefghijklmnopqrs\"")
+        .replace("{{ $status }}", "0123456789012");
+    let html = successfully_formatted(blade_output(&equivalent));
+    let expected = html
+        .replace("\"abcdefghijklmnopqrs\"", "'{{ \"Hello $name\" }}'")
+        .replace("0123456789012", "{{ $status }}");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn nested_branch_bodies_keep_their_own_markup_and_embedded_layout() {
+    let source = concat!(
+        "<main>\n",
+        "@if($active)\n",
+        "<script>const options={open:true,count:2}</script>\n",
+        "@elseif($enabled)\n",
+        "@forelse($items as $item)\n",
+        "<button x-on:click=\"count=count+1\" title=\"Item {{  $item }}\">",
+        "{{  $item }}</button>\n",
+        "@empty\n",
+        "<p>Empty</p>\n",
+        "@endforelse\n",
+        "@else\n",
+        "<style>.tile{color:red}</style>\n",
+        "@endif\n",
+        "</main>\n",
+    );
+    let surrogate = |text: &str| {
+        text.replace("@if ($active)", "<div>")
+            .replace("@elseif ($enabled)", "</div>\n    <div>")
+            .replace("@forelse($items as $item)", "<div>")
+            .replace("@empty", "</div>\n        <div>")
+            .replace("@endforelse", "</div>")
+            .replace("@else", "</div>\n    <div>")
+            .replace("@endif", "</div>")
+            .replace("{{ $item }}", "item-name!")
+    };
+    let formatted = successfully_formatted(blade_output(source));
+    let html_source = surrogate(
+        &source
+            .replace("@if(", "@if (")
+            .replace("@elseif(", "@elseif (")
+            .replace("{{  $item }}", "{{ $item }}"),
+    );
+    let equivalent_html = successfully_formatted(blade_output(&html_source));
+    assert_eq!(surrogate(&formatted), equivalent_html);
+    assert!(formatted.contains("const options = { open: true, count: 2 }"));
+    assert!(formatted.contains("x-on:click=\"count = count + 1\""));
+    assert!(formatted.contains("title=\"Item {{ $item }}\""));
+    assert!(formatted.contains("color: red;"));
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
 }

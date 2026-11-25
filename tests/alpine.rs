@@ -192,3 +192,81 @@ fn keeps_quotes_and_multiline_ignored_values_stable() {
         "<!-- prettier-ignore -->\n<div x-data=\"{\n  count:0,\n  label:'hello'\n}\"></div>";
     assert!(stable(source).contains("{\n  count:0,\n  label:'hello'\n}"));
 }
+
+#[test]
+fn distinguishes_alpine_blade_and_livewire_in_the_same_tag() {
+    let blade = stable(
+        r#"<x-list :count="$count??0" ::class="{active:count>0}" x-on:click="$wire.save(count+1)" wire:click="save( 1,2 )" />"#,
+    );
+    for expected in [
+        r#":count="$count ?? 0""#,
+        r#"::class="{ active: count > 0 }""#,
+        r#"x-on:click="$wire.save(count + 1)""#,
+        r#"wire:click="save( 1,2 )""#,
+    ] {
+        assert!(blade.contains(expected), "{blade}");
+    }
+    let livewire = stable(
+        r#"<livewire:editor :document="$doc??$fallback" :key="$doc->id.'-editor'" wire:model.live="form.name" x-show="$wire.ready&&loaded" />"#,
+    );
+    for expected in [
+        r#":document="$doc ?? $fallback""#,
+        r#":key="$doc->id.'-editor'""#,
+        r#"wire:model.live="form.name""#,
+        r#"x-show="$wire.ready && loaded""#,
+    ] {
+        assert!(livewire.contains(expected), "{livewire}");
+    }
+}
+
+#[test]
+fn parses_supported_alpine_loop_headers_and_preserves_ambiguous_ones() {
+    let output = stable(
+        r#"<template x-for="(item,index) in rows.filter(row=>row.visible)" :key="item.id"><p x-if="index>0"></p></template>"#,
+    );
+    assert!(
+        output.contains(r#"x-for="(item, index) in rows.filter((row) => row.visible)""#),
+        "{output}"
+    );
+    assert!(output.contains(r#"x-if="index > 0""#), "{output}");
+
+    for value in [
+        "[key,value] in Object.entries(rows)",
+        "item in rows?",
+        "item in {{ $rows }}",
+    ] {
+        let output = stable(&format!(r#"<template x-for="{value}"><p></p></template>"#));
+        assert!(output.contains(value), "{output}");
+    }
+}
+
+#[test]
+fn formats_alpine_data_around_blade_properties() {
+    let source = concat!(
+        "<main>\n@if($ready)\n",
+        r#"<div x-data="{initial:@js( $initial ),open:@entangle( 'open' ).live,count:1+2}"></div>"#,
+        "\n@endif\n</main>",
+    );
+    let formatted = stable(source);
+    for expected in [
+        "initial: @js($initial)",
+        "open: @entangle('open').live",
+        "count: 1 + 2",
+    ] {
+        assert!(formatted.contains(expected), "{formatted}");
+    }
+}
+
+#[test]
+fn keeps_alpine_source_when_a_blade_value_is_not_a_complete_property() {
+    for value in [
+        "{text:'@js($value)',count:1+2}",
+        "{value:@js($value)+1,count:1+2}",
+        "{value:@js($value).live,count:1+2}",
+        "{text:{{ $text }},count:1+2}",
+        "{value:@json($value),count:1+2}",
+    ] {
+        let output = stable(&format!(r#"<div x-data="{value}"></div>"#));
+        assert!(output.contains(value), "{output}");
+    }
+}

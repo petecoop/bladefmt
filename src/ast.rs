@@ -1,0 +1,17 @@
+//! Source-backed Blade syntax shared by the HTML, PHP, and JavaScript formatters.
+
+mod attributes;
+mod comments;
+mod custom;
+mod directives;
+mod echo;
+pub(crate) mod grammar;
+pub(crate) mod inline;
+pub(crate) mod template;
+
+pub(crate) use attributes::{Alpine, AlpineBladeValue, AlpineFor, AttributeKind, ElementKind};
+pub(crate) use directives::{
+    Block as DirectiveBlock, Directives, Event as DirectiveEvent, Header as DirectiveHeader,
+    Related as RelatedDirective, Transition as DirectiveTransition,
+};
+pub(crate) use echo::{Echo, EchoKind};

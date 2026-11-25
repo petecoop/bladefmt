@@ -79,9 +79,20 @@ JSONC file take precedence for those PHP settings. The default target is PHP 8.4
 
 Set `wrapAttributes` to `force-expand-multiline` to place attributes on separate lines. `wrapAttributesMinAttrs` sets the minimum number of attributes that trigger wrapping and defaults to two.
 
-Escaped component attributes `::class` and `::style` format their values as
-JavaScript, like Alpine's `x-bind:class` and `x-bind:style`. Single-colon
-component bindings use PHP formatting.
+### Alpine and Livewire
+
+Bladefmt formats supported Alpine expressions and event handlers with Oxc.
+On a Blade component, `:prop` binds PHP and `::prop` escapes that binding
+for Alpine. Explicit Alpine attributes such as `x-data` and `x-on:click`
+also work on components. Inside an `x-data` object, Bladefmt can format around
+complete properties supplied by `@js(...)` or `@entangle(...)`, including
+Livewire's `.live` modifier. Supported `x-for` headers have up to three simple
+aliases. Other alias patterns retain their source formatting.
+
+Livewire component bindings such as `:document` use the PHP formatter.
+The contents of `:key` on a Livewire component and `wire:*` attributes
+retain their source formatting. Alpine expressions such as `$wire.save()`
+still use the JavaScript formatter.
 
 ### Tailwind CSS
 

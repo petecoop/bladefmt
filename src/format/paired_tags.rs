@@ -6,7 +6,8 @@ use oxc_htmlish_parser::{
     ast::{NodeId, NodeKind},
 };
 
-use super::{condition_end, has_blade_syntax, normal_html_context, split_directive};
+use super::{has_blade_syntax, normal_html_context};
+use crate::{ast::grammar::split_directive, php::condition_end};
 
 const MARKER: &str = "bladefmt-paired-tag";
 

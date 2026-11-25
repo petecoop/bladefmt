@@ -6,7 +6,8 @@ use oxc_htmlish_parser::{
     ast::{Namespace, NodeKind},
 };
 
-use super::{has_blade_syntax, inline::Echo};
+use super::has_blade_syntax;
+use crate::ast::Echo;
 
 const MARKER: &str = "bladefmt-raw-markup-";
 
@@ -98,7 +99,7 @@ impl<'a> Projection<'a> {
 }
 
 fn echoes_only(mut body: &str) -> bool {
-    while let Some(start) = ["@{{", "{{", "{!!"]
+    while let Some(start) = ["@{{", "@{!!", "{{", "{!!"]
         .into_iter()
         .filter_map(|open| body.find(open))
         .min()
