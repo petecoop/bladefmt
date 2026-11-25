@@ -1,0 +1,9 @@
+# yaml-language-server: $schema=https://taskfile.dev/schema.json
+
+version: '3'
+
+tasks:
+  install:
+    desc: Install into cargo bin directory
+    cmd: cargo install --path . --locked --force
+    silent: true
