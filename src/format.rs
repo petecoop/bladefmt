@@ -11,7 +11,7 @@ use crate::ast::{
     AttributeKind, DirectiveEvent, ElementKind, RelatedDirective,
     grammar::space_before_arguments,
     template::{
-        BodyPart, BoundaryKind, BoundaryText, ChunkKind, Directive, ParsedTemplate, SourceLines,
+        BodyPart, BoundaryKind, BoundaryText, ChunkKind, ParsedTemplate, SourceLines,
         starts_section,
     },
 };
@@ -21,6 +21,7 @@ mod comments;
 mod component;
 mod echo;
 mod embedded;
+mod fallback;
 mod inline;
 pub(crate) mod layout;
 mod paired_tags;
@@ -70,23 +71,7 @@ impl std::fmt::Display for SkipReason {
 pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     let result = format_template(source, engine)?;
     if matches!(result, FormatResult::Skipped(_))
-        && let Some(projection) = raw_markup::Projection::from_source(source)
-        && let FormatResult::Formatted(formatted) = format_template(&projection.source, engine)?
-        && let Some(restored) = projection.restore(&formatted)
-    {
-        return Ok(FormatResult::Formatted(restored));
-    }
-    if matches!(result, FormatResult::Skipped(_))
-        && let Some(projection) = component::SlotTags::project(source, &engine.component_prefixes)
-        && let FormatResult::Formatted(formatted) = format_template(&projection.source, engine)?
-        && let Some(restored) = projection.restore(&formatted)
-    {
-        return Ok(FormatResult::Formatted(restored));
-    }
-    if matches!(result, FormatResult::Skipped(_))
-        && let Some(projection) = paired_tags::project(source)
-        && let FormatResult::Formatted(formatted) = format_template(&projection.source, engine)?
-        && let Some(restored) = projection.restore(&formatted)
+        && let Some(restored) = fallback::format(source, engine)?
     {
         return Ok(FormatResult::Formatted(restored));
     }
@@ -751,16 +736,14 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                             if formatted.contains(newline) {
                                 return None;
                             }
-                            blade.push_str(leading.prefix);
+                            blade.push_str(leading.prefix());
                             blade.push_str(&formatted);
                             blade.push(' ');
                         }
-                        let Directive {
-                            name,
-                            keyword,
-                            arguments,
-                            prefix,
-                        } = directive;
+                        let name = directive.name;
+                        let keyword = &directive.keyword;
+                        let arguments = directive.arguments;
+                        let prefix = directive.prefix();
                         if space_before_arguments(keyword) {
                             write!(blade, "@{name} ").unwrap();
                         } else if prefix.contains(['\r', '\n']) {

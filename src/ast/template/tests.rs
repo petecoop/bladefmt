@@ -148,8 +148,8 @@ fn recognizes_builtin_leaf_directives_and_overloads() {
     ] {
         let parsed = ParsedTemplate::parse(source, false)
             .unwrap_or_else(|error| panic!("{source}: {error:?}"));
-        if let [Fragment::Directive { source: token, .. }] = parsed.fragments.as_slice() {
-            assert_eq!(*token, source);
+        if let [Fragment::Directive(directive)] = parsed.fragments.as_slice() {
+            assert_eq!(directive.source, source);
         } else {
             assert!(
                 matches!(parsed.boundaries.as_slice(), [

@@ -2,7 +2,7 @@
 
 use super::{
     Echo,
-    grammar::directive_head,
+    grammar::{Directive, directive_head},
     template::{OpenTag, directive_at_in_tag, has_blade_syntax_in_tag, split_line, verbatim_end},
 };
 use crate::php::block_end;
@@ -30,11 +30,7 @@ pub(crate) enum Fragment<'a> {
     Verbatim(&'a str),
     Escaped(&'a str),
     Comment(&'a str),
-    Directive {
-        source: &'a str,
-        name: String,
-        arguments: &'a str,
-    },
+    Directive(Directive<'a>),
 }
 
 impl<'a> InlineParser<'a> {
@@ -109,27 +105,19 @@ impl<'a> InlineParser<'a> {
                 } else if let Some(end) = blade_php_end(directive) {
                     (Fragment::RawPhp(&directive[..end]), end)
                 } else if directive.starts_with("@@") {
-                    let (_, _, len) = directive_head(&directive[1..])?;
-                    let len = len + 1;
+                    let len = directive_head(&directive[1..])?.source.len() + 1;
                     let text = &directive[..len];
                     if text.contains(['\r', '\n']) {
                         return None;
                     }
                     (Fragment::Escaped(text), len)
                 } else {
-                    let (name, arguments, len) = directive_head(directive)?;
-                    let prefix = &directive[..len - arguments.len()];
-                    if prefix.contains(['\r', '\n']) {
+                    let directive = directive_head(directive)?;
+                    let len = directive.source.len();
+                    if directive.prefix().contains(['\r', '\n']) {
                         return None;
                     }
-                    (
-                        Fragment::Directive {
-                            source: &directive[..len],
-                            name,
-                            arguments,
-                        },
-                        len,
-                    )
+                    (Fragment::Directive(directive), len)
                 }
             } else if fragment.starts_with("<?") {
                 let php = &source[start..];

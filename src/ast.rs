@@ -12,6 +12,6 @@ pub(crate) mod template;
 pub(crate) use attributes::{Alpine, AlpineBladeValue, AlpineFor, AttributeKind, ElementKind};
 pub(crate) use directives::{
     Block as DirectiveBlock, Directives, Event as DirectiveEvent, Header as DirectiveHeader,
-    Related as RelatedDirective,
+    Related as RelatedDirective, Transition as DirectiveTransition,
 };
 pub(crate) use echo::{Echo, EchoKind};

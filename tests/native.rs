@@ -647,6 +647,48 @@ fn preserves_blade_echo_whitespace_in_raw_html_bodies() {
 }
 
 #[test]
+fn formats_a_named_slot_containing_a_raw_blade_echo() {
+    let source = "<x-card>\n<x-slot:title>\n<pre>Hello {{  $name }}   </pre>\n</x-slot>\n</x-card>";
+    let output = blade_output(source);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let formatted = successfully_formatted(output);
+    assert_eq!(
+        formatted,
+        "<x-card>\n    <x-slot:title>\n        <pre>Hello {{  $name }}   </pre>\n    </x-slot>\n</x-card>\n",
+    );
+    let second_pass = blade_output(&formatted);
+    assert!(second_pass.stderr.is_empty(), "{second_pass:?}");
+    assert_eq!(successfully_formatted(second_pass), formatted);
+}
+
+#[test]
+fn formats_a_conditional_tag_pair_around_a_raw_echo_inside_a_named_slot() {
+    let source = concat!(
+        "<x-card>\n<x-slot:title>\n",
+        "@if($visible)\n<section>\n@endif\n",
+        "<pre>Hello {{  $name }}   </pre>\n",
+        "@if($visible)\n</section>\n@endif\n",
+        "</x-slot>\n</x-card>",
+    );
+    let output = blade_output(source);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let formatted = successfully_formatted(output);
+    assert_eq!(
+        formatted,
+        concat!(
+            "<x-card>\n    <x-slot:title>\n",
+            "        @if ($visible)\n            <section>\n        @endif\n",
+            "        <pre>Hello {{  $name }}   </pre>\n",
+            "        @if ($visible)\n            </section>\n        @endif\n",
+            "    </x-slot>\n</x-card>\n",
+        ),
+    );
+    let second_pass = blade_output(&formatted);
+    assert!(second_pass.stderr.is_empty(), "{second_pass:?}");
+    assert_eq!(successfully_formatted(second_pass), formatted);
+}
+
+#[test]
 fn preserves_ambiguous_conditional_boundaries() {
     for source in [
         "<script>\nconst settings = '@js($settings)';\n</script>\n",
@@ -669,6 +711,7 @@ fn preserves_ambiguous_conditional_boundaries() {
         "<main>\n@if($enabled) <div> @else </div> @endif\n</main>",
         "<!--\n@if($enabled)\n<p>Commented out</p>\n@endif\n-->",
         "<main>\n<pre>\n@if($enabled)\n  literal whitespace\n</pre>\n@endif\n</main>",
+        "<x-card>\n<x-slot:title>\n<pre>\n@if($enabled)\n</pre>\n@endif\n</x-slot>\n</x-card>",
         "<script>\nconst literal = `\n@if($enabled)\nconsole.log('enabled');\n@endif\n`;\n</script>",
         "<script>\nconst f = () =>\n@if($enabled)\nfoo();\n@endif\n</script>",
         "<main>\n@widget($enabled)\n<section>\n@endwidget\n</section>\n</main>",
@@ -676,6 +719,7 @@ fn preserves_ambiguous_conditional_boundaries() {
         "<script>\nif (ready) {\n@if($enabled)\n}\n{\n@endif\n}\n</script>",
         "<main>\n@media(max-width: 40rem)\n<p>Possible custom directive</p>\n</main>",
         "<main>\n@if($enabled)\n@else\n@elseif($loading)\n@endif\n</main>",
+        "<input @if($enabled) checked @else disabled @elseif($loading) readonly @endif>",
         "<main>\n@auth\n@elseauth\n@else\n@endauth\n</main>",
         "@if($open)\n<div>\n@endif\n<span>Content</span>\n@if($close)\n</div>\n@endif\n",
         "@if($enabled)\n<div>\n@endif\n<span>Content</span>\n@if($enabled)\n</section>\n@endif\n",

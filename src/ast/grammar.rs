@@ -2,6 +2,33 @@
 
 use crate::php::{condition_end, has_multiple_arguments};
 
+pub(crate) struct Directive<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) keyword: String,
+    pub(crate) arguments: &'a str,
+}
+
+impl<'a> Directive<'a> {
+    fn new(source: &'a str, name: &'a str, arguments: &'a str) -> Self {
+        Self {
+            source,
+            name,
+            keyword: name.to_ascii_lowercase(),
+            arguments,
+        }
+    }
+
+    pub(crate) fn parse(source: &'a str) -> Option<Self> {
+        let (name, arguments) = split_directive(source)?;
+        Some(Self::new(source, name, arguments))
+    }
+
+    pub(crate) fn prefix(&self) -> &'a str {
+        &self.source[..self.source.len() - self.arguments.len()]
+    }
+}
+
 pub(crate) fn split_directive(line: &str) -> Option<(&str, &str)> {
     let directive = line.strip_prefix('@')?;
     if !directive
@@ -26,14 +53,13 @@ pub(crate) fn split_directive(line: &str) -> Option<(&str, &str)> {
     Some((&directive[..end], directive[end..].trim_start()))
 }
 
-pub(crate) fn directive_head(source: &str) -> Option<(String, &str, usize)> {
+pub(super) fn directive_head(source: &str) -> Option<Directive<'_>> {
     let (name, arguments) = split_directive(source)?;
     let name_end = name.len() + 1;
-    if name.is_empty()
-        || !(source[name_end..].is_empty()
-            || source[name_end..].starts_with([
-                ' ', '\t', '\r', '\n', '(', '<', '>', '\'', '"', ',', ';', ')', ']', '}',
-            ]))
+    if !(source[name_end..].is_empty()
+        || source[name_end..].starts_with([
+            ' ', '\t', '\r', '\n', '(', '<', '>', '\'', '"', ',', ';', ')', ']', '}',
+        ]))
     {
         return None;
     }
@@ -43,7 +69,7 @@ pub(crate) fn directive_head(source: &str) -> Option<(String, &str, usize)> {
     } else {
         ("", name_end)
     };
-    Some((name.to_ascii_lowercase(), arguments, end))
+    Some(Directive::new(&source[..end], name, arguments))
 }
 
 pub(crate) fn block_opener(name: &str, arguments: &str) -> Option<(&'static [&'static str], bool)> {
@@ -167,7 +193,7 @@ pub(crate) fn is_alternate(opener: &str, name: &str, arguments: &str) -> bool {
     }
 }
 
-pub(crate) fn is_terminal_alternate(name: &str, arguments: &str) -> bool {
+pub(super) fn is_terminal_alternate(name: &str, arguments: &str) -> bool {
     matches!(name, "else" | "empty" | "elsepush")
         || (arguments.is_empty() && matches!(name, "elseauth" | "elseguest" | "elseenv"))
 }
@@ -252,9 +278,11 @@ pub(crate) fn is_script_directive(name: &str) -> bool {
 }
 
 pub(crate) fn starts_inline_directive(source: &str) -> bool {
-    directive_head(source).is_some_and(|(name, arguments, end)| {
-        (!arguments.is_empty() && (is_attribute_directive(&name) || is_script_directive(&name)))
-            || (end < source.len()
-                && (is_leaf(&name, arguments) || is_custom_leaf(&name, arguments)))
+    directive_head(source).is_some_and(|directive| {
+        let name = &directive.keyword;
+        let arguments = directive.arguments;
+        (!arguments.is_empty() && (is_attribute_directive(name) || is_script_directive(name)))
+            || (directive.source.len() < source.len()
+                && (is_leaf(name, arguments) || is_custom_leaf(name, arguments)))
     })
 }

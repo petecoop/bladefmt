@@ -3,6 +3,8 @@
 
 use std::slice;
 
+use super::grammar::{Directive, is_alternate, is_terminal_alternate};
+
 #[derive(Clone, Copy)]
 struct BlockId(usize);
 
@@ -48,6 +50,11 @@ impl<'a, T> Block<'a, T> {
 pub(crate) struct Related {
     pub(crate) opening: usize,
     pub(crate) previous: usize,
+}
+
+pub(crate) enum Transition {
+    Close(Related),
+    Alternate(Related),
 }
 
 pub(crate) struct Directives<'a, T = ()> {
@@ -120,6 +127,28 @@ impl<'a, T> Directives<'a, T> {
         block.closing = Some(header);
         self.active = block.parent;
         Some(related)
+    }
+
+    pub(crate) fn transition(
+        &mut self,
+        directive: &Directive<'a>,
+        boundary: usize,
+    ) -> Option<Transition> {
+        let block = self.current()?;
+        let name = &directive.keyword;
+        let arguments = directive.arguments;
+        let header = Header {
+            source: directive.source,
+            boundary,
+        };
+        if arguments.is_empty() && block.ends.contains(name) {
+            self.close(header).map(Transition::Close)
+        } else if !block.saw_else && is_alternate(&block.name, name, arguments) {
+            self.alternate(header, is_terminal_alternate(name, arguments))
+                .map(Transition::Alternate)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn first_unclosed(&self) -> Option<&Block<'a, T>> {

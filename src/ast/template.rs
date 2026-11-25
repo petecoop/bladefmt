@@ -1,12 +1,12 @@
 //! Parse Blade boundaries and mixed chunks before assigning formatter layout.
 
 use super::{
-    DirectiveBlock, DirectiveHeader, Directives, Echo, RelatedDirective,
+    DirectiveBlock, DirectiveHeader, DirectiveTransition, Directives, Echo, RelatedDirective,
     comments::{is_html_ignored_directive, standalone_comment},
     custom::CustomEnds,
     grammar::{
-        block_opener, directive_head, is_alternate, is_attribute_directive, is_condition,
-        is_custom_leaf, is_custom_name, is_leaf, is_terminal_alternate, split_directive,
+        Directive, block_opener, directive_head, is_alternate, is_attribute_directive,
+        is_condition, is_custom_leaf, is_custom_name, is_leaf, split_directive,
         starts_inline_directive,
     },
     inline::{self, Fragment, InlineChunk, InlineParser},
@@ -84,29 +84,6 @@ pub(crate) enum ChunkKind<'a> {
     Opaque,
     Inline(InlineChunk<'a>),
     Style(Vec<(usize, &'a str)>),
-}
-
-pub(crate) struct Directive<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) keyword: String,
-    pub(crate) arguments: &'a str,
-    pub(crate) prefix: &'a str,
-}
-
-impl<'a> Directive<'a> {
-    fn new(source: &'a str, name: &'a str, arguments: &'a str) -> Self {
-        Self {
-            name,
-            keyword: name.to_ascii_lowercase(),
-            arguments,
-            prefix: &source[..source.len() - arguments.len()],
-        }
-    }
-
-    fn parse(source: &'a str) -> Option<Self> {
-        let (name, arguments) = split_directive(source)?;
-        Some(Self::new(source, name, arguments))
-    }
 }
 
 #[derive(Debug)]
@@ -250,11 +227,12 @@ impl<'a> ParsedTemplate<'a> {
                     closing_directive_with_text(content, tree.current()).unwrap_or(content),
                     "",
                 ));
-                let (name, arguments) = split_directive(head).ok_or_else(|| {
+                let directive = Directive::parse(head).ok_or_else(|| {
                     issue("malformed Blade directive or unterminated arguments".into())
                 })?;
-                let directive = Directive::new(head, name, arguments);
+                let name = directive.name;
                 let keyword = &directive.keyword;
+                let arguments = directive.arguments;
                 let section_declaration = adjacent_sections_are_declarations
                     && keyword == "section"
                     && is_condition(arguments)
@@ -325,46 +303,24 @@ impl<'a> ParsedTemplate<'a> {
                         },
                     );
                     BoundaryKind::Open
-                } else {
-                    if let Some(chain) = tree.current_mut()
-                        && chain.ends.contains(keyword)
-                        && arguments.is_empty()
-                    {
-                        let related = tree
-                            .close(DirectiveHeader {
-                                source: head,
-                                boundary: index,
-                            })
-                            .ok_or_else(|| issue("unexpected closing directive".into()))?;
-                        BoundaryKind::Close(related)
-                    } else if let Some(chain) = tree.current_mut()
-                        && !chain.saw_else
-                        && is_alternate(&chain.name, keyword, arguments)
-                    {
-                        let related = tree
-                            .alternate(
-                                DirectiveHeader {
-                                    source: head,
-                                    boundary: index,
-                                },
-                                is_terminal_alternate(keyword, arguments),
-                            )
-                            .ok_or_else(|| issue("unexpected alternative directive".into()))?;
-                        BoundaryKind::Switch(related)
-                    } else if is_custom_leaf(keyword, arguments) {
-                        BoundaryKind::Literal
-                    } else if arguments.is_empty() && is_custom_name(keyword) {
-                        bare_custom = true;
-                        BoundaryKind::Literal
-                    } else {
-                        return Err(issue(format!("unmatched or unsupported directive @{name}")));
+                } else if let Some(transition) = tree.transition(&directive, index) {
+                    match transition {
+                        DirectiveTransition::Close(related) => BoundaryKind::Close(related),
+                        DirectiveTransition::Alternate(related) => BoundaryKind::Switch(related),
                     }
+                } else if is_custom_leaf(keyword, arguments) {
+                    BoundaryKind::Literal
+                } else if arguments.is_empty() && is_custom_name(keyword) {
+                    bare_custom = true;
+                    BoundaryKind::Literal
+                } else {
+                    return Err(issue(format!("unmatched or unsupported directive @{name}")));
                 };
                 let text = if bare_custom {
                     BoundaryText::BareCustomDirective(content)
                 } else {
                     BoundaryText::Directive {
-                        leading: leading.and_then(Directive::parse),
+                        leading,
                         source: content,
                         directive,
                         suffix,
@@ -501,10 +457,11 @@ pub(super) fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) 
         // can still be recognized by their arguments or matching boundaries.
         if after_name.starts_with(['.', ':', '-'])
             || after_name.trim_start().starts_with('=')
-            || (directive_head(directive).is_some_and(|(name, arguments, _)| {
-                arguments.is_empty()
-                    && !is_leaf(&name, "")
-                    && block_opener(&name, "").is_none()
+            || (directive_head(directive).is_some_and(|directive| {
+                let name = &directive.keyword;
+                directive.arguments.is_empty()
+                    && !is_leaf(name, "")
+                    && block_opener(name, "").is_none()
                     && !name.starts_with("end")
                     && !name.starts_with("else")
             }))
@@ -712,17 +669,20 @@ fn shorthand_parts<'a>(
         if !token.starts_with('@') || !directive_at(line, offset) || line[..offset].ends_with('@') {
             continue;
         }
-        let Some((name, arguments, end)) = directive_head(token) else {
+        let Some(directive) = directive_head(token) else {
             continue;
         };
+        let name = &directive.keyword;
+        let arguments = directive.arguments;
+        let end = directive.source.len();
         cursor = offset + end;
         let active_boundary = active.is_some_and(|chain| {
-            (arguments.is_empty() && chain.ends.contains(&name))
-                || is_alternate(&chain.name, &name, arguments)
-                || is_switch_shorthand(&chain.name, &name, arguments)
+            (arguments.is_empty() && chain.ends.contains(name))
+                || is_alternate(&chain.name, name, arguments)
+                || is_switch_shorthand(&chain.name, name, arguments)
         });
-        let opens = !is_leaf(&name, arguments)
-            && (block_opener(&name, arguments)
+        let opens = !is_leaf(name, arguments)
+            && (block_opener(name, arguments)
                 .is_some_and(|(_, optional)| optional || !arguments.is_empty())
                 || custom_ends.closing(token).is_some());
         if opens || active_boundary {
@@ -760,8 +720,8 @@ pub(super) fn markup_end(source: &str) -> Option<usize> {
             offset += len;
             continue;
         }
-        if let Some((_, _, len)) = directive_head(&source[offset..]) {
-            offset += len;
+        if let Some(directive) = directive_head(&source[offset..]) {
+            offset += directive.source.len();
             continue;
         }
         offset += character.len_utf8();
@@ -848,7 +808,10 @@ impl OpenTag {
 }
 
 fn inline_section_text(line: &str) -> Option<(&str, &str)> {
-    let (name, arguments, end) = directive_head(line)?;
+    let directive = directive_head(line)?;
+    let name = &directive.keyword;
+    let arguments = directive.arguments;
+    let end = directive.source.len();
     let tail = &line[end..];
     if name == "section"
         && !arguments.is_empty()
@@ -863,18 +826,18 @@ fn inline_section_text(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn leading_directive(line: &str) -> Option<(&str, &str)> {
-    let (name, arguments, end) = directive_head(line)?;
-    if !is_attribute_directive(&name) || arguments.is_empty() {
+fn leading_directive(line: &str) -> Option<(Directive<'_>, &str)> {
+    let leading = directive_head(line)?;
+    if !is_attribute_directive(&leading.keyword) || leading.arguments.is_empty() {
         return None;
     }
-    let rest = line[end..].trim_start();
-    let (opener, arguments, _) = directive_head(rest)?;
-    if !is_leaf(&opener, arguments)
-        && block_opener(&opener, arguments)
-            .is_some_and(|(_, optional)| optional || !arguments.is_empty())
+    let rest = line[leading.source.len()..].trim_start();
+    let opener = directive_head(rest)?;
+    if !is_leaf(&opener.keyword, opener.arguments)
+        && block_opener(&opener.keyword, opener.arguments)
+            .is_some_and(|(_, optional)| optional || !opener.arguments.is_empty())
     {
-        Some((&line[..end], rest))
+        Some((leading, rest))
     } else {
         None
     }
@@ -921,7 +884,7 @@ fn starts_case_boundary(source: &str) -> bool {
 }
 
 fn escaped_directive(source: &str) -> bool {
-    directive_head(&source[1..]).is_some_and(|(_, _, end)| end + 1 == source.len())
+    directive_head(&source[1..]).is_some_and(|directive| directive.source.len() + 1 == source.len())
 }
 
 fn opaque_inline_directive(source: &str) -> bool {

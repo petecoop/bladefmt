@@ -14,8 +14,8 @@ use super::{layout::Layout, normal_html_context, split_line};
 use crate::ast::{
     AlpineBladeValue, AttributeKind, DirectiveHeader, Directives, Echo, EchoKind, ElementKind,
     grammar::{
-        block_opener, is_alternate, is_attribute_directive, is_custom_leaf, is_leaf,
-        is_script_directive, is_terminal_alternate, space_before_arguments,
+        Directive, block_opener, is_attribute_directive, is_custom_leaf, is_leaf,
+        is_script_directive, space_before_arguments,
     },
     inline::{Fragment, InlineChunk, InlinePart},
 };
@@ -135,12 +135,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 let Some(php) = php else { return 0 };
                 let width = match fragment {
                     Fragment::Echo(echo) => echo.preview_width(php),
-                    Fragment::Directive {
-                        source,
-                        name,
-                        arguments,
-                    } => {
-                        let prefix = &source[..source.len() - arguments.len()];
+                    Fragment::Directive(directive) => {
+                        let name = &directive.keyword;
+                        let arguments = directive.arguments;
+                        let prefix = directive.prefix();
                         if arguments.is_empty() {
                             prefix.len()
                         } else {
@@ -200,12 +198,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             .iter()
             .enumerate()
             .filter_map(|(index, fragment)| {
-                let Fragment::Directive {
-                    name, arguments, ..
-                } = fragment
-                else {
+                let Fragment::Directive(directive) = fragment else {
                     return None;
                 };
+                let name = &directive.keyword;
+                let arguments = directive.arguments;
                 let kind = match name.as_str() {
                     "js" => AlpineBladeValue::Js,
                     "entangle" => AlpineBladeValue::Entangle,
@@ -366,7 +363,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     continue;
                 };
                 let fragment = self.fragments.get(index)?;
-                if !matches!(fragment, Fragment::Directive { .. })
+                if !matches!(fragment, Fragment::Directive(_))
                     || attribute.value.is_none()
                     || suffix.len() <= self.padding[index]
                 {
@@ -520,10 +517,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             if element.key != "script" {
                 continue;
             }
+            let body = node.span.slice(html);
+            if !body.contains(MARKER) {
+                continue;
+            }
             let Some(source_type) = script_type(element, html, false) else {
                 continue;
             };
-            let body = node.span.slice(html);
             let script = Parser::new(&allocator, body, source_type).parse();
             let mut strings = LiteralStrings::default();
             strings.visit_program(&script.program);
@@ -572,9 +572,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 | Fragment::Verbatim(raw)
                 | Fragment::Escaped(raw)
                 | Fragment::Comment(raw) => source.push_str(raw),
-                Fragment::Directive {
-                    source: directive, ..
-                } => source.push_str(directive),
+                Fragment::Directive(directive) => source.push_str(directive.source),
             }
             let (padding, rest) = rest.split_at_checked(self.padding[index])?;
             if !padding.bytes().all(|byte| byte == b'_') {
@@ -747,13 +745,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 | Fragment::Verbatim(value)
                 | Fragment::Escaped(value)
                 | Fragment::Comment(value) => blade.push_str(value),
-                Fragment::Directive {
-                    source,
-                    name,
-                    arguments,
-                    ..
-                } => {
-                    let prefix = &source[..source.len() - arguments.len()];
+                Fragment::Directive(directive) => {
+                    let name = &directive.keyword;
+                    let arguments = directive.arguments;
+                    let prefix = directive.prefix();
                     let formatted = if arguments.is_empty() {
                         String::new()
                     } else if let Some(formatted) = php.arguments(name, arguments, indent, newline)
@@ -762,7 +757,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     } else if !php.no_syntax_check && arguments.contains(['\r', '\n']) {
                         return None;
                     } else {
-                        (*arguments).to_owned()
+                        arguments.to_owned()
                     };
                     if name == "env" && formatted.contains(['"', '\r', '\n']) {
                         return None;
@@ -869,96 +864,44 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 (Fragment::Comment(_), Site::ScriptComment) => {
                     text.starts_with(&format!("/*{MARKER}")) && rest == "*/"
                 }
-                (
-                    Fragment::Directive {
-                        name, arguments, ..
-                    },
-                    Site::Text,
-                ) => is_leaf(name, arguments) || is_custom_leaf(name, arguments),
-                (
-                    Fragment::Directive {
-                        source,
-                        name,
-                        arguments,
-                        ..
-                    },
-                    Site::QuotedValue | Site::QuotedDataValue | Site::QuotedComponentBinding,
-                ) if name != "env"
-                    && !is_attribute_directive(name)
-                    && (!matches!(site, Site::QuotedDataValue | Site::QuotedComponentBinding)
-                        || !is_script_directive(name)) =>
-                {
-                    (is_leaf(name, arguments) || !text.contains(['\r', '\n']))
-                        && inline_directive(
-                            blocks,
-                            name,
-                            arguments,
-                            DirectiveHeader {
-                                source,
-                                boundary: index,
-                            },
-                        )
-                }
-                (Fragment::Directive { name, .. }, Site::QuotedComponentBinding) => {
-                    name == "env" && text.starts_with(MARKER) && rest.len() == self.padding[index]
-                }
-                (Fragment::Directive { name, .. }, Site::ScriptExpression) => {
-                    is_script_directive(name)
-                        && text.starts_with(MARKER)
-                        && rest.len() == self.padding[index]
-                }
-                (Fragment::Directive { name, .. }, Site::QuotedDataValue) => {
-                    is_script_directive(name)
-                }
-                (Fragment::Directive { name, .. }, Site::AttributeName)
-                    if name == "php" || is_attribute_directive(name) =>
-                {
-                    text.starts_with(MARKER) && rest.len() == self.padding[index]
-                }
-                (
-                    Fragment::Directive {
-                        source,
-                        name,
-                        arguments,
-                        ..
-                    },
-                    Site::AttributeName,
-                ) => {
-                    text.starts_with(MARKER)
-                        && rest.len() == self.padding[index]
-                        && !is_leaf(name, arguments)
-                        && inline_directive(
-                            blocks,
-                            name,
-                            arguments,
-                            DirectiveHeader {
-                                source,
-                                boundary: index,
-                            },
-                        )
-                }
-                (
-                    Fragment::Directive {
-                        source,
-                        name,
-                        arguments,
-                        ..
-                    },
-                    Site::AttributeWithValue,
-                ) => {
-                    text.starts_with(MARKER)
-                        && rest.len() > self.padding[index]
-                        && !arguments.is_empty()
-                        && block_opener(name, arguments).is_some()
-                        && inline_directive(
-                            blocks,
-                            name,
-                            arguments,
-                            DirectiveHeader {
-                                source,
-                                boundary: index,
-                            },
-                        )
+                (Fragment::Directive(directive), _) => {
+                    let name = &directive.keyword;
+                    let arguments = directive.arguments;
+                    let whole = text.starts_with(MARKER) && rest.len() == self.padding[index];
+                    match site {
+                        Site::Text => is_leaf(name, arguments) || is_custom_leaf(name, arguments),
+                        Site::QuotedValue
+                        | Site::QuotedDataValue
+                        | Site::QuotedComponentBinding
+                            if name != "env"
+                                && !is_attribute_directive(name)
+                                && (!matches!(
+                                    site,
+                                    Site::QuotedDataValue | Site::QuotedComponentBinding
+                                ) || !is_script_directive(name)) =>
+                        {
+                            (is_leaf(name, arguments) || !text.contains(['\r', '\n']))
+                                && inline_directive(blocks, directive, index)
+                        }
+                        Site::QuotedComponentBinding => name == "env" && whole,
+                        Site::ScriptExpression => is_script_directive(name) && whole,
+                        Site::QuotedDataValue => is_script_directive(name),
+                        Site::AttributeName => {
+                            whole
+                                && (name == "php"
+                                    || is_attribute_directive(name)
+                                    || (!is_leaf(name, arguments)
+                                        && inline_directive(blocks, directive, index)))
+                        }
+                        Site::AttributeWithValue => {
+                            text.starts_with(MARKER)
+                                && rest.len() > self.padding[index]
+                                && !arguments.is_empty()
+                                && block_opener(name, arguments).is_some()
+                                && inline_directive(blocks, directive, index)
+                        }
+                        _ => false,
+                    }
                 }
                 _ => false,
             };
@@ -982,33 +925,30 @@ fn svg_attribute_context(root: &Root<'_>, mut parent: NodeId) -> bool {
 
 fn inline_directive<'a>(
     blocks: &mut Directives<'a>,
-    name: &str,
-    arguments: &str,
-    header: DirectiveHeader<'a>,
+    directive: &Directive<'a>,
+    index: usize,
 ) -> bool {
+    let name = &directive.keyword;
+    let arguments = directive.arguments;
     if arguments.contains(['\r', '\n']) {
         return false;
     }
     if is_leaf(name, arguments) {
         return true;
     }
-    if let Some(block) = blocks.current() {
-        if arguments.is_empty() && block.ends.iter().any(|end| end == name) {
-            return blocks.close(header).is_some();
-        }
-        if !block.saw_else && is_alternate(&block.name, name, arguments) {
-            return blocks
-                .alternate(header, is_terminal_alternate(name, arguments))
-                .is_some();
-        }
+    if blocks.transition(directive, index).is_some() {
+        return true;
     }
     if let Some((ends, optional)) = block_opener(name, arguments)
         && (optional || !arguments.is_empty())
     {
         blocks.open(
-            name.to_owned(),
+            name.clone(),
             ends.iter().map(|end| (*end).into()).collect(),
-            header,
+            DirectiveHeader {
+                source: directive.source,
+                boundary: index,
+            },
         );
         return true;
     }
@@ -1084,9 +1024,9 @@ pub(crate) fn fragment_index(marker: &str) -> Option<(usize, &str)> {
 fn marker_kind(fragment: &Fragment<'_>) -> &'static str {
     match fragment {
         Fragment::Echo(_) => "e",
-        Fragment::Directive {
-            name, arguments, ..
-        } if !is_leaf(name, arguments) => {
+        Fragment::Directive(directive) if !is_leaf(&directive.keyword, directive.arguments) => {
+            let name = &directive.keyword;
+            let arguments = directive.arguments;
             if block_opener(name, arguments)
                 .is_some_and(|(_, optional)| optional || !arguments.is_empty())
             {

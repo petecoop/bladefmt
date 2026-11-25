@@ -49,12 +49,15 @@ impl<'a> CustomEnds<'a> {
             } else if let Some(width) = raw_php_end(tail).or_else(|| blade_php_end(tail)) {
                 cursor = offset + width;
             } else if tail.starts_with("@@") {
-                cursor = offset + directive_head(&tail[1..]).map_or(2, |(_, _, end)| end + 1);
+                cursor =
+                    offset + directive_head(&tail[1..]).map_or(2, |head| head.source.len() + 1);
             } else if tail.starts_with('@')
                 && is_statement_start(source, offset)
-                && let Some((name, arguments, width)) = directive_head(tail)
+                && let Some(directive) = directive_head(tail)
             {
-                cursor = offset + width;
+                cursor = offset + directive.source.len();
+                let name = directive.keyword;
+                let arguments = directive.arguments;
                 if name == "verbatim"
                     && let Some((_, width)) = verbatim_end(tail)
                 {
