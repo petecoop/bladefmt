@@ -1,6 +1,7 @@
 //! Format Laravel Blade templates in-process.
 
 mod alpine;
+mod ast;
 mod engine;
 mod format;
 mod html_attributes;

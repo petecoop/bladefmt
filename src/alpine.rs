@@ -1,6 +1,7 @@
 //! Alpine values are JS fragments. Insert their IR before the HTML document is
 //! printed so width, indentation and group IDs belong to the shared session.
 use oxc_allocator::{Allocator, ArenaVec};
+use oxc_ast::ast::{Expression, ObjectPropertyKind};
 use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
     ProgramSemicolons,
@@ -8,7 +9,11 @@ use oxc_formatter::{
 use oxc_formatter_core::{FormatElement, FormatSession, Group, Tag, map_text_in_ir};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::{NodeKind, Quote};
+use oxc_parser::Parser;
 use oxc_span::SourceType;
+
+use crate::ast::{Alpine, AlpineBladeValue, AlpineFor, AttributeKind, ElementKind};
+use crate::format::{INLINE_MARKER, fragment_index};
 
 const MARKER: &str = "bladefmt-alpine-value-";
 
@@ -24,6 +29,7 @@ impl<'a> Projection<'a> {
         html: &HtmlishFormatOptions,
         js: &JsFormatOptions,
         component_prefixes: &[String],
+        blade_values: &[(usize, AlpineBladeValue)],
     ) -> Option<Self> {
         if source.contains(MARKER) {
             return None;
@@ -39,25 +45,12 @@ impl<'a> Projection<'a> {
                 continue;
             };
             let tag = element.name.slice(source);
-            let component = component_prefixes
-                .iter()
-                .any(|prefix| tag.starts_with(prefix));
+            let owner = ElementKind::classify(tag, component_prefixes);
             for attribute in &element.attributes {
                 let name = attribute.name.slice(source);
-                let handler = name.starts_with("x-on:") || name.starts_with('@');
-                let binding = name == "x-bind"
-                    || name.starts_with("x-bind:")
-                    || (name.starts_with(':')
-                        && !name.starts_with("::")
-                        && !component
-                        && !tag.contains(['.', ':']));
-                let expression =
-                    matches!(name, "x-data" | "x-show" | "x-text" | "x-html" | "x-model")
-                        || name.starts_with("x-model.");
-                let statements = matches!(name, "x-init" | "x-effect");
-                if !(handler || binding || expression || statements) {
+                let AttributeKind::Alpine(kind) = owner.attribute(name) else {
                     continue;
-                }
+                };
                 let Some(value) = attribute.value else {
                     continue;
                 };
@@ -65,60 +58,29 @@ impl<'a> Projection<'a> {
                 // Match Oxc's HTML attribute unescaping; other references stay
                 // opaque, since they may change how JS tokens are read.
                 let code = raw.replace("&quot;", "\"").replace("&apos;", "'");
-                // Do not interpret projected Blade fragments, PHP, or HTML
-                // character references as JS. Oxc's HTML embedder does the same
-                // for character references; decoding them needs a source map.
+                // Character references other than the handled quote entities
+                // remain opaque, as in Oxc's HTML embedder.
                 if value.quote == Quote::None
                     || code.trim().is_empty()
-                    || code.contains('@')
+                    || crate::format::has_blade_syntax(&code)
                     || holds_character_reference(&code)
-                    || code.contains("{{")
-                    || code.contains("{!!")
-                    || code.contains("<?")
-                    || code.contains(crate::format::INLINE_MARKER)
                     || code.contains("blade-oxc-boundary")
                 {
                     continue;
                 }
-                let root = JsRoot::Expression(ExpressionRoot {
-                    layout: ExpressionLayout::Hug { literals: binding },
-                    tailwind_classes: false,
-                    ends_at_double_brace: false,
-                    reads_as_statements: handler || statements,
-                    in_parens: handler || statements,
-                });
-                let embedded = JsEmbeddedIn {
-                    in_html_attribute: true,
-                    inlines_code: true,
+                if code.contains(INLINE_MARKER)
+                    && (name != "x-data"
+                        || value.quote != Quote::Double
+                        || !safe_blade_data_values(&code, blade_values))
+                {
+                    continue;
+                }
+                let Some(ir) = format_value(session, &code, js, kind) else {
+                    continue;
                 };
-                let formatted = oxc_formatter::format_to_ir(
-                    session,
-                    &code,
-                    SourceType::mjs(),
-                    js.clone(),
-                    root,
-                    embedded,
-                )
-                .or_else(|error| {
-                    if !(handler || statements) {
-                        return Err(error);
-                    }
-                    oxc_formatter::format_to_ir(
-                        session,
-                        &code,
-                        SourceType::mjs(),
-                        js.clone(),
-                        JsRoot::Program {
-                            layout: ProgramLayout::Indented,
-                            semicolons: ProgramSemicolons::MarksStatements,
-                        },
-                        embedded,
-                    )
-                });
-                let Ok(formatted) = formatted else { continue };
                 // HTML attributes use double delimiters; JS strings use single
                 // quotes, with any remaining double quotes escaped like Oxc Vue.
-                let ir = map_text_in_ir(formatted.ir, allocator, &mut |text, out| {
+                let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
                     if !text.contains('"') {
                         return false;
                     }
@@ -188,6 +150,125 @@ impl<'a> Projection<'a> {
             true
         })
     }
+}
+
+/// Every Blade fragment must occupy a complete object-property value. Oxc
+/// may format its surroundings while the shared Blade restoration pass owns
+/// the PHP arguments and the final HTML delimiter.
+fn safe_blade_data_values(source: &str, blade_values: &[(usize, AlpineBladeValue)]) -> bool {
+    if blade_values.is_empty() {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let Ok(Expression::ObjectExpression(object)) =
+        Parser::new(&allocator, source, SourceType::mjs()).parse_expression()
+    else {
+        return false;
+    };
+    let kind_of = |expression: &Expression<'_>| {
+        let Expression::Identifier(id) = expression else {
+            return None;
+        };
+        let (index, padding) = fragment_index(id.name.as_str().strip_prefix(INLINE_MARKER)?)?;
+        if !padding.bytes().all(|byte| byte == b'_') {
+            return None;
+        }
+        let position = blade_values
+            .binary_search_by_key(&index, |(index, _)| *index)
+            .ok()?;
+        Some(blade_values[position].1)
+    };
+    let found = object
+        .properties
+        .iter()
+        .filter(|property| {
+            let ObjectPropertyKind::ObjectProperty(property) = property else {
+                return false;
+            };
+            match &property.value {
+                // Livewire accepts the .live modifier on an entangled value.
+                Expression::StaticMemberExpression(member)
+                    if !member.optional && member.property.name == "live" =>
+                {
+                    kind_of(&member.object) == Some(AlpineBladeValue::Entangle)
+                }
+                value => kind_of(value).is_some(),
+            }
+        })
+        .count();
+    found == source.matches(INLINE_MARKER).count()
+}
+
+fn format_value<'a>(
+    session: &FormatSession<'a>,
+    source: &str,
+    options: &JsFormatOptions,
+    kind: Alpine,
+) -> Option<ArenaVec<'a, FormatElement<'a>>> {
+    let format = |code, root| {
+        oxc_formatter::format_to_ir(
+            session,
+            code,
+            SourceType::mjs(),
+            options.clone(),
+            root,
+            JsEmbeddedIn {
+                in_html_attribute: true,
+                inlines_code: true,
+            },
+        )
+    };
+    let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
+    let expression = |layout| {
+        JsRoot::Expression(ExpressionRoot {
+            layout,
+            tailwind_classes: false,
+            ends_at_double_brace: false,
+            reads_as_statements: statements,
+            in_parens: statements,
+        })
+    };
+    if kind == Alpine::For {
+        let loop_header = AlpineFor::parse(source)?;
+        let mut aliases = format(
+            loop_header.aliases,
+            JsRoot::FunctionParams {
+                parens_when_many: true,
+            },
+        )
+        .ok()?
+        .ir;
+        let iterable = format(loop_header.iterable, expression(ExpressionLayout::Group))
+            .ok()?
+            .ir;
+        let separator = session
+            .allocator()
+            .alloc_str(&format!(" {} ", loop_header.keyword));
+        aliases.push(FormatElement::text(separator, options.indent_width));
+        aliases.extend(iterable);
+        return Some(aliases);
+    }
+
+    format(
+        source,
+        expression(ExpressionLayout::Hug {
+            literals: kind == Alpine::Binding,
+        }),
+    )
+    .or_else(|error| {
+        if !statements {
+            return Err(error);
+        }
+        format(
+            source,
+            JsRoot::Program {
+                layout: ProgramLayout::Indented,
+                semicolons: ProgramSemicolons::MarksStatements,
+            },
+        )
+    })
+    .ok()
+    .map(|formatted| formatted.ir)
 }
 
 fn holds_character_reference(value: &str) -> bool {

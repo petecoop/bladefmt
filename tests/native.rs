@@ -850,3 +850,105 @@ fn preserves_javascript_literals_containing_unknown_echo_output() {
         }
     }
 }
+
+#[test]
+fn livewire_blocks_keep_the_same_layout_as_equivalent_html() {
+    let source = concat!(
+        "<main>\n@assets\n<style>.label{color:red}</style>\n@endassets\n",
+        "@script\n<script>const options={open:true}</script>\n@endscript\n",
+        "@teleport('body')\n<div wire:click=\"dismiss()\">Close</div>\n@endteleport\n</main>\n",
+    );
+    let html = source
+        .replace("@assets", "<div>")
+        .replace("@endassets", "</div>")
+        .replace("@script", "<div>")
+        .replace("@endscript", "</div>")
+        .replace("@teleport('body')", "<div>")
+        .replace("@endteleport", "</div>");
+    let expected = successfully_formatted(blade_output(&html));
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(
+        formatted
+            .replace("@assets", "<div>")
+            .replace("@endassets", "</div>")
+            .replace("@script", "<div>")
+            .replace("@endscript", "</div>")
+            .replace("@teleport('body')", "<div>")
+            .replace("@endteleport", "</div>"),
+        expected
+    );
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn livewire_block_crossing_a_tag_reports_the_original_boundary() {
+    let source = "<main>\n@teleport('body')\n</main>\n@endteleport\n";
+    let output = blade_output(source);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("skipped"));
+    assert_eq!(successfully_formatted(output), source);
+}
+
+#[test]
+fn typed_echo_attributes_wrap_like_equivalent_html_at_the_same_depth() {
+    let source = concat!(
+        "<main>\n<section>\n",
+        "<x-demo id=\"keep-the-following-attributes-wrapped-at-the-same-depth\" ",
+        "label='{{ \"Hello $name\" }}' data-status=\"{{ $status }}\" />\n",
+        "</section>\n</main>\n",
+    );
+    // Match the rendered attribute widths so the comparison includes wrapping.
+    let equivalent = source
+        .replace("'{{ \"Hello $name\" }}'", "\"abcdefghijklmnopqrs\"")
+        .replace("{{ $status }}", "0123456789012");
+    let html = successfully_formatted(blade_output(&equivalent));
+    let expected = html
+        .replace("\"abcdefghijklmnopqrs\"", "'{{ \"Hello $name\" }}'")
+        .replace("0123456789012", "{{ $status }}");
+    let formatted = successfully_formatted(blade_output(source));
+    assert_eq!(formatted, expected);
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
+
+#[test]
+fn nested_branch_bodies_keep_their_own_markup_and_embedded_layout() {
+    let source = concat!(
+        "<main>\n",
+        "@if($active)\n",
+        "<script>const options={open:true,count:2}</script>\n",
+        "@elseif($enabled)\n",
+        "@forelse($items as $item)\n",
+        "<button x-on:click=\"count=count+1\" title=\"Item {{  $item }}\">",
+        "{{  $item }}</button>\n",
+        "@empty\n",
+        "<p>Empty</p>\n",
+        "@endforelse\n",
+        "@else\n",
+        "<style>.tile{color:red}</style>\n",
+        "@endif\n",
+        "</main>\n",
+    );
+    let surrogate = |text: &str| {
+        text.replace("@if ($active)", "<div>")
+            .replace("@elseif ($enabled)", "</div>\n    <div>")
+            .replace("@forelse($items as $item)", "<div>")
+            .replace("@empty", "</div>\n        <div>")
+            .replace("@endforelse", "</div>")
+            .replace("@else", "</div>\n    <div>")
+            .replace("@endif", "</div>")
+            .replace("{{ $item }}", "item-name!")
+    };
+    let formatted = successfully_formatted(blade_output(source));
+    let html_source = surrogate(
+        &source
+            .replace("@if(", "@if (")
+            .replace("@elseif(", "@elseif (")
+            .replace("{{  $item }}", "{{ $item }}"),
+    );
+    let equivalent_html = successfully_formatted(blade_output(&html_source));
+    assert_eq!(surrogate(&formatted), equivalent_html);
+    assert!(formatted.contains("const options = { open: true, count: 2 }"));
+    assert!(formatted.contains("x-on:click=\"count = count + 1\""));
+    assert!(formatted.contains("title=\"Item {{ $item }}\""));
+    assert!(formatted.contains("color: red;"));
+    assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);
+}
