@@ -1,0 +1,16 @@
+<svg>
+<style>
+@if($enabled)
+path { fill: {{ $color }}; }
+@else
+path { fill: none; }
+@endif
+</style>
+<script>
+@if($enabled)
+const color=@js($color);
+@else
+const color="none";
+@endif
+</script>
+</svg>

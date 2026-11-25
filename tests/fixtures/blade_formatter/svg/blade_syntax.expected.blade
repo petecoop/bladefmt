@@ -1,0 +1,33 @@
+@props(['shapes'])
+<svg {{ $attributes }} viewBox="0 0 24 24">
+    {{-- Shapes are supplied by the caller. --}}
+    @php
+        $color = 'red';
+    @endphp
+    @foreach ($shapes as $shape)
+        <g @if ($shape->active) fill="{{ $color }}" @else fill="none" @endif @class(['active' => $shape->active])>
+            @unless ($shape->hidden)
+                <path d="{{ $shape->path }}" data-{{ $shape->key }}="@json($shape->data)" />
+            @endunless
+            <text>{{ $shape->label }} @include('icons.label') {!! $shape->suffix !!} <?php echo $color; ?></text>
+        </g>
+    @endforeach
+    @forelse($shapes as $shape)
+        <use href="#{{ $shape->id }}" />
+    @empty
+        <text>No shapes</text>
+    @endforelse
+    @can('edit')
+        <text @if ($enabled) class="enabled" @endif>Editable</text>
+    @endcan
+    @once
+        <text>@{{ clientLabel }} @@include("literal")</text>
+    @endonce
+    @verbatim
+<text>{{ clientOnly }}</text>
+@endverbatim
+    @cache('icon')
+        @include('icons.cached')
+    @endcache
+    <foreignObject><div>@include('icons.details')</div></foreignObject>
+</svg>

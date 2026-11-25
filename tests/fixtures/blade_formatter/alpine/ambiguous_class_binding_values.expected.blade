@@ -1,0 +1,5 @@
+<x-button x-bind:class="broken?" />
+<x-button x-bind:class="{{ $value }}" />
+<x-button x-bind:class="@js($value)" />
+<x-button x-bind:class="foo &amp;&amp; bar" />
+<x-button x-bind:class="<?php echo $value; ?>" />

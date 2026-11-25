@@ -1,0 +1,14 @@
+<main>
+@if($enabled)
+{{--@else
+<div>Unclosed markup in comment
+@endif--}}
+{{-- blade-formatter-disable-next-line --}}
+  <div   id='preserved'></div>
+{{-- blade-formatter-disable --}}
+                {{ $enabled}}
+    <p    id='preserved'>Badge</p>
+{{-- blade-formatter-enable --}}
+<p    id='formatted'>Visible</p>
+@endif
+</main>

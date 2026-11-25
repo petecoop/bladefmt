@@ -430,7 +430,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             if let NodeKind::Text(_) = node.kind
                 && let Some(parent) = node.parent
                 && let NodeKind::Element(element) = &parsed.root[parent].kind
-                && element.namespace == Namespace::Html
+                && matches!(element.namespace, Namespace::Html | Namespace::Svg)
             {
                 let text = node.span.slice(parsed.source);
                 if element.key == "style" {
@@ -549,10 +549,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             if comment != boundary.marker {
                 return Err(issue(location(node.span.start as usize)));
             }
-            if !(normal_html_context(parsed.root, parent, true)
-                || matches!(boundary.text, BoundaryText::Echo(_))
-                    && svg_context(parsed.root, parent))
-            {
+            if !normal_markup_context(parsed.root, parent, true) {
                 return Err(issue(boundary.line));
             }
 
@@ -562,12 +559,19 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     boundary.line,
                 ));
             }
-            if !matches!(boundary.kind, BoundaryKind::Literal)
-                && !normal_html_context(parsed.root, parent, false)
-            {
-                let markup = boundary.project();
-                boundary.layout = Layout::Phrasing;
-                replacements.push((markup, boundary.project()));
+            if !matches!(boundary.kind, BoundaryKind::Literal) {
+                let layout = match &parsed.root[parent].kind {
+                    NodeKind::Element(element) if element.namespace == Namespace::Svg => {
+                        Layout::Svg
+                    }
+                    _ if !normal_markup_context(parsed.root, parent, false) => Layout::Phrasing,
+                    _ => Layout::Markup,
+                };
+                if !matches!(layout, Layout::Markup) {
+                    let markup = boundary.project();
+                    boundary.layout = layout;
+                    replacements.push((markup, boundary.project()));
+                }
             }
         }
         if parents.len() != self.boundaries.len()
@@ -853,7 +857,7 @@ fn end_marker(previous: usize) -> String {
 impl Boundary<'_, '_> {
     fn layout_marker<'a>(&self, marker: &'a str) -> Cow<'a, str> {
         match self.layout {
-            Layout::Markup | Layout::Phrasing => Cow::Borrowed(marker),
+            Layout::Markup | Layout::Phrasing | Layout::Svg => Cow::Borrowed(marker),
             Layout::Script | Layout::ScriptArray | Layout::Style => {
                 Cow::Owned(embedded::comment(marker))
             }
@@ -892,8 +896,17 @@ fn record_parent(boundary: &Boundary<'_, '_>, parents: &mut Vec<NodeId>, parent:
 
 pub(crate) fn normal_html_context(
     root: &Root<'_>,
+    ancestor: NodeId,
+    allow_paragraph: bool,
+) -> bool {
+    markup_context(root, ancestor, allow_paragraph, false)
+}
+
+fn markup_context(
+    root: &Root<'_>,
     mut ancestor: NodeId,
     allow_paragraph: bool,
+    allow_svg: bool,
 ) -> bool {
     while ancestor != NodeId::DOCUMENT {
         let node = &root[ancestor];
@@ -901,7 +914,8 @@ pub(crate) fn normal_html_context(
             return false;
         };
         // A synthetic div would implicitly close a paragraph.
-        if element.namespace != Namespace::Html
+        if !(element.namespace == Namespace::Html
+            || allow_svg && element.namespace == Namespace::Svg)
             || element.content != Content::Normal
             || (!allow_paragraph && element.key == "p")
             || matches!(
@@ -923,16 +937,10 @@ pub(crate) fn normal_html_context(
     true
 }
 
-fn svg_context(root: &Root<'_>, mut parent: NodeId) -> bool {
-    let mut svg = false;
-    while let NodeKind::Element(element) = &root[parent].kind {
-        if element.namespace != Namespace::Svg || element.content != Content::Normal {
-            break;
-        }
-        svg = true;
-        parent = root[parent].parent.unwrap();
-    }
-    svg && normal_html_context(root, parent, true)
+/// HTML and SVG share Blade syntax; the namespace only selects a valid
+/// temporary wrapper for branch indentation.
+fn normal_markup_context(root: &Root<'_>, ancestor: NodeId, allow_paragraph: bool) -> bool {
+    markup_context(root, ancestor, allow_paragraph, true)
 }
 
 fn take_line<'a>(lines: &mut &[&'a str]) -> Option<&'a str> {

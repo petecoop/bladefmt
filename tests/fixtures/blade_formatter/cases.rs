@@ -1,8 +1,23 @@
 // Fixture ids, explicit upstream options, and reasons to preserve ambiguous inputs.
 fixture_cases! {
     alpine {
+        (timeslip_target_chart),
         (shorthand_binding),
         (x_bind_binding),
+        (bindings_and_expressions),
+        (ambiguous_class_binding_values),
+        (ambiguous_escaped_class_values),
+        (ambiguous_escaped_style_values),
+        (php_binding_and_unknown_attributes),
+        (ignored_markup_and_attributes),
+        (front_matter_with_bom),
+        (embedded_formatting_off, r#"{"embeddedLanguageFormatting":"off"}"#),
+        (wrapped_x_data_with_tabs, r#"{"wrapLineLength":40,"useTabs":true,"semi":false}"#),
+        (quotes_and_ignored_multiline_values),
+        (alpine_blade_and_livewire_attributes),
+        (loop_headers),
+        (alpine_data_with_blade_properties),
+        (incomplete_blade_properties),
     }
     api {
         (format_api),
@@ -12,10 +27,13 @@ fixture_cases! {
         (empty_class_atrbitue),
         (empty_class_atrbitue_2),
         (keep_html_attribute_indentation),
+        (attribute_wrap_threshold, r#"{"wrapAttributes":"force-expand-multiline","useTabs":true,"endOfLine":"crlf","wrapAttributesMinAttrs":3}"#),
+        (zero_attribute_wrap_threshold, r#"{"wrapAttributes":"force-expand-multiline","useTabs":true,"endOfLine":"crlf","wrapAttributesMinAttrs":0}"#),
         (scoped_package_urls_and_raw_title),
         (svg_echoes_and_attribute_spreads),
         (svg_unquoted_echo, r#"{"expectPreserved":"The echo supplies an unquoted SVG attribute value"}"#),
-        (svg_conditional_attributes, r#"{"expectPreserved":"The conditional supplies part of an SVG start tag"}"#),
+        (svg_conditional_attributes),
+        (dynamic_attribute_names),
     }
     basic {
         (format_plain_text),
@@ -54,6 +72,7 @@ fixture_cases! {
         (include_directive_should_not_add_an_extra_comma_on_long_view_name),
         (whitespace_sensitive_tag_should_keep_its_content_unformatted),
         (preformatted_code_with_blade),
+        (textarea_echo_whitespace),
         (inline_directive_should_format_its_inside_expression),
         (long_inline_directive_should_format_its_inside_expression),
         (not_time_out_on_isset_endif_directive_in_html_tag),
@@ -73,8 +92,11 @@ fixture_cases! {
         (long_raw_blade_brace_line_should_be_formatted_into_multiple_lines),
         (do_not_preserve_unnecessary_spaces_in_blade_braces),
         (standalone_title_echo),
+        (echoes_in_text_and_quoted_attributes, r#"{"wrapLineLength":64}"#),
+        (php_delimiters_in_strings_and_comments, r#"{"singleAttributePerLine":true,"singleQuote":true,"semi":false,"wrapLineLength":64}"#),
     }
     builtin_directives {
+        (authorization_branches_with_nested_php),
         (include_without_arguments, r#"{"expectPreserved":"@include requires arguments"}"#),
         (auth),
         (component),
@@ -190,6 +212,7 @@ fixture_cases! {
         (component_attribute_name_2),
         (directive_inside_component_attribute),
         (colon_prefixed_attribute),
+        (configured_binding_prefixes, r#"{"componentPrefix":["ui:"],"endOfLine":"crlf","indentSize":2}"#),
         (same_delimiter_component_bindings),
         (unclosed_component_binding, r#"{"expectPreserved":"The PHP binding lacks its closing attribute quote"}"#),
         (component_directive_indentation),
@@ -231,11 +254,13 @@ fixture_cases! {
         (not_throw_exception_even_if_inline_component_attribute_has_syntax_error),
     }
     if_else {
+        (conditional_in_full_document),
         (else_directives_test_can),
         (else_directives_test_canany),
         (else_directives_test_cannot),
     }
     ignore {
+        (conditional_with_comments_and_disabled_regions),
         (ignore_formatting_between_blade_formatter_disable_and_blade_formatter_enable),
         (ignore_formatting_after_blade_formatter_disable_next_line),
         (ignore_formatting_entire_file_if_blade_formatter_disable_on_a_first_line, r#"{"expectPreserved":"The first line disables Blade formatting for the entire file"}"#),
@@ -271,12 +296,15 @@ fixture_cases! {
     }
     livewire {
         (livewire_tag),
+        (teleport_crosses_html_tag, r#"{"expectPreserved":"@teleport opens inside the element and closes outside it"}"#),
     }
     mixed {
         (mixed_html_tag_and_directive),
         (raw_embedded_echoes),
+        (html_javascript_and_css_with_shared_options, r#"{"wrapLineLength":64,"singleAttributePerLine":true,"singleQuote":true,"semi":false}"#),
     }
     nested {
+        (sections_with_explicit_closers),
         (nested_unless_condition, r#"{"wrapAttributes":"force-expand-multiline"}"#),
         (nested_forelse),
         (nested_condition),
@@ -324,6 +352,8 @@ fixture_cases! {
         (raw_php_comment_block),
         (php_directive_comment_block),
         (php_comment_after_wrapped_condition),
+        (multiline_string_indentation),
+        (parenthesized_php_directive),
         (php_blocks_should_wrap_long_statements),
         (php_blocks_should_attempt_to_respect_to_current_indent_level),
         (php_blocks_should_attempt_to_respect_to_current_indent_level_2),
@@ -344,6 +374,7 @@ fixture_cases! {
         (nested_long_props),
     }
     scripts {
+        (embedded_typescript_and_json, r#"{"wrapLineLength":64,"singleAttributePerLine":true,"singleQuote":true,"semi":false}"#),
         (format_blade_directive_in_scripts),
         (format_multiple_blade_directive_in_script_tag),
         (format_inline_directive_in_scripts),
@@ -368,6 +399,8 @@ fixture_cases! {
         (keep_format_if_shorthand_attribute_includes_arrow_operator),
     }
     slot {
+        (named_slot_with_preformatted_echo),
+        (conditional_tag_pair_in_named_slot),
         (slot_without_endslot_directive),
         (unmatched_x_slot_close_tag),
     }
@@ -397,6 +430,10 @@ fixture_cases! {
         (unclosed_css_echo, r#"{"expectPreserved":"The CSS echo has no closing delimiter"}"#),
     }
     svg {
+        (error_tracker_icon),
+        (blade_syntax),
+        (embedded_blade),
+        (crossing_branches, r#"{"expectPreserved":"Blade branches cross SVG tag boundaries"}"#),
         (svg_echoes),
         (unclosed_svg_echo, r#"{"expectPreserved":"The SVG echo has no closing delimiter"}"#),
     }

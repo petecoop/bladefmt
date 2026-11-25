@@ -1,0 +1,13 @@
+<section>
+@can(["update",'read'],$user)
+@if($count< 3)
+{{$user->foo}}
+@elseif($count<4)
+        {{-- More results --}}
+@endif
+@elsecan(['delete'], $user)
+<p>Delete</p>
+@else
+<p>Read</p>
+@endcan
+</section>

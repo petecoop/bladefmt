@@ -1,0 +1,4 @@
+<template x-for="(item,index) in rows.filter(row=>row.visible)" :key="item.id"><p x-if="index>0"></p></template>
+<template x-for="[key,value] in Object.entries(rows)"><p></p></template>
+<template x-for="item in rows?"><p></p></template>
+<template x-for="item in {{ $rows }}"><p></p></template>

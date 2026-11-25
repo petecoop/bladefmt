@@ -1,0 +1,5 @@
+<main>
+@if($ready)
+<div x-data="{initial:@js( $initial ),open:@entangle( 'open' ).live,count:1+2}"></div>
+@endif
+</main>

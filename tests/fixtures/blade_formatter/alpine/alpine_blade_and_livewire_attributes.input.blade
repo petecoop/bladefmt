@@ -1,0 +1,2 @@
+<x-list :count="$count??0" ::class="{active:count>0}" x-on:click="$wire.save(count+1)" wire:click="save( 1,2 )" />
+<livewire:editor :document="$doc??$fallback" :key="$doc->id.'-editor'" wire:model.live="form.name" x-show="$wire.ready&&loaded" />

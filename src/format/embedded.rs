@@ -23,6 +23,7 @@ pub(super) enum Layout {
     #[default]
     Markup,
     Phrasing,
+    Svg,
     Script,
     ScriptArray,
     Style,
@@ -33,6 +34,7 @@ impl Layout {
         match self {
             Self::Markup => ("<div>", "</div>"),
             Self::Phrasing => ("<span>", "</span>"),
+            Self::Svg => ("<g>", "</g>"),
             Self::Script => ("{", "}"),
             Self::ScriptArray => ("[", "],"),
             Self::Style => ("@media all {", "}"),

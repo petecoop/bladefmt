@@ -101,6 +101,10 @@ fn check_fixture(group: &str, name: &str, options: &str) {
             "indentSize" => config["tabWidth"] = value.clone(),
             "wrapLineLength" => config["printWidth"] = value.clone(),
             "useTabs"
+            | "embeddedLanguageFormatting"
+            | "semi"
+            | "singleAttributePerLine"
+            | "singleQuote"
             | "phpVersion"
             | "noSingleQuote"
             | "noTrailingCommaPhp"

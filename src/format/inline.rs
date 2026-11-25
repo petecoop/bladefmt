@@ -7,12 +7,12 @@ use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
 use oxc_htmlish_parser::{
     Dialect, Parser as HtmlParser,
-    ast::{Content, Element, Namespace, NodeId, NodeKind, Quote, Root},
+    ast::{Element, Namespace, NodeId, NodeKind, Quote, Root},
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
-use super::{embedded, layout::Layout, normal_html_context, split_line, svg_context};
+use super::{embedded, layout::Layout, normal_markup_context, split_line};
 use crate::ast::{
     AlpineBladeValue, AttributeKind, DirectiveHeader, Directives, Echo, ElementKind,
     grammar::{
@@ -116,12 +116,9 @@ fn conservative_indent(root: &Root<'_>, mut parent: Option<NodeId>, engine: &Eng
 enum Site {
     Text,
     TitleText,
-    SvgText,
     StyleValue,
     AttributeName,
     AttributeWithValue,
-    SvgAttributeName,
-    SvgQuotedValue,
     QuotedValue,
     QuotedDataValue,
     QuotedComponentBinding,
@@ -241,7 +238,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             match &node.kind {
                 NodeKind::Element(element) => {
                     if !element.start_tag.slice(source).contains(MARKER)
-                        || element.namespace != oxc_htmlish_parser::ast::Namespace::Html
+                        || !matches!(element.namespace, Namespace::Html | Namespace::Svg)
                     {
                         continue;
                     }
@@ -290,7 +287,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 NodeKind::Text(_) => {
                     let text = node.span.slice(source);
                     let Some(parent) = node.parent else { continue };
-                    if !text.contains(MARKER) || !normal_html_context(&root, parent, true) {
+                    if !text.contains(MARKER) || !normal_markup_context(&root, parent, true) {
                         continue;
                     }
                     let Some(parts) = self.echo_parts(text) else {
@@ -416,11 +413,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         && element.key == "title"
                     {
                         self.record_fragments(text, Site::TitleText, &mut found, || {
-                            normal_html_context(root, root[parent].parent.unwrap(), true)
+                            normal_markup_context(root, root[parent].parent.unwrap(), true)
                         })
                     } else if let NodeKind::Element(element) = &root[parent].kind
                         && element.key == "style"
-                        && element.namespace == Namespace::Html
+                        && matches!(element.namespace, Namespace::Html | Namespace::Svg)
                     {
                         embedded::style_variant(element, source).is_some_and(|variant| {
                             if let Some((_, body)) = projected {
@@ -431,11 +428,9 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 })
                             }
                         })
-                    } else if svg_context(root, parent) {
-                        self.record_fragments(text, Site::SvgText, &mut found, || true)
                     } else {
                         self.record_fragments(text, Site::Text, &mut found, || {
-                            normal_html_context(root, parent, true)
+                            normal_markup_context(root, parent, true)
                         })
                     };
                     if !valid {
@@ -447,34 +442,27 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         continue;
                     }
                     let parent = node.parent.unwrap();
-                    let html_context = normal_html_context(root, parent, true);
-                    let svg_context = !html_context
-                        && element.namespace == Namespace::Svg
-                        && element.content == Content::Normal
-                        && (html_context || svg_context(root, parent));
+                    let markup_context = normal_markup_context(root, parent, true);
                     let owner = ElementKind::classify(element.name.slice(source), prefixes);
                     let mut blocks = Directives::default();
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
                         if !self.record_fragments_in(
                             name,
-                            match (attribute.value.is_some(), svg_context) {
-                                (true, _) => Site::AttributeWithValue,
-                                (false, true) => Site::SvgAttributeName,
-                                (false, false) => Site::AttributeName,
+                            match attribute.value {
+                                Some(_) => Site::AttributeWithValue,
+                                None => Site::AttributeName,
                             },
                             &mut found,
                             &mut blocks,
-                            || html_context || (svg_context && attribute.value.is_none()),
+                            || markup_context,
                         ) {
                             return false;
                         }
                         if let Some(value) = attribute.value
                             && !self.record_fragments(
                                 value.span.slice(source),
-                                if svg_context {
-                                    Site::SvgQuotedValue
-                                } else if name == "x-data" && value.quote == Quote::Double {
+                                if name == "x-data" && value.quote == Quote::Double {
                                     Site::QuotedDataValue
                                 } else if value.quote == Quote::Double
                                     && owner.attribute(name) == AttributeKind::BladeBinding
@@ -484,7 +472,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                     Site::QuotedValue
                                 },
                                 &mut found,
-                                || value.quote != Quote::None && (html_context || svg_context),
+                                || value.quote != Quote::None && markup_context,
                             )
                         {
                             return false;
@@ -897,13 +885,17 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     | Site::QuotedDataValue
                     | Site::QuotedComponentBinding,
                 ) => true,
-                (Fragment::Echo(..), Site::SvgQuotedValue) => true,
-                (Fragment::Echo(..), Site::SvgAttributeName)
-                | (Fragment::Echo(..) | Fragment::RawPhp(_), Site::AttributeName) => {
+                (Fragment::RawPhp(_), Site::AttributeName) => {
                     text.starts_with(MARKER) && rest.len() == self.padding[index]
                 }
-                (Fragment::Echo(_), Site::AttributeWithValue) => {
-                    text.starts_with(MARKER) && rest.len() == self.padding[index]
+                (Fragment::Echo(echo), Site::AttributeName | Site::AttributeWithValue) => {
+                    // The parser has isolated the name from its value. An echo
+                    // can supply either the whole name or any part of it.
+                    (text.starts_with(MARKER) && rest.len() == self.padding[index])
+                        || (!echo.kind.is_client()
+                            && text.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || b"_:-.".contains(&byte)
+                            }))
                 }
                 (Fragment::Echo(echo), Site::ScriptExpression) => {
                     !echo.kind.is_client()
@@ -911,7 +903,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         && rest.len() == self.padding[index]
                 }
                 (Fragment::Echo(echo), Site::ScriptString) => !echo.kind.is_client(),
-                (Fragment::Echo(echo), Site::TitleText | Site::SvgText | Site::StyleValue) => {
+                (Fragment::Echo(echo), Site::TitleText | Site::StyleValue) => {
                     !echo.kind.is_client()
                 }
                 (Fragment::Comment(_) | Fragment::ScriptPhp(_), Site::ScriptComment) => {

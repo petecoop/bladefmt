@@ -1,0 +1,11 @@
+<x-card>
+<x-slot:title>
+@if($visible)
+<section>
+@endif
+<pre>Hello {{  $name }}   </pre>
+@if($visible)
+</section>
+@endif
+</x-slot>
+</x-card>

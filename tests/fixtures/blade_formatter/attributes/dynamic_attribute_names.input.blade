@@ -1,0 +1,4 @@
+<div @if ($pollingInterval = $this->getPollingInterval()) wire:poll.{{ $pollingInterval }}="updateChartData" @endif>
+<button data-{{ $name }}-{{ $suffix }}="{{ $value }}" aria-{{ $state }}=true data-{{ $flag }}></button>
+<svg><path data-{{ $name }}="{{ $value }}" data-{{ $flag }} /></svg>
+</div>
