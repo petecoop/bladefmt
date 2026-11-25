@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -12,6 +11,7 @@ const FIXTURES: &str = concat!(
 fn format_fixture(source: &Path, config: &Path) -> Output {
     let output = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
         .env_remove("PATH")
+        .current_dir(config.parent().unwrap())
         .arg("--config")
         .arg(config)
         .args(["--stdin-filepath", "view.blade.php"])
@@ -140,11 +140,17 @@ fn check_fixture(group: &str, name: &str, options: &str) {
         }
     }
 
-    let mut config_file = tempfile::NamedTempFile::new().expect("create test config");
-    serde_json::to_writer(&mut config_file, &config).expect("serialize test config");
-    config_file.flush().expect("flush test config");
+    let project = tempfile::tempdir().expect("create fixture project");
+    let config_path = project.path().join(".oxfmtrc.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).expect("write test config");
+    let mago_path = directory.join(format!("{name}.mago.toml"));
+    match fs::copy(&mago_path, project.path().join("mago.toml")) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("could not copy {}: {error}", mago_path.display()),
+    }
 
-    let actual = format_fixture(&input_path, config_file.path());
+    let actual = format_fixture(&input_path, &config_path);
     let unmapped = unmapped.join(", ");
     if !unmapped.is_empty() {
         eprintln!("Upstream options without a bladefmt mapping: {unmapped}");
@@ -157,7 +163,7 @@ fn check_fixture(group: &str, name: &str, options: &str) {
     assert_diagnostics(&actual, preservation, "first pass");
 
     // Feed the expected output back through bladefmt to check idempotence.
-    let second_pass = format_fixture(&expected_path, config_file.path());
+    let second_pass = format_fixture(&expected_path, &config_path);
     assert_output(&second_pass.stdout, &expected, "idempotence check");
     assert_diagnostics(&second_pass, preservation, "second pass");
     assert!(

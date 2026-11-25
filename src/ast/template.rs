@@ -451,6 +451,17 @@ pub(super) fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) 
     };
     tag.consume(&source[..index]);
     if tag.inside {
+        if let Some(quote) = tag.quote
+            && let Some((_, value)) = source[..index].rsplit_once(quote)
+            && (value.starts_with("https://") || value.starts_with("http://"))
+            && value.ends_with('/')
+            && let Some((scope, _)) = tail.split_once('/')
+            && scope
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return false;
+        }
         let directive = &source[index..];
         let after_name = split_directive(directive).map_or(tail, |(name, _)| &tail[name.len()..]);
         // Ignore Alpine event names and modifiers. Scoped Blade directives
@@ -955,6 +966,22 @@ fn style_rules(line: &str) -> Option<Vec<(usize, &str)>> {
     }
     let remaining = &line[copied..];
     (!rules.is_empty() && !has_blade_syntax(remaining)).then_some(rules)
+}
+
+// Leave positions aligned with the original template for callers recovering
+// HTML spans. Blade expressions may contain quotes and markup of their own.
+pub(crate) fn mask_blade(source: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let (_, fragments) = markup_chunks(source)?;
+    if fragments.is_empty() {
+        return Some(std::borrow::Cow::Borrowed(source));
+    }
+    let mut masked = source.as_bytes().to_vec();
+    for fragment in fragments {
+        let text = fragment.source();
+        let start = (text.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
+        masked.get_mut(start..start + text.len())?.fill(b'_');
+    }
+    String::from_utf8(masked).ok().map(std::borrow::Cow::Owned)
 }
 
 pub(crate) fn markup_chunks(source: &str) -> Option<(Vec<InlineChunk<'_>>, Vec<Fragment<'_>>)> {

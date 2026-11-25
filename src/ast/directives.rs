@@ -156,6 +156,39 @@ impl<'a, T> Directives<'a, T> {
         self.blocks.iter().find(|block| block.closing.is_none())
     }
 
+    pub(crate) fn top_level_bounds(&self) -> impl Iterator<Item = (Header<'a>, Header<'a>)> {
+        self.blocks
+            .iter()
+            .filter(|block| block.parent.is_none())
+            .filter_map(|block| Some((block.opening(), block.closing?)))
+    }
+
+    pub(crate) fn loop_if_contents(&self) -> impl Iterator<Item = impl Iterator<Item = &T>> {
+        self.blocks.iter().filter_map(|block| {
+            if block.name != "if" || block.branches.len() != 1 {
+                return None;
+            }
+            let ancestors = std::iter::successors(block.parent, |id| self.blocks[id.0].parent);
+            if !ancestors.into_iter().any(|id| {
+                matches!(
+                    self.blocks[id.0].name.as_str(),
+                    "foreach" | "for" | "forelse" | "while"
+                )
+            }) {
+                return None;
+            }
+            let body = &block.branches[0].body;
+            body.iter()
+                .all(|child| matches!(child, Child::Content(_)))
+                .then(|| {
+                    body.iter().filter_map(|child| match child {
+                        Child::Content(content) => Some(content),
+                        Child::Block(_) => None,
+                    })
+                })
+        })
+    }
+
     pub(crate) fn events(&self) -> Events<'_, 'a, T> {
         Events {
             blocks: &self.blocks,

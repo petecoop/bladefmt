@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, ObjectProperty, StringLiteral};
 use oxc_ast_visit::{Visit, walk};
+use oxc_css_parser::ast::Statement;
+use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
 use oxc_htmlish_parser::{
     Dialect, Parser as HtmlParser,
     ast::{Content, Element, Namespace, NodeId, NodeKind, Quote, Root},
@@ -10,9 +12,9 @@ use oxc_htmlish_parser::{
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
-use super::{layout::Layout, normal_html_context, split_line};
+use super::{embedded, layout::Layout, normal_html_context, split_line, svg_context};
 use crate::ast::{
-    AlpineBladeValue, AttributeKind, DirectiveHeader, Directives, Echo, EchoKind, ElementKind,
+    AlpineBladeValue, AttributeKind, DirectiveHeader, Directives, Echo, ElementKind,
     grammar::{
         Directive, block_opener, is_attribute_directive, is_custom_leaf, is_leaf,
         is_script_directive, space_before_arguments,
@@ -114,6 +116,8 @@ fn conservative_indent(root: &Root<'_>, mut parent: Option<NodeId>, engine: &Eng
 enum Site {
     Text,
     TitleText,
+    SvgText,
+    StyleValue,
     AttributeName,
     AttributeWithValue,
     SvgAttributeName,
@@ -174,7 +178,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 InlinePart::Text(text) => output.push_str(text),
                 InlinePart::Blade(index) => {
                     let fragment = &self.fragments[*index];
-                    let comment = matches!(fragment, Fragment::Comment(_));
+                    let comment = comment_fragment(fragment);
                     if comment {
                         output.push_str("/*");
                     }
@@ -387,7 +391,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         root: &Root<'_>,
         source: &str,
         prefixes: &[String],
-        scripts: &[(NodeId, String)],
+        embedded_bodies: &[(NodeId, String)],
     ) -> bool {
         let mut found = vec![false; self.fragments.len()];
         for node in &root.nodes {
@@ -398,7 +402,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         continue;
                     }
                     let parent = node.parent.unwrap();
-                    let projected = scripts.iter().find(|(id, _)| *id == parent);
+                    let projected = embedded_bodies.iter().find(|(id, _)| *id == parent);
                     let script_type = match &root[parent].kind {
                         NodeKind::Element(element) if element.key == "script" => {
                             script_type(element, source, projected.is_some())
@@ -414,6 +418,21 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         self.record_fragments(text, Site::TitleText, &mut found, || {
                             normal_html_context(root, root[parent].parent.unwrap(), true)
                         })
+                    } else if let NodeKind::Element(element) = &root[parent].kind
+                        && element.key == "style"
+                        && element.namespace == Namespace::Html
+                    {
+                        embedded::style_variant(element, source).is_some_and(|variant| {
+                            if let Some((_, body)) = projected {
+                                self.validate_style(body, variant, &mut found)
+                            } else {
+                                embedded::restore_at_rules(text).is_some_and(|css| {
+                                    self.validate_style(&css, variant, &mut found)
+                                })
+                            }
+                        })
+                    } else if svg_context(root, parent) {
+                        self.record_fragments(text, Site::SvgText, &mut found, || true)
                     } else {
                         self.record_fragments(text, Site::Text, &mut found, || {
                             normal_html_context(root, parent, true)
@@ -432,7 +451,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     let svg_context = !html_context
                         && element.namespace == Namespace::Svg
                         && element.content == Content::Normal
-                        && svg_attribute_context(root, parent);
+                        && (html_context || svg_context(root, parent));
                     let owner = ElementKind::classify(element.name.slice(source), prefixes);
                     let mut blocks = Directives::default();
                     for attribute in &element.attributes {
@@ -560,20 +579,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         while let Some((before, tail)) = text.split_once(MARKER) {
             let (index, rest) = fragment_index(tail)?;
             let fragment = self.fragments.get(index)?;
-            let (before, rest) = if matches!(fragment, Fragment::Comment(_)) {
+            let (before, rest) = if comment_fragment(fragment) {
                 (before.strip_suffix("/*")?, rest.strip_prefix("*/")?)
             } else {
                 (before, rest)
             };
             source.push_str(before);
-            match fragment {
-                Fragment::Echo(echo) => source.push_str(echo.source),
-                Fragment::RawPhp(raw)
-                | Fragment::Verbatim(raw)
-                | Fragment::Escaped(raw)
-                | Fragment::Comment(raw) => source.push_str(raw),
-                Fragment::Directive(directive) => source.push_str(directive.source),
-            }
+            source.push_str(fragment.source());
             let (padding, rest) = rest.split_at_checked(self.padding[index])?;
             if !padding.bytes().all(|byte| byte == b'_') {
                 return None;
@@ -724,7 +736,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 return None;
             }
             let fragment = &self.fragments[index];
-            let (before, rest) = if matches!(fragment, Fragment::Comment(_)) {
+            let (before, rest) = if comment_fragment(fragment) {
                 (before.strip_suffix("/*")?, rest.strip_prefix("*/")?)
             } else {
                 (before, rest)
@@ -742,6 +754,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             match fragment {
                 Fragment::Echo(echo) => blade.push_str(&echo.format(engine, indent, newline)?),
                 Fragment::RawPhp(value)
+                | Fragment::ScriptPhp(value)
                 | Fragment::Verbatim(value)
                 | Fragment::Escaped(value)
                 | Fragment::Comment(value) => blade.push_str(value),
@@ -807,6 +820,44 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 .all(|(marker, site)| self.record_fragments(marker, site, found, || true))
     }
 
+    fn validate_style(&self, source: &str, variant: CssVariant, found: &mut [bool]) -> bool {
+        let allocator = Allocator::default();
+        let options = CssFormatOptions {
+            variant,
+            ..CssFormatOptions::default()
+        };
+        let Ok(parsed) =
+            oxc_formatter_css::parse_for_format(&allocator, source, options, CssRoot::Fragment)
+        else {
+            return false;
+        };
+        let mut count = 0;
+        let mut pending = vec![parsed.stylesheet.statements.as_slice()];
+        while let Some(statements) = pending.pop() {
+            for statement in statements {
+                match statement {
+                    Statement::AtRule(rule) => {
+                        if let Some(block) = &rule.block {
+                            pending.push(&block.statements);
+                        }
+                    }
+                    Statement::QualifiedRule(rule) => pending.push(&rule.block.statements),
+                    Statement::KeyframeBlock(rule) => pending.push(&rule.block.statements),
+                    Statement::Declaration(declaration) => {
+                        let value = &source
+                            [declaration.colon_span.end as usize..declaration.span.end as usize];
+                        count += value.matches(MARKER).count();
+                        if !self.record_fragments(value, Site::StyleValue, found, || true) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count == source.matches(MARKER).count()
+    }
+
     fn record_fragments(
         &self,
         text: &str,
@@ -860,8 +911,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         && rest.len() == self.padding[index]
                 }
                 (Fragment::Echo(echo), Site::ScriptString) => !echo.kind.is_client(),
-                (Fragment::Echo(echo), Site::TitleText) => echo.kind == EchoKind::Escaped,
-                (Fragment::Comment(_), Site::ScriptComment) => {
+                (Fragment::Echo(echo), Site::TitleText | Site::SvgText | Site::StyleValue) => {
+                    !echo.kind.is_client()
+                }
+                (Fragment::Comment(_) | Fragment::ScriptPhp(_), Site::ScriptComment) => {
                     text.starts_with(&format!("/*{MARKER}")) && rest == "*/"
                 }
                 (Fragment::Directive(directive), _) => {
@@ -913,14 +966,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     }
 }
 
-fn svg_attribute_context(root: &Root<'_>, mut parent: NodeId) -> bool {
-    while let NodeKind::Element(element) = &root[parent].kind {
-        if element.namespace != Namespace::Svg || element.content != Content::Normal {
-            break;
-        }
-        parent = root[parent].parent.unwrap();
-    }
-    normal_html_context(root, parent, true)
+fn comment_fragment(fragment: &Fragment<'_>) -> bool {
+    matches!(fragment, Fragment::Comment(_) | Fragment::ScriptPhp(_))
 }
 
 fn inline_directive<'a>(

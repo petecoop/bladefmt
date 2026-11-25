@@ -3,11 +3,17 @@ use std::fmt::Write as _;
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
-    ast::{NodeId, NodeKind},
+    ast::{Content, Namespace, NodeId, NodeKind},
 };
 
 use super::{has_blade_syntax, normal_html_context};
-use crate::{ast::grammar::split_directive, php::condition_end};
+use crate::{
+    ast::{
+        grammar::split_directive,
+        template::{BodyPart, ChunkKind, ParsedTemplate, mask_blade},
+    },
+    php::condition_end,
+};
 
 const MARKER: &str = "bladefmt-paired-tag";
 
@@ -86,6 +92,111 @@ pub(super) fn project(source: &str) -> Option<Projection<'_>> {
         return None;
     }
     append_lines(&mut projection.source, &lines[copied..]);
+    Some(projection)
+}
+
+/// A conditional loop iteration can close its current element and open another
+/// one with the same tag. Both paths then have the same HTML stack.
+pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
+    if source.contains(MARKER) {
+        return None;
+    }
+    let parsed = ParsedTemplate::parse(source, false).ok()?;
+    let mut pairs = Vec::new();
+    for body in parsed.tree.loop_if_contents() {
+        let mut parts = body.filter_map(|part| match part {
+            BodyPart::Chunk {
+                source,
+                kind: ChunkKind::Opaque,
+                ..
+            } if source.trim().is_empty() => None,
+            _ => Some(part),
+        });
+        fn tag<'s>(part: &BodyPart<'s>) -> Option<&'s str> {
+            match part {
+                BodyPart::Chunk {
+                    source,
+                    kind: ChunkKind::Opaque,
+                    ..
+                } => Some(source.trim()),
+                _ => None,
+            }
+        }
+        let Some(close) = parts
+            .next()
+            .and_then(tag)
+            .filter(|text| text.starts_with("</"))
+        else {
+            continue;
+        };
+        let Some(open) = parts
+            .next()
+            .and_then(tag)
+            .filter(|text| text.starts_with('<') && !text.starts_with("</"))
+        else {
+            continue;
+        };
+        if parts.next().is_none() {
+            pairs.push((close, open));
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+
+    let masked = mask_blade(source)?;
+    let allocator = Allocator::default();
+    let root = Parser::new(&allocator, &masked, Dialect::Xhtml)
+        .parse()
+        .ok()?;
+    let position = |tag: &str| tag.as_ptr() as usize - source.as_ptr() as usize;
+    let mut edits = Vec::new();
+    for (close, open) in pairs {
+        let closing = position(close);
+        let opening = position(open);
+        let Some((original, parent)) = root.nodes.iter().find_map(|node| {
+            let NodeKind::Element(element) = &node.kind else {
+                return None;
+            };
+            let end = element.end_tag?;
+            (end.span.start as usize == closing && end.span.end as usize == closing + close.len())
+                .then_some((element, node.parent?))
+        }) else {
+            continue;
+        };
+        let same_parent = normal_html_context(&root, parent, false)
+            && root.nodes.iter().any(|node| {
+                let NodeKind::Element(element) = &node.kind else {
+                    return false;
+                };
+                element.start_tag.start as usize == opening
+                    && element.start_tag.end as usize == opening + open.len()
+                    && node.parent == Some(parent)
+                    && original.key == element.key
+                    && element.namespace == Namespace::Html
+                    && element.content == Content::Normal
+                    && element.end_tag.is_some()
+            });
+        if same_parent {
+            edits.extend([(closing, close), (opening, open)]);
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_unstable_by_key(|(offset, _)| *offset);
+    let mut projection = Projection {
+        source: String::with_capacity(source.len()),
+        tags: Vec::with_capacity(edits.len()),
+    };
+    let mut copied = 0;
+    for (start, tag) in edits {
+        projection.source.push_str(&source[copied..start]);
+        projection.source.push_str(&marker(projection.tags.len()));
+        projection.tags.push(tag);
+        copied = start + tag.len();
+    }
+    projection.source.push_str(&source[copied..]);
     Some(projection)
 }
 

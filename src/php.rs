@@ -143,7 +143,15 @@ impl PhpFormatter {
             "\r\n" => EndOfLine::Crlf,
             _ => EndOfLine::Lf,
         };
-        let formatted = formatter.format(&wrapped)?;
+        let mut formatted = formatter.format(&wrapped)?;
+        // Mago attaches a leading line comment to a wrapped condition and
+        // settles its blank lines on the next pass.
+        if formatted.lines().any(|line| {
+            let line = line.trim_start_matches([' ', '\t']);
+            line.starts_with(')') && line.trim_start_matches(')').starts_with("//")
+        }) {
+            formatted = formatter.format(&format!("<?php\n{formatted}"))?;
+        }
         if depth == 0 {
             return Some(formatted);
         }
@@ -191,6 +199,28 @@ pub fn condition_end(source: &str) -> Option<usize> {
         return None;
     }
     delimiter(source, ")").map(|offset| offset + 1)
+}
+
+pub(crate) fn is_script_setup(source: &str) -> bool {
+    let mut tokens = lexer(source);
+    while let Some(token) = tokens.advance() {
+        let Ok(token) = token else { return false };
+        if matches!(
+            token.kind,
+            TokenKind::Echo
+                | TokenKind::Print
+                | TokenKind::CloseTag
+                | TokenKind::Include
+                | TokenKind::IncludeOnce
+                | TokenKind::Require
+                | TokenKind::RequireOnce
+                | TokenKind::Eval
+                | TokenKind::Exit
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn echo_end(source: &str, close: &str) -> Option<usize> {

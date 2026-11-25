@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
@@ -7,7 +5,7 @@ use oxc_htmlish_parser::{
 };
 
 use super::has_blade_syntax;
-use crate::ast::Echo;
+use crate::ast::{Echo, template::mask_blade};
 
 const MARKER: &str = "bladefmt-raw-markup-";
 
@@ -19,6 +17,7 @@ pub(super) struct Projection<'a> {
 struct Body<'a> {
     name: &'a str,
     content: &'a str,
+    marker: String,
 }
 
 impl<'a> Projection<'a> {
@@ -27,9 +26,15 @@ impl<'a> Projection<'a> {
             return None;
         }
         let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, source, Dialect::Html)
-            .parse()
-            .ok()?;
+        let masked = mask_blade(source);
+        let parsed = Parser::new(
+            &allocator,
+            masked.as_deref().unwrap_or(source),
+            Dialect::Html,
+        )
+        .parse()
+        .or_else(|_| Parser::new(&allocator, source, Dialect::Html).parse())
+        .ok()?;
         let mut projection = Self {
             source: String::with_capacity(source.len()),
             bodies: Vec::new(),
@@ -40,7 +45,10 @@ impl<'a> Projection<'a> {
                 continue;
             };
             if element.namespace != Namespace::Html
-                || !matches!(element.key, "textarea" | "pre" | "listing" | "xmp")
+                || !matches!(
+                    element.key,
+                    "textarea" | "pre" | "listing" | "xmp" | "script" | "style"
+                )
             {
                 continue;
             }
@@ -55,10 +63,17 @@ impl<'a> Projection<'a> {
                 continue;
             }
             projection.source.push_str(&source[copied..start]);
-            write!(projection.source, "{MARKER}{};", projection.bodies.len()).unwrap();
+            let index = projection.bodies.len();
+            let marker = if matches!(element.key, "script" | "style") {
+                format!("/*{MARKER}{index};*/")
+            } else {
+                format!("{MARKER}{index};")
+            };
+            projection.source.push_str(&marker);
             projection.bodies.push(Body {
                 name: element.name.slice(source),
                 content: body,
+                marker,
             });
             copied = end;
         }
@@ -71,8 +86,8 @@ impl<'a> Projection<'a> {
 
     pub fn restore(&self, mut source: &str) -> Option<String> {
         let mut original = String::with_capacity(source.len());
-        for (index, body) in self.bodies.iter().enumerate() {
-            let (before, remainder) = source.split_once(&format!("{MARKER}{index};"))?;
+        for body in &self.bodies {
+            let (before, remainder) = source.split_once(&body.marker)?;
             // The HTML printer can add a line break after a wrapped start
             // tag. The region supplies its own original whitespace.
             let before = before.trim_end_matches([' ', '\t', '\r', '\n']);

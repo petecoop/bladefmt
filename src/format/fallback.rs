@@ -1,6 +1,6 @@
 use std::io;
 
-use super::{FormatResult, component, format_template, paired_tags, raw_markup};
+use super::{FormatResult, component, format_template, html_repair, paired_tags, raw_markup};
 use crate::engine::Engine;
 
 #[derive(Clone, Copy)]
@@ -8,14 +8,26 @@ enum Kind {
     RawMarkup,
     SlotTags,
     PairedTags,
+    RestartedTags,
+    QuotedBindings,
+    HtmlRepair,
 }
 
-const KINDS: [Kind; 3] = [Kind::RawMarkup, Kind::SlotTags, Kind::PairedTags];
+const KINDS: [Kind; 6] = [
+    Kind::RawMarkup,
+    Kind::SlotTags,
+    Kind::PairedTags,
+    Kind::RestartedTags,
+    Kind::QuotedBindings,
+    Kind::HtmlRepair,
+];
 
 enum Projection<'a> {
     RawMarkup(raw_markup::Projection<'a>),
     SlotTags(component::SlotTags<'a>),
     PairedTags(paired_tags::Projection<'a>),
+    QuotedBindings(component::QuotedBindings<'a>),
+    HtmlRepair(html_repair::Projection),
 }
 
 impl Kind {
@@ -27,6 +39,13 @@ impl Kind {
             Self::SlotTags => component::SlotTags::project(source, &engine.component_prefixes)
                 .map(Projection::SlotTags),
             Self::PairedTags => paired_tags::project(source).map(Projection::PairedTags),
+            Self::RestartedTags => paired_tags::restart(source).map(Projection::PairedTags),
+            Self::QuotedBindings => {
+                component::QuotedBindings::project(source, engine).map(Projection::QuotedBindings)
+            }
+            Self::HtmlRepair => {
+                html_repair::Projection::project(source).map(Projection::HtmlRepair)
+            }
         }
     }
 }
@@ -37,6 +56,8 @@ impl Projection<'_> {
             Self::RawMarkup(projection) => &projection.source,
             Self::SlotTags(projection) => &projection.source,
             Self::PairedTags(projection) => &projection.source,
+            Self::QuotedBindings(projection) => &projection.source,
+            Self::HtmlRepair(projection) => &projection.source,
         }
     }
 
@@ -45,6 +66,8 @@ impl Projection<'_> {
             Self::RawMarkup(projection) => projection.restore(formatted),
             Self::SlotTags(projection) => projection.restore(formatted),
             Self::PairedTags(projection) => projection.restore(formatted),
+            Self::QuotedBindings(projection) => projection.restore(formatted),
+            Self::HtmlRepair(projection) => projection.restore(formatted),
         }
     }
 }

@@ -10,8 +10,9 @@ use oxc_span::SourceType;
 use regex::Regex;
 
 use super::inline;
-use crate::ast::{AttributeKind, ElementKind};
+use crate::ast::{AttributeKind, ElementKind, template::mask_blade};
 use crate::engine::Engine;
+use crate::php::{PhpFormatter, condition_end};
 
 pub(super) fn is_variable_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -110,6 +111,158 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
     }
     adjusted.push_str(&source[copied..]);
     Some(adjusted)
+}
+
+const BINDING_MARKER: &str = "bQ_";
+
+pub(super) struct QuotedBindings<'a> {
+    pub source: String,
+    values: Vec<&'a str>,
+}
+
+impl<'a> QuotedBindings<'a> {
+    pub fn project(source: &'a str, engine: &Engine) -> Option<Self> {
+        if source.contains(BINDING_MARKER) || !source.contains(':') {
+            return None;
+        }
+        static BINDINGS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"\s(:[a-zA-Z_][\w.:-]*)\s*=\s*(["'])"#).unwrap());
+        let masked = mask_blade(source)?;
+        let mut projected = Self {
+            source: String::with_capacity(source.len()),
+            values: Vec::new(),
+        };
+        let mut copied = 0;
+        for capture in BINDINGS.captures_iter(&masked) {
+            let name = capture.get(1)?;
+            let quote = capture.get(2)?;
+            if quote.start() < copied {
+                continue;
+            }
+            let head = &masked[..name.start()];
+            let Some((_, tag)) = head.rsplit_once('<') else {
+                continue;
+            };
+            let owner = ElementKind::classify(
+                tag.split_ascii_whitespace().next().unwrap_or(""),
+                &engine.component_prefixes,
+            );
+            if !owner.is_component()
+                || tag.contains('>')
+                || owner.attribute(name.as_str()) != AttributeKind::BladeBinding
+            {
+                continue;
+            }
+            let delimiter = quote.as_str().chars().next()?;
+            let tail = &source[quote.end()..];
+            let Some(first) = tail.find(delimiter) else {
+                continue;
+            };
+            if first != 0
+                && attribute_boundary(&tail[first + 1..])
+                && is_binding_expression(&tail[..first], &engine.php)
+            {
+                continue;
+            }
+            // A later delimiter must end a complete PHP expression and be
+            // followed by a possible attribute or tag boundary.
+            let Some((end, _)) = tail
+                .match_indices(delimiter)
+                .skip(1)
+                .take(32)
+                .find(|(end, _)| {
+                    let code = &tail[..*end];
+                    !code.contains(['<', '\r', '\n'])
+                        && attribute_boundary(&tail[end + 1..])
+                        && is_binding_expression(code, &engine.php)
+                })
+            else {
+                continue;
+            };
+            let end = quote.end() + end + 1;
+            let value = &source[quote.start()..end];
+            projected.source.push_str(&source[copied..quote.start()]);
+            projected.source.push('"');
+            projected
+                .source
+                .push_str(&binding_marker(projected.values.len(), value));
+            projected.source.push('"');
+            projected.values.push(value);
+            copied = end;
+        }
+        if projected.values.is_empty() {
+            return None;
+        }
+        projected.source.push_str(&source[copied..]);
+        let masked = mask_blade(&projected.source)?;
+        let allocator = Allocator::default();
+        let root = Parser::new(&allocator, &masked, Dialect::Xhtml)
+            .parse()
+            .ok()?;
+        let mut found = 0;
+        for node in &root.nodes {
+            let NodeKind::Element(element) = &node.kind else {
+                continue;
+            };
+            let owner =
+                ElementKind::classify(element.name.slice(&masked), &engine.component_prefixes);
+            if owner.is_component() {
+                found += element
+                    .attributes
+                    .iter()
+                    .filter(|attribute| {
+                        owner.attribute(attribute.name.slice(&masked))
+                            == AttributeKind::BladeBinding
+                            && attribute.value.is_some_and(|value| {
+                                value.span.slice(&masked).starts_with(BINDING_MARKER)
+                            })
+                    })
+                    .count();
+            }
+        }
+        (found == projected.values.len()).then_some(projected)
+    }
+
+    pub fn restore(&self, source: &str) -> Option<String> {
+        let mut restored = source.to_owned();
+        for (index, value) in self.values.iter().enumerate() {
+            let marker = binding_marker(index, value);
+            let mut matches = restored.match_indices(&marker);
+            let (start, _) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            let open = start.checked_sub(1)?;
+            let close = start + marker.len();
+            let quote = *restored.as_bytes().get(open)?;
+            if !matches!(quote, b'\'' | b'"') || restored.as_bytes().get(close) != Some(&quote) {
+                return None;
+            }
+            restored.replace_range(open..close + 1, value);
+        }
+        (!restored.contains(BINDING_MARKER)).then_some(restored)
+    }
+}
+
+fn attribute_boundary(tail: &str) -> bool {
+    tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>') || tail.starts_with("/>")
+}
+
+fn is_binding_expression(code: &str, php: &PhpFormatter) -> bool {
+    let expression = format!("({code})");
+    condition_end(&expression) == Some(expression.len())
+        && php
+            .block(&format!("return {expression};"), 0, "\n")
+            .is_some()
+}
+
+fn binding_marker(index: usize, value: &str) -> String {
+    let mut marker = format!("{BINDING_MARKER}{index}_");
+    marker.extend(std::iter::repeat_n(
+        '_',
+        (value.len() - 2).saturating_sub(marker.len()),
+    ));
+    marker
 }
 
 // Laravel accepts both </x-slot> and </x-slot:name> for a named slot.

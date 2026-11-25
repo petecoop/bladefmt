@@ -22,6 +22,7 @@ mod component;
 mod echo;
 mod embedded;
 mod fallback;
+mod html_repair;
 mod inline;
 pub(crate) mod layout;
 mod paired_tags;
@@ -416,7 +417,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         // will not be a comment node of its own.
         let mut parents = Vec::with_capacity(self.boundaries.len());
         let mut style_rules = 0;
-        let mut scripts = Vec::new();
+        let mut embedded_bodies = Vec::new();
         let mut replacements = Vec::new();
         for node in &parsed.root.nodes {
             if let NodeKind::Element(element) = &node.kind
@@ -504,8 +505,8 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                             *after = format!("{temporary}{prefix}{after}");
                             self.script_sources.push(name.to_owned());
                         }
-                        scripts.push((parent, body));
                     }
+                    embedded_bodies.push((parent, body));
                 }
             }
             if let NodeKind::Element(element) = &node.kind
@@ -548,7 +549,10 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             if comment != boundary.marker {
                 return Err(issue(location(node.span.start as usize)));
             }
-            if !normal_html_context(parsed.root, parent, true) {
+            if !(normal_html_context(parsed.root, parent, true)
+                || matches!(boundary.text, BoundaryText::Echo(_))
+                    && svg_context(parsed.root, parent))
+            {
                 return Err(issue(boundary.line));
             }
 
@@ -570,7 +574,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             || style_rules != self.style_rules
             || !self
                 .inline
-                .validate(parsed.root, parsed.source, prefixes, &scripts)
+                .validate(parsed.root, parsed.source, prefixes, &embedded_bodies)
         {
             return Err(issue(None));
         }
@@ -917,6 +921,18 @@ pub(crate) fn normal_html_context(
         ancestor = node.parent.expect("non-document node has a parent");
     }
     true
+}
+
+fn svg_context(root: &Root<'_>, mut parent: NodeId) -> bool {
+    let mut svg = false;
+    while let NodeKind::Element(element) = &root[parent].kind {
+        if element.namespace != Namespace::Svg || element.content != Content::Normal {
+            break;
+        }
+        svg = true;
+        parent = root[parent].parent.unwrap();
+    }
+    svg && normal_html_context(root, parent, true)
 }
 
 fn take_line<'a>(lines: &mut &[&'a str]) -> Option<&'a str> {

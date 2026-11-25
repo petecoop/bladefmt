@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use bladefmt::{FormatResult, Formatter};
 
@@ -119,6 +120,7 @@ fn format_source(source: &str, path: &Path, config: Option<&Path>) -> io::Result
 }
 
 fn run(options: Options) -> io::Result<ExitCode> {
+    let started = Instant::now();
     let config = options.config.as_deref();
     if let Some(path) = options.stdin_path {
         let mut source = String::new();
@@ -139,6 +141,7 @@ fn run(options: Options) -> io::Result<ExitCode> {
         ));
     }
 
+    let file_count = files.len();
     let mut changed = false;
     let mut failed = false;
     for path in files {
@@ -155,6 +158,11 @@ fn run(options: Options) -> io::Result<ExitCode> {
             }
         }
     }
+    eprintln!(
+        "Finished in {}ms on {file_count} {}.",
+        started.elapsed().as_millis(),
+        if file_count == 1 { "file" } else { "files" },
+    );
     Ok(ExitCode::from(if failed {
         2
     } else if changed {

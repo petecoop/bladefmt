@@ -18,6 +18,10 @@ bladefmt --stdin-filepath view.blade.php < view.blade.php
 
 `--check` lists files that would change. `--stdin-filepath` writes formatted output to stdout.
 
+File runs print a completion summary to stderr, for example
+`Finished in 11ms on 8 files.` Bladefmt currently processes files
+sequentially. Stdin formatting does not print a completion summary.
+
 ### VS Code
 
 Install [Custom Local Formatters](https://marketplace.visualstudio.com/items?itemName=jkillian.custom-local-formatters)

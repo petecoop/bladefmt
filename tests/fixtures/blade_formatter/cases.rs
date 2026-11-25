@@ -12,6 +12,7 @@ fixture_cases! {
         (empty_class_atrbitue),
         (empty_class_atrbitue_2),
         (keep_html_attribute_indentation),
+        (scoped_package_urls_and_raw_title),
         (svg_echoes_and_attribute_spreads),
         (svg_unquoted_echo, r#"{"expectPreserved":"The echo supplies an unquoted SVG attribute value"}"#),
         (svg_conditional_attributes, r#"{"expectPreserved":"The conditional supplies part of an SVG start tag"}"#),
@@ -52,6 +53,7 @@ fixture_cases! {
         (include_directive_should_format_its_parameter),
         (include_directive_should_not_add_an_extra_comma_on_long_view_name),
         (whitespace_sensitive_tag_should_keep_its_content_unformatted),
+        (preformatted_code_with_blade),
         (inline_directive_should_format_its_inside_expression),
         (long_inline_directive_should_format_its_inside_expression),
         (not_time_out_on_isset_endif_directive_in_html_tag),
@@ -188,6 +190,8 @@ fixture_cases! {
         (component_attribute_name_2),
         (directive_inside_component_attribute),
         (colon_prefixed_attribute),
+        (same_delimiter_component_bindings),
+        (unclosed_component_binding, r#"{"expectPreserved":"The PHP binding lacks its closing attribute quote"}"#),
         (component_directive_indentation),
         (without_component_prefix_declared_return_syntax_incorrect_code, r#"{"componentPrefix":[]}"#),
         (component_prefix_option_correct_format, r#"{"componentPrefix":["foo:"]}"#),
@@ -270,6 +274,7 @@ fixture_cases! {
     }
     mixed {
         (mixed_html_tag_and_directive),
+        (raw_embedded_echoes),
     }
     nested {
         (nested_unless_condition, r#"{"wrapAttributes":"force-expand-multiline"}"#),
@@ -318,6 +323,7 @@ fixture_cases! {
         (php_directive_docblock_annotations),
         (raw_php_comment_block),
         (php_directive_comment_block),
+        (php_comment_after_wrapped_condition),
         (php_blocks_should_wrap_long_statements),
         (php_blocks_should_attempt_to_respect_to_current_indent_level),
         (php_blocks_should_attempt_to_respect_to_current_indent_level_2),
@@ -345,6 +351,9 @@ fixture_cases! {
         (forelse_empty_endforelse_directive_in_scripts),
         (inline_script_tag_should_keep_its_element),
         (inline_php_directive_in_script_tag),
+        (javascript_php_setup_and_echoes),
+        (php_output_in_javascript_expression, r#"{"expectPreserved":"The PHP block emits part of a JavaScript expression"}"#),
+        (unclosed_script_echo, r#"{"expectPreserved":"The script echo has no closing delimiter"}"#),
         (nested_directive_in_script_tag, r#"{"expectPreserved":"An @elseif in a JavaScript array has no condition"}"#),
         (custom_directive_in_script_tag),
         (arrow_identifier_in_tag),
@@ -368,7 +377,7 @@ fixture_cases! {
         (component_behind_arrow, r#"{"wrapAttributes":"force-expand-multiline"}"#),
         (custom_directive_in_script),
         (directive_in_style_tag),
-        (directive_in_style_tag_complex, r#"{"expectPreserved":"CSS contains an invalid media query and Blade-generated declaration fragments"}"#),
+        (directive_in_style_tag_complex, "{}"),
         (env),
         (indent_inner_html, r#"{"indentInnerHtml":true}"#),
         (inline_php_directive),
@@ -384,6 +393,12 @@ fixture_cases! {
     }
     styles {
         (css_at_rule),
+        (conditional_css_echoes),
+        (unclosed_css_echo, r#"{"expectPreserved":"The CSS echo has no closing delimiter"}"#),
+    }
+    svg {
+        (svg_echoes),
+        (unclosed_svg_echo, r#"{"expectPreserved":"The SVG echo has no closing delimiter"}"#),
     }
     tailwind {
         (sort_classes_with_esmodule_config, r#"{"sortTailwindcssClasses":true,"tailwindcssConfigPath":"reference/tailwind.config.esmodule.js"}"#),
@@ -409,6 +424,10 @@ fixture_cases! {
         (persist_crosses_html_tags, r#"{"expectPreserved":"@persist opens outside the section and closes inside it"}"#),
     }
     unbalanced {
+        (ambiguous_html_branches, r#"{"expectPreserved":"The conditional changes the HTML stack across its branches"}"#),
+        (conditional_column_break),
+        (missing_html_end_tags),
+        (surplus_html_end_tag),
         (overrided_unbalanced_directive),
         (unmatched_section_closer, r#"{"expectPreserved":"@show has no enclosing section"}"#),
         (conditional_inside_title, r#"{"expectPreserved":"The conditional appears inside title text"}"#),

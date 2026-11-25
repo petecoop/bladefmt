@@ -248,7 +248,7 @@ fn validate_style(
     wrapper_spans.iter().all(|span| rules.contains(span))
 }
 
-fn restore_at_rules(mut source: &str) -> Option<String> {
+pub(super) fn restore_at_rules(mut source: &str) -> Option<String> {
     let mut css = String::with_capacity(source.len());
     while let Some((before, rest)) = source.split_once(STYLE_RULE_MARKER) {
         let (name, remaining) = rest.split_once("-->")?;

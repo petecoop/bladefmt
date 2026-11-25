@@ -5,7 +5,7 @@ use super::{
     grammar::{Directive, directive_head},
     template::{OpenTag, directive_at_in_tag, has_blade_syntax_in_tag, split_line, verbatim_end},
 };
-use crate::php::block_end;
+use crate::php::{block_end, is_script_setup};
 
 #[derive(Default)]
 pub(super) struct InlineParser<'a> {
@@ -27,10 +27,25 @@ pub(crate) enum InlinePart<'a> {
 pub(crate) enum Fragment<'a> {
     Echo(Echo<'a>),
     RawPhp(&'a str),
+    ScriptPhp(&'a str),
     Verbatim(&'a str),
     Escaped(&'a str),
     Comment(&'a str),
     Directive(Directive<'a>),
+}
+
+impl<'a> Fragment<'a> {
+    pub(crate) fn source(&self) -> &'a str {
+        match self {
+            Self::Echo(echo) => echo.source,
+            Self::Directive(directive) => directive.source,
+            Self::RawPhp(source)
+            | Self::ScriptPhp(source)
+            | Self::Verbatim(source)
+            | Self::Escaped(source)
+            | Self::Comment(source) => source,
+        }
+    }
 }
 
 impl<'a> InlineParser<'a> {
@@ -84,6 +99,7 @@ impl<'a> InlineParser<'a> {
             if !before.is_empty() {
                 parts.push(InlinePart::Text(before));
             }
+            tag.consume(before);
             let index = self.fragments.len();
             let (node, len) = if fragment.starts_with("{{--") {
                 let comment = &source[start + 4..];
@@ -103,7 +119,21 @@ impl<'a> InlineParser<'a> {
                 if let Some((_, end)) = verbatim_end(directive) {
                     (Fragment::Verbatim(&directive[..end]), end)
                 } else if let Some(end) = blade_php_end(directive) {
-                    (Fragment::RawPhp(&directive[..end]), end)
+                    let source = &directive[..end];
+                    let following = directive[end..].trim_start_matches([' ', '\t']);
+                    let node = if tag.raw_text == Some("script")
+                        && !tag.inside
+                        && directive_head(following).is_some_and(|directive| {
+                            matches!(directive.keyword.as_str(), "json" | "js")
+                                && !directive.arguments.is_empty()
+                        })
+                        && is_script_setup(&source["@php".len()..source.len() - "@endphp".len()])
+                    {
+                        Fragment::ScriptPhp(source)
+                    } else {
+                        Fragment::RawPhp(source)
+                    };
+                    (node, end)
                 } else if directive.starts_with("@@") {
                     let len = directive_head(&directive[1..])?.source.len() + 1;
                     let text = &directive[..len];
@@ -129,7 +159,6 @@ impl<'a> InlineParser<'a> {
             };
             self.fragments.push(node);
             parts.push(InlinePart::Blade(index));
-            tag.consume(before);
             tag.consume("_");
             source = &source[start + len..];
         }
