@@ -25,6 +25,57 @@ fn formats_alpine_bindings_and_expressions_with_oxc() {
 }
 
 #[test]
+fn formats_escaped_component_class_and_style_as_javascript() {
+    let source = r#"<x-button :count="$count+1" ::class="{danger:isDeleting,selected:isSelected}" ::style="{color:'red',display:isVisible?'flex':'none'}" />"#;
+    let output = stable(source);
+    assert!(output.contains(r#":count="$count + 1""#), "{output}");
+    assert!(
+        output.contains(r#"::class="{ danger: isDeleting, selected: isSelected }""#),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"::style="{ color: 'red', display: isVisible ? 'flex' : 'none' }""#),
+        "{output}"
+    );
+    assert_eq!(
+        output,
+        stable(&source.replace("::", "x-bind:")).replace("x-bind:", "::")
+    );
+}
+
+#[test]
+fn escaped_bindings_share_alpine_layout_at_the_same_depth() {
+    let code = r#"<x-button ::class="{ 'text-gray-500':!enabled,'bg-red-500':hasFailed,'font-bold':isSelected }" ::style="{color:isSelected?'darkblue':'black',display:visible?'flex':'none'}" />"#;
+    let source = format!("<main>\n@if($ready)\n{code}\n@endif\n</main>");
+    let equivalent_html = format!(
+        "<main><section>{}</section></main>",
+        code.replace("::", "x-bind:")
+    );
+    let config = tempfile::NamedTempFile::new().unwrap();
+    for use_tabs in [false, true] {
+        fs::write(
+            config.path(),
+            format!(r#"{{"printWidth":60,"useTabs":{use_tabs}}}"#),
+        )
+        .unwrap();
+        let formatter =
+            Formatter::from_path(std::path::Path::new("view.blade.php"), Some(config.path()))
+                .unwrap();
+        let output = formatter.format(&source).unwrap();
+        let expected = formatter
+            .format(&equivalent_html)
+            .unwrap()
+            .replace("<section>", "@if ($ready)")
+            .replace("</section>", "@endif")
+            .replace("x-bind:", "::");
+        assert_eq!(output, expected);
+        assert!(output.contains("::class=\"{\n"), "{output}");
+        assert!(output.contains("::style=\"{\n"), "{output}");
+        assert_eq!(formatter.format(&output).unwrap(), output);
+    }
+}
+
+#[test]
 fn event_statements_share_html_handler_layout() {
     let source = r#"<main><section><button x-on:click.prevent="count++;if(count>10){reset();close()}" @keyup.enter="open=!open">Go</button></section></main>"#;
     let output = stable(source);
@@ -64,9 +115,11 @@ fn preserves_ambiguous_code_and_component_php_bindings() {
         "foo &amp;&amp; bar",
         "<?php echo $value; ?>",
     ] {
-        let output = stable(&format!(r#"<div x-bind:class="{value}"></div>"#));
-        // Blade fragments may receive their own existing PHP formatting.
-        assert!(output.contains(value), "{output}");
+        for attribute in ["x-bind:class", "::class", "::style"] {
+            let output = stable(&format!(r#"<x-button {attribute}="{value}" />"#));
+            // Blade fragments may receive their own existing PHP formatting.
+            assert!(output.contains(value), "{output}");
+        }
     }
     let output = stable(r#"<x-button :count="$count+1" x-bind:disabled="count>1" />"#);
     assert!(output.contains(r#":count="$count + 1""#), "{output}");
@@ -88,6 +141,13 @@ fn respects_ignored_markup_and_preserves_the_file_envelope() {
     let output = stable(ignored_attribute);
     assert!(output.contains(r#"x-show="count>1""#), "{output}");
     assert!(output.contains(r#"x-text="count + 1""#), "{output}");
+    let ignored_escaped = "<!-- prettier-ignore-attribute ::class -->\n<x-button ::class=\"{danger:isDeleting}\" ::style=\"{color:'red'}\" />";
+    let output = stable(ignored_escaped);
+    assert!(
+        output.contains(r#"::class="{danger:isDeleting}""#),
+        "{output}"
+    );
+    assert!(output.contains(r#"::style="{ color: 'red' }""#), "{output}");
     let output = stable("\u{feff}---\ntitle: Example\n---\n<div x-show=\"count>1\"></div>");
     assert!(
         output.starts_with("\u{feff}---\ntitle: Example\n---\n"),
@@ -107,6 +167,8 @@ fn respects_embedded_formatting_and_width_settings() {
             .unwrap()
             .contains(r#"x-bind:class="x?'a':'b'""#)
     );
+    let escaped = r#"<x-button ::class="{danger:isDeleting}" ::style="{color:'red'}" />"#;
+    assert_eq!(formatter.format(escaped).unwrap(), format!("{escaped}\n"));
     fs::write(
         config.path(),
         r#"{"printWidth":40,"useTabs":true,"semi":false}"#,

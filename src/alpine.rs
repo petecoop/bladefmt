@@ -47,6 +47,9 @@ impl<'a> Projection<'a> {
                 let handler = name.starts_with("x-on:") || name.starts_with('@');
                 let binding = name == "x-bind"
                     || name.starts_with("x-bind:")
+                    // Blade escapes frontend bindings on components with an
+                    // extra colon; these values are JavaScript, not PHP.
+                    || matches!(name, "::class" | "::style")
                     || (name.starts_with(':')
                         && !name.starts_with("::")
                         && !component

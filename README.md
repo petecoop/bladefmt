@@ -79,6 +79,10 @@ JSONC file take precedence for those PHP settings. The default target is PHP 8.4
 
 Set `wrapAttributes` to `force-expand-multiline` to place attributes on separate lines. `wrapAttributesMinAttrs` sets the minimum number of attributes that trigger wrapping and defaults to two.
 
+Escaped component attributes `::class` and `::style` format their values as
+JavaScript, like Alpine's `x-bind:class` and `x-bind:style`. Single-colon
+component bindings use PHP formatting.
+
 ### Tailwind CSS
 
 Bladefmt sorts Tailwind classes by default. Set `sortTailwindcssClasses` to
