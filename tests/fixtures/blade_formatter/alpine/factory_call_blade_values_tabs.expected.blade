@@ -1,0 +1,30 @@
+<main>
+	@if ($ready)
+		<div
+			x-load
+			wire:ignore
+			x-data="
+				chart({
+					cachedData: @js($this->getCachedData()),
+					options: @js($this->getOptions()),
+					type: @entangle('type').live,
+				})
+			"
+		></div>
+	@endif
+</main>
+<main>
+	<section>
+		<div
+			x-load
+			wire:ignore
+			x-data="
+				chart({
+					cachedData: cachedData,
+					options: options,
+					type: chartType,
+				})
+			"
+		></div>
+	</section>
+</main>

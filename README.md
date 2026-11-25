@@ -113,9 +113,11 @@ groups together, including any class name assembled from an expression.
 
 ## Acknowledgements
 
-Thanks to [shufo/blade-formatter](https://github.com/shufo/blade-formatter) for
-its work on Blade formatting and the reference fixtures used by bladefmt's
-regression suite. The imported fixtures retain their upstream MIT license.
+Parts of the regression fixtures are adapted from
+[shufo/blade-formatter 1.44.6](https://github.com/shufo/blade-formatter/tree/92098fbdc2dbaa139d1c3bccf2ef1d48b47de037/__tests__).
+The suite includes modified upstream cases, expected outputs maintained for
+bladefmt, and additional bladefmt regressions. The adapted material retains
+its upstream copyright and [MIT license](tests/fixtures/blade_formatter/LICENSE).
 
 ## Rust library
 

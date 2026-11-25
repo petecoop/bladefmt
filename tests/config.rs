@@ -153,10 +153,10 @@ tab-width = 3
     <p>{{ $enabled }}</p>
   @endforeach
   @php
-      if (TRUE)
-      {
-         echo "hello";
-      }
+    if (TRUE)
+    {
+       echo "hello";
+    }
   @endphp
 </main>
 "#

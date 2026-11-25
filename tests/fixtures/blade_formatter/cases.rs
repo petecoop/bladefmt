@@ -1,6 +1,11 @@
-// Fixture ids, explicit upstream options, and reasons to preserve ambiguous inputs.
+// Includes cases adapted from shufo/blade-formatter 1.44.6 (MIT; see LICENSE),
+// with bladefmt-specific expectations and additional bladefmt regressions.
+// Fixture ids, explicit options, and reasons to preserve ambiguous inputs.
 fixture_cases! {
     alpine {
+        (factory_call_blade_values, r#"{"indentSize":2,"wrapLineLength":60}"#),
+        (factory_call_blade_values_tabs, r#"{"indentSize":2,"wrapLineLength":60,"useTabs":true}"#),
+        (ambiguous_factory_call_blade_values),
         (timeslip_target_chart),
         (shorthand_binding),
         (x_bind_binding),
@@ -334,6 +339,10 @@ fixture_cases! {
         (extra_liners_option, r#"{"extraLiners":[]}"#),
     }
     php {
+        (template_depth_with_mago_preset, r#"{"indentSize":2,"singleAttributePerLine":true}"#),
+        (template_depth_with_mago_preset_tabs, r#"{"indentSize":2,"singleAttributePerLine":true,"useTabs":true}"#),
+        (template_depth_with_mago_preset_crlf, r#"{"indentSize":2,"singleAttributePerLine":true,"endOfLine":"crlf"}"#),
+        (template_depth_with_mago_preset_cr, r#"{"indentSize":2,"singleAttributePerLine":true,"endOfLine":"cr"}"#),
         (format_php_predefined_constants),
         (format_php_predefined_constants_2),
         (format_php_predefined_constants_3),

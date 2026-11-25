@@ -1,7 +1,7 @@
 //! Alpine values are JS fragments. Insert their IR before the HTML document is
 //! printed so width, indentation and group IDs belong to the shared session.
 use oxc_allocator::{Allocator, ArenaVec};
-use oxc_ast::ast::{Expression, ObjectPropertyKind};
+use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
 use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
     ProgramSemicolons,
@@ -152,18 +152,28 @@ impl<'a> Projection<'a> {
     }
 }
 
-/// Every Blade fragment must occupy a complete object-property value. Oxc
-/// may format its surroundings while the shared Blade restoration pass owns
-/// the PHP arguments and the final HTML delimiter.
+/// Every Blade fragment must occupy a complete object-property value, either
+/// in a data object or the sole object argument to a factory such as chart().
+/// Oxc formats the surroundings while Blade restoration owns the PHP arguments
+/// and the final HTML delimiter.
 fn safe_blade_data_values(source: &str, blade_values: &[(usize, AlpineBladeValue)]) -> bool {
     if blade_values.is_empty() {
         return false;
     }
     let allocator = Allocator::default();
-    let Ok(Expression::ObjectExpression(object)) =
-        Parser::new(&allocator, source, SourceType::mjs()).parse_expression()
+    let Ok(expression) = Parser::new(&allocator, source, SourceType::mjs()).parse_expression()
     else {
         return false;
+    };
+    let object = match &expression {
+        Expression::ObjectExpression(object) => object,
+        Expression::CallExpression(call) if !call.optional && call.arguments.len() == 1 => {
+            let Argument::ObjectExpression(object) = &call.arguments[0] else {
+                return false;
+            };
+            object
+        }
+        _ => return false,
     };
     let kind_of = |expression: &Expression<'_>| {
         let Expression::Identifier(id) = expression else {

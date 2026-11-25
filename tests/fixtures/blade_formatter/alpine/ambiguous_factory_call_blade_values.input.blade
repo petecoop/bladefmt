@@ -1,0 +1,5 @@
+<div x-data="chart({text:'@js($value)',count:1+2})"></div>
+<div x-data="chart({value:@js($value)+1,count:1+2})"></div>
+<div x-data="chart({value:@js($value).live,count:1+2})"></div>
+<div x-data="chart({value:@json($value),count:1+2})"></div>
+<div x-data="chart({value:@js($value)},@js($other))"></div>

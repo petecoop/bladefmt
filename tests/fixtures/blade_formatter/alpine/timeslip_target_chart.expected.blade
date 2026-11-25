@@ -58,12 +58,14 @@
                 x-load-src="{{ \Filament\Support\Facades\FilamentAsset::getAlpineComponentSrc('chart', 'filament/widgets') }}"
                 wire:ignore
                 data-chart-type="{{ $type }}"
-                x-data="chart({
-                    cachedData: @js($this->getCachedData()),
-                    maxHeight: @js($maxHeight = $this->getMaxHeight()),
-                    options: @js($this->getOptions()),
-                    type: @js($type),
-                })"
+                x-data="
+                    chart({
+                        cachedData: @js($this->getCachedData()),
+                        maxHeight: @js($maxHeight = $this->getMaxHeight()),
+                        options: @js($this->getOptions()),
+                        type: @js($type),
+                    })
+                "
                 {{ new ComponentAttributeBag()
                     ->color(ChartWidgetComponent::class, $color)
                     ->class(['fi-wi-chart-canvas-ctn', 'fi-wi-chart-canvas-ctn-no-aspect-ratio' => filled($maxHeight)]) }}
