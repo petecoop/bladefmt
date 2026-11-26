@@ -94,6 +94,37 @@ fn single_line_echo(echo: &Echo<'_>, engine: &Engine, indent: &str) -> Option<St
     (!output.contains(['\r', '\n'])).then_some(output)
 }
 
+fn preview_padding(
+    fragment: &Fragment<'_>,
+    index: usize,
+    php: &PhpFormatter,
+    indent: &str,
+) -> usize {
+    let width = match fragment {
+        Fragment::Echo(echo) => echo.preview_width(php, indent),
+        Fragment::Directive(directive) => {
+            let name = &directive.keyword;
+            let arguments = directive.arguments;
+            let prefix = directive.prefix();
+            if arguments.is_empty() {
+                prefix.len()
+            } else {
+                let preview = php.arguments(name, arguments, indent, "\n");
+                let (first_line, _) = split_line(preview.as_deref().unwrap_or(arguments));
+                let prefix_width = if space_before_arguments(name) {
+                    prefix.trim_end().len() + 1
+                } else {
+                    prefix.len()
+                };
+                prefix_width + first_line.len()
+            }
+        }
+        _ => return 0,
+    };
+    let marker_len = MARKER.len() + marker_kind(fragment).len() + index.to_string().len() + 1;
+    width.saturating_sub(marker_len)
+}
+
 fn conservative_indent(root: &Root<'_>, mut parent: Option<NodeId>, engine: &Engine) -> String {
     // Include room for a wrapped start tag and any root/document indentation.
     let mut depth = 3;
@@ -126,34 +157,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let padding = fragments
             .iter()
             .enumerate()
-            .map(|(index, fragment)| {
-                let Some(php) = php else { return 0 };
-                let width = match fragment {
-                    Fragment::Echo(echo) => echo.preview_width(php),
-                    Fragment::Directive(directive) => {
-                        let name = &directive.keyword;
-                        let arguments = directive.arguments;
-                        let prefix = directive.prefix();
-                        if arguments.is_empty() {
-                            prefix.len()
-                        } else {
-                            let preview = php.arguments(name, arguments, "", "\n");
-                            let (first_line, _) =
-                                split_line(preview.as_deref().unwrap_or(arguments));
-                            let prefix_width = if space_before_arguments(name) {
-                                prefix.trim_end().len() + 1
-                            } else {
-                                prefix.len()
-                            };
-                            prefix_width + first_line.len()
-                        }
-                    }
-                    _ => return 0,
-                };
-                let marker_len =
-                    MARKER.len() + marker_kind(fragment).len() + index.to_string().len() + 1;
-                width.saturating_sub(marker_len)
-            })
+            .map(|(index, fragment)| php.map_or(0, |php| preview_padding(fragment, index, php, "")))
             .collect();
         Self {
             fragments,
@@ -161,6 +165,55 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             strings: Vec::new(),
             attributes: Vec::new(),
         }
+    }
+
+    /// Measure each fragment at the indentation of its place in the projected
+    /// markup instead of at the left margin.
+    ///
+    /// Mago can break a fragment at its final indentation and some presets
+    /// keep those breaks on the next run. A preview measured at the left
+    /// margin would then see a different width on each run. The indentation
+    /// depends only on the markup structure and stays at or beyond the
+    /// indentation the fragment receives in the output, so a fragment that
+    /// fits in the preview also fits where it is printed.
+    pub(super) fn measure_at_depth(&mut self, html: &str, php: &PhpFormatter) -> Option<String> {
+        if !html.contains(MARKER) {
+            return None;
+        }
+        let allocator = Allocator::default();
+        let root = HtmlParser::new(&allocator, html, Dialect::Xhtml)
+            .parse()
+            .ok()?;
+        let elements: Vec<_> = root
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::Element(_)))
+            .map(|node| node.span.start as usize..node.span.end as usize)
+            .collect();
+        let mut padding = self.padding.clone();
+        let mut output = String::with_capacity(html.len());
+        let mut remaining = html;
+        while let Some((before, marker)) = remaining.split_once(MARKER) {
+            let start = html.len() - remaining.len() + before.len();
+            let (index, rest) = fragment_index(marker)?;
+            let fragment = self.fragments.get(index)?;
+            let filler = rest.get(..self.padding[index])?;
+            if !filler.bytes().all(|byte| byte == b'_') {
+                return None;
+            }
+            // Each enclosing element, including one whose start tag holds the
+            // fragment, adds at most one level once Oxc breaks it.
+            let depth = elements.iter().filter(|span| span.contains(&start)).count();
+            padding[index] = preview_padding(fragment, index, php, &php.indent(depth));
+            output.push_str(before);
+            output.push_str(MARKER);
+            output.push_str(&marker[..marker.len() - rest.len()]);
+            output.extend(std::iter::repeat_n('_', padding[index]));
+            remaining = &rest[self.padding[index]..];
+        }
+        output.push_str(remaining);
+        self.padding = padding;
+        Some(output)
     }
 
     pub(super) fn write_chunk(&self, chunk: &InlineChunk<'_>, output: &mut String) {

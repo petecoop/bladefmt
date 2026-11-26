@@ -18,13 +18,13 @@ impl Echo<'_> {
                 .is_ok()
     }
 
-    pub(crate) fn preview_width(&self, php: &PhpFormatter) -> usize {
+    pub(crate) fn preview_width(&self, php: &PhpFormatter, indent: &str) -> usize {
         let (open, close) = self.kind.delimiters();
         if self.expression.is_empty() {
             return open.len() + close.len();
         }
         let formatted = (!self.kind.is_client())
-            .then(|| php.echo_at(self.expression, "", "\n"))
+            .then(|| php.echo_at(self.expression, indent, "\n"))
             .flatten();
         let code = formatted
             .as_deref()

@@ -343,6 +343,8 @@ fixture_cases! {
         (template_depth_with_mago_preset_tabs, r#"{"indentSize":2,"singleAttributePerLine":true,"useTabs":true}"#),
         (template_depth_with_mago_preset_crlf, r#"{"indentSize":2,"singleAttributePerLine":true,"endOfLine":"crlf"}"#),
         (template_depth_with_mago_preset_cr, r#"{"indentSize":2,"singleAttributePerLine":true,"endOfLine":"cr"}"#),
+        (echo_width_at_depth_breaks, r#"{"wrapLineLength":100}"#),
+        (echo_width_at_depth_arrays, r#"{"wrapLineLength":100}"#),
         (format_php_predefined_constants),
         (format_php_predefined_constants_2),
         (format_php_predefined_constants_3),

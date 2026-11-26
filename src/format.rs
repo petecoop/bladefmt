@@ -16,6 +16,7 @@ use crate::ast::{
     },
 };
 use crate::engine::{Engine, MarkupContext};
+use crate::php::PhpFormatter;
 
 mod comments;
 mod component;
@@ -309,7 +310,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             script_sources: Vec::new(),
         };
         let (masked, masked_locations) = projection.lower(parsed);
-        projection.has_supported_contexts(&masked, &masked_locations)?;
+        projection.has_supported_contexts(&masked, &masked_locations, &engine.php)?;
         if let Some(html) = projection.inline.separate_attribute_names(&projection.html) {
             projection.html = html;
         }
@@ -372,6 +373,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         &mut self,
         masked: &str,
         locations: &[(usize, Option<usize>)],
+        php: &PhpFormatter,
     ) -> Result<(), SkipReason> {
         let issue = |line| {
             SkipReason::new(
@@ -588,6 +590,11 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 remaining = after;
             }
             html.push_str(remaining);
+            self.html = html;
+        }
+        // Branch wrappers now match their HTML context, so the markup gives
+        // each fragment its nesting depth.
+        if let Some(html) = self.inline.measure_at_depth(&self.html, php) {
             self.html = html;
         }
         let Some(html) = self.inline.protect_literals(&self.html) else {
