@@ -35,10 +35,6 @@ pub(crate) enum BoundaryText<'a> {
         source: &'a str,
         body: &'a str,
     },
-    Verbatim {
-        source: &'a str,
-        body: &'a str,
-    },
     BareCustomDirective(&'a str),
     Omitted,
     Protected {
@@ -170,6 +166,54 @@ impl<'a> ParsedTemplate<'a> {
                 continue;
             }
 
+            // Laravel copies a verbatim body without compiling it, so the body
+            // is ordinary markup: it gets a block's indentation and Oxc
+            // formats it, but nothing inside is read as Blade.
+            if !tag.inside
+                && let Some(block) = standalone_verbatim(unprocessed)
+            {
+                let opening = boundaries.len();
+                tree.open(
+                    "verbatim".into(),
+                    vec!["endverbatim".into()],
+                    DirectiveHeader {
+                        source: block.opening,
+                        boundary: opening,
+                    },
+                );
+                boundaries.push(SyntaxBoundary {
+                    line: location,
+                    kind: BoundaryKind::Open,
+                    text: BoundaryText::Line(block.opening),
+                    followed_by_case: false,
+                });
+                let mut body = block.body;
+                while !body.is_empty() {
+                    let (line, rest) = split_line(body);
+                    tag.consume(line);
+                    tree.content(BodyPart::Chunk {
+                        source: &body[..body.len() - rest.len()],
+                        line: source_lines.line(line.trim()),
+                        kind: ChunkKind::Opaque,
+                    });
+                    body = rest;
+                }
+                let related = tree
+                    .close(DirectiveHeader {
+                        source: block.closing,
+                        boundary: boundaries.len(),
+                    })
+                    .ok_or_else(|| issue("unmatched @endverbatim".into()))?;
+                boundaries.push(SyntaxBoundary {
+                    line: source_lines.line(block.closing),
+                    kind: BoundaryKind::Close(related),
+                    text: BoundaryText::Line(block.closing),
+                    followed_by_case: false,
+                });
+                pending.push(block.remaining);
+                continue;
+            }
+
             let index = boundaries.len();
             let mut followed_by_case = false;
             let (kind, text) = if !tag.inside
@@ -188,11 +232,6 @@ impl<'a> ParsedTemplate<'a> {
             {
                 unprocessed = remainder;
                 (BoundaryKind::Literal, BoundaryText::Echo(echo))
-            } else if !tag.inside
-                && let Some((text, remainder)) = standalone_verbatim(unprocessed)
-            {
-                unprocessed = remainder;
-                (BoundaryKind::Literal, text)
             } else if !tag.inside
                 && ((content.starts_with("@@") && escaped_directive(content))
                     || opaque_inline_directive(content))
@@ -593,26 +632,35 @@ fn standalone_echo(source: &str) -> Option<(Echo<'_>, &str)> {
     Some((echo, remainder))
 }
 
-fn standalone_verbatim(source: &str) -> Option<(BoundaryText<'_>, &str)> {
+struct VerbatimBlock<'a> {
+    opening: &'a str,
+    body: &'a str,
+    closing: &'a str,
+    remaining: &'a str,
+}
+
+/// A verbatim block whose opening and `@endverbatim` sit on lines of their
+/// own. Text after `@verbatim` on its line belongs to the raw body in
+/// Laravel, so it stays on the opening line.
+fn standalone_verbatim(source: &str) -> Option<VerbatimBlock<'_>> {
     let source = source.trim_start_matches([' ', '\t']);
     let (closing, width) = verbatim_end(source)?;
     let (trailing, remaining) = split_line(&source[width..]);
-    let (opening_line, _) = split_line(source);
-    let (closing_line, _) = split_line(&source[closing..]);
-    let body_end = closing - source[..closing].rsplit(['\r', '\n']).next()?.len();
+    let (opening_line, body) = split_line(source);
+    let closing_start = closing - source[..closing].rsplit(['\r', '\n']).next()?.len();
+    let (closing_line, _) = split_line(&source[closing_start..]);
     if !trailing.trim().is_empty()
-        || body_end <= opening_line.len()
-        || !closing_line.trim_end().eq_ignore_ascii_case("@endverbatim")
+        || closing_start <= opening_line.len()
+        || !closing_line.trim().eq_ignore_ascii_case("@endverbatim")
     {
         return None;
     }
-    Some((
-        BoundaryText::Verbatim {
-            source: &source[..width],
-            body: &source["@verbatim".len()..body_end],
-        },
+    Some(VerbatimBlock {
+        opening: opening_line.trim_end(),
+        body: &body[..closing_start - (source.len() - body.len())],
+        closing: closing_line.trim(),
         remaining,
-    ))
+    })
 }
 
 pub(super) fn verbatim_end(source: &str) -> Option<(usize, usize)> {

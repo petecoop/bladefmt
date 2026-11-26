@@ -55,7 +55,10 @@
         >
             <div
                 x-load
-                x-load-src="{{ \Filament\Support\Facades\FilamentAsset::getAlpineComponentSrc('chart', 'filament/widgets') }}"
+                x-load-src="{{ \Filament\Support\Facades\FilamentAsset::getAlpineComponentSrc(
+                    'chart',
+                    'filament/widgets',
+                ) }}"
                 wire:ignore
                 data-chart-type="{{ $type }}"
                 x-data="
@@ -85,7 +88,9 @@
         @if ($summary)
             <div class="flex items-center justify-center text-xs">
                 <span
-                    class="{{ $summary['isOverTarget'] ? 'text-green-600 dark:text-green-500' : 'text-red-600 dark:text-red-500' }} font-semibold tabular-nums"
+                    class="font-semibold tabular-nums {{ $summary['isOverTarget']
+                        ? 'text-green-600 dark:text-green-500'
+                        : 'text-red-600 dark:text-red-500' }}"
                 >
                     {{ $summary['formattedDifference'] }} ({{ abs($summary['hoursDifference']) }}h)
                 </span>

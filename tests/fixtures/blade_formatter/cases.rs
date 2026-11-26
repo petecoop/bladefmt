@@ -116,6 +116,7 @@ fixture_cases! {
         (section),
         (slot),
         (verbatim),
+        (verbatim_body_is_markup),
         (prepend),
         (error),
         (php_builtin_directive_test),

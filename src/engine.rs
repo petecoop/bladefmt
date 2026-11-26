@@ -81,6 +81,11 @@ impl Engine {
         Ok(oxfmt.into_engine(layout, mago, tailwind))
     }
 
+    /// Sort a class list as the HTML printer's Tailwind sorter does.
+    pub(crate) fn sort_classes(&self, classes: &str) -> String {
+        self.tailwind.sort_class_list(classes.to_owned())
+    }
+
     pub fn format_html(&self, source: &str) -> io::Result<String> {
         self.format_markup(source, HtmlishVariant::Html, MarkupContext::default())
     }

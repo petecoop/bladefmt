@@ -59,22 +59,44 @@ impl QuotedAttribute<'_> {
         &self,
         engine: &Engine,
         indent: &str,
+        attribute_indent: &str,
         original: impl FnOnce() -> Option<String>,
     ) -> Option<(String, Vec<usize>)> {
         if self.quote == Quote::None {
             return None;
         }
-        let mut value = String::new();
-        let mut fragments = Vec::new();
-        for part in &self.parts {
-            match part {
-                AttributePart::Text(text) => value.push_str(text),
-                AttributePart::Echo { fragment, node, .. } => {
-                    value.push_str(&single_line_echo(node, engine, indent)?);
-                    fragments.push(*fragment);
+        let value = |multiline: bool| {
+            let mut value = String::new();
+            let mut fragments = Vec::new();
+            for part in &self.parts {
+                match part {
+                    AttributePart::Text(text) => value.push_str(text),
+                    AttributePart::Echo { fragment, node, .. } => {
+                        let single = || single_line_echo(node, engine, indent);
+                        let echo = if multiline {
+                            // `name="` and the text before the echo share its first line.
+                            let prefix = self.name.len() + 2 + value.chars().count();
+                            multiline_echo(node, engine, attribute_indent, prefix).or_else(single)
+                        } else {
+                            single()
+                        };
+                        value.push_str(&echo?);
+                        fragments.push(*fragment);
+                    }
                 }
             }
-        }
+            Some((value, fragments))
+        };
+        // Mago sees only an echo's indentation, so measure the whole attribute
+        // where a broken start tag prints it before keeping it on one line.
+        let (value, fragments) = value(false)
+            .filter(|(value, _)| {
+                let php = &engine.php;
+                let indent = php.depth(attribute_indent) * php.settings.tab_width;
+                let width = indent + self.name.len() + value.chars().count() + 3;
+                width <= php.settings.print_width
+            })
+            .or_else(|| value(true))?;
         // Match the ordinary HTML printer's quote preference when both
         // delimiters are safe. Escaping PHP quotes would change its source.
         let quote = match (value.contains('"'), value.contains('\'')) {
@@ -92,6 +114,51 @@ fn single_line_echo(echo: &Echo<'_>, engine: &Engine, indent: &str) -> Option<St
     }
     let output = echo.format(engine, indent, "\n")?;
     (!output.contains(['\r', '\n'])).then_some(output)
+}
+
+/// Format an echo that breaks at `indent`, the indentation of an attribute
+/// once its start tag breaks, after `prefix` columns of that attribute.
+///
+/// Mago measures from an indentation only, so the prefix narrows its width by
+/// whole indentation levels while a third of the print width remains. Continuation lines are rebased to `indent`,
+/// which the layout printer adds back as each line starts, so a multiline
+/// value expands its tag as the same value in plain HTML does.
+fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize) -> Option<String> {
+    if echo.kind.is_client() || echo.source.contains('\r') {
+        return None;
+    }
+    let php = &engine.php;
+    let (open, _) = echo.kind.delimiters();
+    let levels = (prefix + open.len() + 1).div_ceil(php.settings.tab_width.max(1));
+    let depth = php.depth(indent) + levels;
+    // Far into a long value, Mago would break the echo into fragments
+    // narrower than the code they hold. Keep such an echo on one line.
+    let width = php.settings.print_width;
+    if width.saturating_sub(depth * php.settings.tab_width.max(1)) < width / 3 {
+        return None;
+    }
+    let measured = php.indent(depth);
+    let output = echo.format(engine, &measured, "\n")?;
+    let (first, rest) = output.split_once('\n')?;
+    let mut rebased = first.to_owned();
+    for line in rest.split('\n') {
+        // A blank line would print the attribute indentation as trailing space.
+        let line = line.strip_prefix(measured.as_str())?;
+        if line.trim().is_empty() {
+            return None;
+        }
+        rebased.push('\n');
+        rebased.push_str(line);
+    }
+    Some(rebased)
+}
+
+/// Oxc prints these values in its own form, so a projected value stays a
+/// placeholder there.
+fn reformatted_attribute(name: &str) -> bool {
+    matches!(name, "class" | "style" | "srcset" | "sizes" | "allow")
+        || name.starts_with("on")
+        || name.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 
 fn preview_padding(
@@ -125,16 +192,21 @@ fn preview_padding(
     width.saturating_sub(marker_len)
 }
 
-fn conservative_indent(root: &Root<'_>, mut parent: Option<NodeId>, engine: &Engine) -> String {
+fn conservative_indent(root: &Root<'_>, parent: Option<NodeId>, engine: &Engine) -> String {
     // Include room for a wrapped start tag and any root/document indentation.
-    let mut depth = 3;
-    while let Some(id) = parent {
+    engine.php.indent(3 + element_depth(root, parent))
+}
+
+/// The number of elements from `node` up to the root, `node` included.
+fn element_depth(root: &Root<'_>, mut node: Option<NodeId>) -> usize {
+    let mut depth = 0;
+    while let Some(id) = node {
         if matches!(root[id].kind, NodeKind::Element(_)) {
             depth += 1;
         }
-        parent = root[id].parent;
+        node = root[id].parent;
     }
-    engine.php.indent(depth)
+    depth
 }
 
 #[derive(Clone, Copy)]
@@ -290,12 +362,12 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     }
                     let owner = ElementKind::classify(element.name.slice(source));
                     let indent = conservative_indent(&root, node.parent, engine);
+                    let attribute_indent = engine.php.indent(1 + element_depth(&root, node.parent));
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
+                        let class = name == "class";
                         if owner.attribute(name) != AttributeKind::Plain
-                            || !(matches!(name, "title" | "label")
-                                || name.starts_with("data-")
-                                || name.starts_with("aria-"))
+                            || (!class && reformatted_attribute(name))
                         {
                             continue;
                         }
@@ -308,6 +380,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         if !content.contains(MARKER) || content.contains(['&', '\r', '\n']) {
                             continue;
                         }
+                        // The printer sorts a class list it sees. This one
+                        // bypasses it, so it is sorted here around the Blade.
+                        let sorted;
+                        let content = if class {
+                            sorted = engine.sort_classes(content);
+                            sorted.as_str()
+                        } else {
+                            content
+                        };
                         let Some(parts) = self.echo_parts(content) else {
                             continue;
                         };
@@ -320,7 +401,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         let original =
                             || Some(self.preserve(span.slice(source), String::new())?.source);
                         let Some((printed, fragments)) =
-                            attribute_node.render(engine, &indent, original)
+                            attribute_node.render(engine, &indent, &attribute_indent, original)
                         else {
                             continue;
                         };

@@ -123,47 +123,35 @@ impl Sorter {
         if !value.contains(INLINE_MARKER) {
             return self.sort_static(&value);
         }
-        // A complete expression or conditional can move as an opaque class
-        // token. A marker joined to static text must stay where it is.
+        // Blade stays where the author placed it, and the static classes on
+        // each side sort on their own, so a later class can still override
+        // an earlier one. A conditional group is kept whole.
         let mut chunks = Vec::new();
         let mut run = Vec::new();
-        let mut groups = HashMap::new();
         let tokens: Vec<_> = value.split_ascii_whitespace().collect();
         let mut cursor = 0;
         while let Some(&token) = tokens.get(cursor) {
-            let kind = isolated_marker(token);
-            if kind == Some('o')
-                && let Some(end) = conditional_end(&tokens, cursor)
-            {
-                groups.insert(token, tokens[cursor..end].join(" "));
+            if !token.contains(INLINE_MARKER) {
                 run.push(token);
-                cursor = end;
+                cursor += 1;
                 continue;
             }
-            if token.contains(INLINE_MARKER) && kind != Some('e') {
-                if !run.is_empty() {
-                    chunks.push(self.sort_static(&run.join(" ")));
-                    run.clear();
-                }
-                chunks.push(token.to_owned());
-            } else {
-                run.push(token);
+            if !run.is_empty() {
+                chunks.push(self.sort_static(&run.join(" ")));
+                run.clear();
             }
-            cursor += 1;
+            let end = if isolated_marker(token) == Some('o') {
+                conditional_end(&tokens, cursor).unwrap_or(cursor + 1)
+            } else {
+                cursor + 1
+            };
+            chunks.push(tokens[cursor..end].join(" "));
+            cursor = end;
         }
         if !run.is_empty() {
             chunks.push(self.sort_static(&run.join(" ")));
         }
-        let sorted = chunks.join(" ");
-        if groups.is_empty() {
-            sorted
-        } else {
-            sorted
-                .split_ascii_whitespace()
-                .map(|token| groups.get(token).map_or(token, String::as_str))
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
+        chunks.join(" ")
     }
 }
 

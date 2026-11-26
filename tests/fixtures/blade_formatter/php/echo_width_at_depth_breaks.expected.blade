@@ -6,9 +6,11 @@
             ) }} reasoning</span>
         </div>
         <div class="flex items-center justify-center text-xs">
-            <span class="{{ $summary['isOverTarget']
-                ? 'text-green-600 dark:text-green-500'
-                : 'text-red-600 dark:text-red-500' }} font-semibold tabular-nums">
+            <span
+                class="font-semibold tabular-nums {{ $summary['isOverTarget']
+                    ? 'text-green-600 dark:text-green-500'
+                    : 'text-red-600 dark:text-red-500' }}"
+            >
                 {{ $summary['formattedDifference'] }} ({{ abs($summary['hoursDifference']) }}h)
             </span>
         </div>

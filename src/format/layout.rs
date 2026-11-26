@@ -7,7 +7,7 @@
 use std::{fmt::Write as _, ops::Range};
 
 use oxc_allocator::{Allocator, ArenaVec};
-use oxc_formatter_core::{FormatElement, IndentWidth, map_text_in_ir};
+use oxc_formatter_core::{FormatElement, IndentWidth, LineMode, map_text_in_ir};
 
 pub(crate) const ANCHOR: &str = "bFmtAst_";
 
@@ -72,10 +72,14 @@ impl Layout {
                 remaining = next;
             }
             rendered.push_str(remaining);
-            out.push(FormatElement::text(
-                allocator.alloc_str(&rendered),
-                indent_width,
-            ));
+            // A hard break indents each continuation line where the node is
+            // printed and expands the enclosing groups.
+            for (index, line) in rendered.split('\n').enumerate() {
+                if index > 0 {
+                    out.push(FormatElement::Line(LineMode::Hard));
+                }
+                out.push(FormatElement::text(allocator.alloc_str(line), indent_width));
+            }
             true
         });
         (!invalid && found.into_iter().all(|seen| seen)).then_some(ir)

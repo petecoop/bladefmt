@@ -684,7 +684,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             blade.push_str(indent);
             let mut last_separator = newline;
             match boundary.text {
-                BoundaryText::Line(text) | BoundaryText::Verbatim { source: text, .. } => {
+                BoundaryText::Line(text) => {
                     blade.push_str(text);
                 }
                 BoundaryText::Comment { source, body } => {

@@ -7,11 +7,6 @@ use crate::ast::template::markup_chunks;
 
 pub(super) fn validate(boundary: &BoundaryText<'_>) -> Option<&'static str> {
     match boundary {
-        BoundaryText::Verbatim { body, .. }
-            if !independent_markup(body, &InlineProjection::new(&[], None)) =>
-        {
-            Some("verbatim block crosses a markup boundary")
-        }
         BoundaryText::Protected {
             body,
             allow_terminal_tag,
