@@ -35,16 +35,14 @@ fn escaped_bindings_share_alpine_layout_at_the_same_depth() {
         "<main><section>{}</section></main>",
         code.replace("::", "x-bind:")
     );
-    let config = tempfile::NamedTempFile::new().unwrap();
-    for use_tabs in [false, true] {
+    let project = tempfile::tempdir().unwrap();
+    for style in ["space", "tab"] {
         fs::write(
-            config.path(),
-            format!(r#"{{"printWidth":60,"useTabs":{use_tabs}}}"#),
+            project.path().join(".editorconfig"),
+            format!("root = true\n[*.blade.php]\nmax_line_length = 60\nindent_style = {style}\nindent_size = 2\n"),
         )
         .unwrap();
-        let formatter =
-            Formatter::from_path(std::path::Path::new("view.blade.php"), Some(config.path()))
-                .unwrap();
+        let formatter = Formatter::from_path(&project.path().join("view.blade.php"), None).unwrap();
         let output = formatter.format(&source).unwrap();
         let expected = formatter
             .format(&equivalent_html)

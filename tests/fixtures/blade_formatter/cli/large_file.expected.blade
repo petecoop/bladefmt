@@ -43,7 +43,7 @@
                             class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'home_medicare')) {{ 'active' }} @endif"
                         >
                             <i class="fas fa-house-user"></i> Home Medicare
-                            <span class="right badge badge-danger notif-home-medicare-order-active"></span>
+                            <span class="badge badge-danger notif-home-medicare-order-active right"></span>
                         </a>
                     </li>
                     @if (in_array($master_vendor->category_vendor->id, config('feature.reservation.allow')))
@@ -53,7 +53,7 @@
                                 class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'reservation')) {{ 'active' }} @endif"
                             >
                                 <i class="fas fa-building"></i> Reservation
-                                <span class="right badge badge-danger notif-reservation-order-active"></span>
+                                <span class="badge badge-danger notif-reservation-order-active right"></span>
                             </a>
                         </li>
                     @endif
@@ -64,7 +64,7 @@
                                 class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'drugs_medical_tools')) {{ 'active' }} @endif"
                             >
                                 <i class="fas fa-pills"></i> Drugs & Medical Tools
-                                <span class="right badge badge-danger notif-drugs-medical-tools-order-active"></span>
+                                <span class="badge badge-danger notif-drugs-medical-tools-order-active right"></span>
                             </a>
                         </li>
                         <li class="nav-item">
@@ -73,7 +73,7 @@
                                 class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'drugs_medical_tools_clinic')) {{ 'active' }} @endif"
                             >
                                 <i class="fas fa-pills"></i> Drugs & Medical For Clinic<span
-                                    class="right badge badge-danger notif-drugs-medical-tools-clinic-order-active"
+                                    class="badge badge-danger notif-drugs-medical-tools-clinic-order-active right"
                                 ></span>
                             </a>
                         </li>
@@ -85,7 +85,7 @@
                                 class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'evacuation')) {{ 'active' }} @endif"
                             >
                                 <i class="fas fa-ambulance"></i> Evacuation
-                                <span class="right badge badge-danger notif-evacuation-order-active"></span>
+                                <span class="badge badge-danger notif-evacuation-order-active right"></span>
                             </a>
                         </li>
                     @endif
@@ -96,7 +96,7 @@
                                 class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'emergency')) {{ 'active' }} @endif"
                             >
                                 <i class="fas fa-heartbeat"></i> Emergency
-                                <span class="right badge badge-warning notif-emergency-order-active"></span>
+                                <span class="badge badge-warning notif-emergency-order-active right"></span>
                             </a>
                         </li>
                     @endif
@@ -122,7 +122,7 @@
                             class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'catering')) {{ 'active' }} @endif"
                         >
                             <i class="fas fa-utensils"></i> Catering
-                            <span class="right badge badge-danger notif-catering-order-active"></span>
+                            <span class="badge badge-danger notif-catering-order-active right"></span>
                         </a>
                     </li>
                 @endif

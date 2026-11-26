@@ -81,10 +81,9 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
 
 fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     let has_component = |text: &str| {
-        engine.component_prefixes.iter().any(|prefix| {
-            !prefix.is_empty()
-                && (text.contains(&format!("<{prefix}")) || text.contains(&format!("</{prefix}")))
-        })
+        ["<x-", "</x-", "<livewire:", "</livewire:"]
+            .iter()
+            .any(|prefix| text.contains(prefix))
     };
     if !has_blade_syntax(source) && !has_component(source) {
         return engine.format_html(source).map(FormatResult::Formatted);
@@ -310,11 +309,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             script_sources: Vec::new(),
         };
         let (masked, masked_locations) = projection.lower(parsed);
-        projection.has_supported_contexts(
-            &masked,
-            &masked_locations,
-            &engine.component_prefixes,
-        )?;
+        projection.has_supported_contexts(&masked, &masked_locations)?;
         if let Some(html) = projection.inline.separate_attribute_names(&projection.html) {
             projection.html = html;
         }
@@ -377,7 +372,6 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         &mut self,
         masked: &str,
         locations: &[(usize, Option<usize>)],
-        prefixes: &[String],
     ) -> Result<(), SkipReason> {
         let issue = |line| {
             SkipReason::new(
@@ -510,7 +504,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 }
             }
             if let NodeKind::Element(element) = &node.kind
-                && let owner = ElementKind::classify(element.name.slice(parsed.source), prefixes)
+                && let owner = ElementKind::classify(element.name.slice(parsed.source))
                 && owner.is_component()
             {
                 let ambiguous_binding = element.attributes.iter().find(|attribute| {
@@ -578,7 +572,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             || style_rules != self.style_rules
             || !self
                 .inline
-                .validate(parsed.root, parsed.source, prefixes, &embedded_bodies)
+                .validate(parsed.root, parsed.source, &embedded_bodies)
         {
             return Err(issue(None));
         }
@@ -761,7 +755,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                         }
                         match php.arguments(keyword, arguments, indent, newline) {
                             Some(formatted) => blade.push_str(&formatted),
-                            None if !php.no_syntax_check && arguments.contains(['\r', '\n']) => {
+                            None if arguments.contains(['\r', '\n']) => {
                                 return None;
                             }
                             None => blade.push_str(arguments),
@@ -1062,15 +1056,19 @@ mod ast_tests {
 
     #[test]
     fn one_parsed_template_can_be_laid_out_with_different_settings() {
-        use std::{fs, path::Path};
+        use std::fs;
 
         let source = "<main>\n@if($visible)\n<p>{{  $first+$second }}</p>\n@else\n<p>Empty</p>\n@endif\n</main>\n";
         let parsed = ParsedTemplate::parse(source, false).unwrap();
-        let config = tempfile::NamedTempFile::new().unwrap();
-        fs::write(config.path(), r#"{"useTabs":true,"printWidth":50}"#).unwrap();
-        let tabbed = Engine::load(Path::new("view.blade.php"), Some(config.path())).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join(".editorconfig"),
+            "root = true\n[*.blade.php]\nindent_style = tab\nmax_line_length = 50\n",
+        )
+        .unwrap();
+        let tabbed = Engine::load(&project.path().join("view.blade.php"), None).unwrap();
 
-        for (engine, indent) in [(&Engine::with_defaults(), "  "), (&tabbed, "\t")] {
+        for (engine, indent) in [(&Engine::with_defaults(), "    "), (&tabbed, "\t")] {
             let projection = TemplateProjection::from_parsed(&parsed, engine, false).unwrap();
             let rendered = format_projection(&projection, engine).unwrap();
             let expected = format!(

@@ -28,7 +28,6 @@ impl<'a> Projection<'a> {
         source: &str,
         html: &HtmlishFormatOptions,
         js: &JsFormatOptions,
-        component_prefixes: &[String],
         blade_values: &[(usize, AlpineBladeValue)],
     ) -> Option<Self> {
         if source.contains(MARKER) {
@@ -45,7 +44,7 @@ impl<'a> Projection<'a> {
                 continue;
             };
             let tag = element.name.slice(source);
-            let owner = ElementKind::classify(tag, component_prefixes);
+            let owner = ElementKind::classify(tag);
             for attribute in &element.attributes {
                 let name = attribute.name.slice(source);
                 let AttributeKind::Alpine(kind) = owner.attribute(name) else {

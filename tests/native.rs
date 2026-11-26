@@ -39,33 +39,10 @@ fn blade() -> Command {
 }
 
 fn blade_output(source: &str) -> Output {
-    stdin_output(blade().args(["--stdin-filepath", "view.blade.php"]), source)
-}
-
-#[test]
-fn custom_attribute_order_reuses_oxc_layout() {
-    let mut config = tempfile::NamedTempFile::new().unwrap();
-    let mut options: serde_json::Value =
-        serde_json::from_slice(&fs::read(CONFIG).unwrap()).unwrap();
-    options["sortHtmlAttributes"] = "custom".into();
-    options["customHtmlAttributesOrder"] = serde_json::json!(["id", "aria-.+", "class"]);
-    serde_json::to_writer(&mut config, &options).unwrap();
-    config.flush().unwrap();
-
-    let source = "<div title='Test' class='card' aria-label='Card' id='demo' data-ready></div>";
-    let ordered = "<div id='demo' aria-label='Card' class='card' title='Test' data-ready></div>";
-    let format_with_order = |source| {
-        successfully_formatted(stdin_output(
-            blade()
-                .arg("--config")
-                .arg(config.path())
-                .args(["--stdin-filepath", "view.blade.php"]),
-            source,
-        ))
-    };
-    let formatted = format_with_order(source);
-    assert_eq!(formatted, successfully_formatted(blade_output(ordered)));
-    assert_eq!(format_with_order(&formatted), formatted);
+    stdin_output(
+        blade().args(["--stdin-filepath", "tests/fixtures/view.blade.php"]),
+        source,
+    )
 }
 
 #[test]
@@ -149,19 +126,25 @@ fn formats_inline_leaf_directives_in_conditional_branches() {
     );
     let equivalent_html = concat!(
         "<main>\n<div>\n",
-        "<input type='checkbox' data-checked />\n",
-        "<button data-disabled------------------->Submit-your-changes---xyz</button>\n",
+        "<input type='checkbox' data-checked-------------------------- />\n",
+        "<button data-disabled------------------->Submit-your-changes---------</button>\n",
         "</div>\n</main>\n",
     );
     let expected = successfully_formatted(blade_output(equivalent_html))
         .replace("    <div>", "    @if ($enabled)")
         .replace("    </div>", "    @endif")
-        .replace("data-checked", "@checked(old('active', $user->active))")
+        .replace(
+            "data-checked--------------------------",
+            "@checked(old('active', $user->active))",
+        )
         .replace(
             "data-disabled-------------------",
             "@disabled($errors->isNotEmpty())",
         )
-        .replace("Submit-your-changes---xyz", "@lang('Submit your changes')");
+        .replace(
+            "Submit-your-changes---------",
+            "@lang('Submit your changes')",
+        );
     let formatted = successfully_formatted(blade_output(source));
     assert_eq!(formatted, expected);
     assert_eq!(successfully_formatted(blade_output(&formatted)), formatted);

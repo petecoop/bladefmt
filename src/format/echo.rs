@@ -56,7 +56,6 @@ impl Echo<'_> {
             }
             Some(formatted) => Some(format!("{open} {formatted} {close}")),
             None if code.contains(['\r', '\n']) => None,
-            None if php.no_syntax_check => Some(format!("{open} {} {close}", code.trim())),
             None => Some(format!("{open}{code}{close}")),
         }
     }

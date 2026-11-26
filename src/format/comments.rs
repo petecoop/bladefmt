@@ -72,5 +72,5 @@ pub(super) fn independent_markup(source: &str, inline: &InlineProjection<'_, '_>
             NodeKind::EndTag(_) | NodeKind::DocType(_) => false,
             _ => true,
         })
-        && inline.validate(parsed.root, parsed.source, &[], &[])
+        && inline.validate(parsed.root, parsed.source, &[])
 }

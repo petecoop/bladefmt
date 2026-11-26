@@ -8,16 +8,11 @@ pub(crate) enum ElementKind {
 }
 
 impl ElementKind {
-    pub(crate) fn classify(tag: &str, component_prefixes: &[String]) -> Self {
-        if component_prefixes
-            .iter()
-            .any(|prefix| !prefix.is_empty() && tag.starts_with(prefix))
-        {
-            if tag.starts_with("livewire:") {
-                Self::Livewire
-            } else {
-                Self::Blade
-            }
+    pub(crate) fn classify(tag: &str) -> Self {
+        if tag.starts_with("x-") {
+            Self::Blade
+        } else if tag.starts_with("livewire:") {
+            Self::Livewire
         } else if tag.contains(['.', ':']) {
             Self::Custom
         } else {
@@ -149,11 +144,9 @@ mod tests {
 
     #[test]
     fn bindings_depend_on_the_tag_owner() {
-        let prefixes = ["x-".into(), "livewire:".into(), "ui-".into()];
         for (tag, name, expected) in [
             ("input", ":value", AttributeKind::Alpine(Alpine::Binding)),
             ("x-input", ":value", AttributeKind::BladeBinding),
-            ("ui-input", ":value", AttributeKind::BladeBinding),
             ("x-input", "::value", AttributeKind::Alpine(Alpine::Binding)),
             (
                 "x-input",
@@ -178,7 +171,7 @@ mod tests {
             ("ui.input", ":value", AttributeKind::UnknownBinding),
         ] {
             assert_eq!(
-                ElementKind::classify(tag, &prefixes).attribute(name),
+                ElementKind::classify(tag).attribute(name),
                 expected,
                 "{tag} {name}",
             );

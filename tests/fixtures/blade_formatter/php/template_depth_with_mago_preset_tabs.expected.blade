@@ -1,12 +1,8 @@
 <main>
 	<section>
-		<div
-			x-load
-			wire:ignore
-			{{ new ComponentAttributeBag()
-			    ->color(ChartWidgetComponent::class, $color)
-			    ->class(['fi-wi-chart-canvas-ctn', 'fi-wi-chart-canvas-ctn-no-aspect-ratio' => filled($maxHeight)]) }}
-		></div>
+		<div x-load wire:ignore {{ new ComponentAttributeBag()
+			->color(ChartWidgetComponent::class, $color)
+			->class(['fi-wi-chart-canvas-ctn', 'fi-wi-chart-canvas-ctn-no-aspect-ratio' => filled($maxHeight)]) }}></div>
 	</section>
 	@php
 		$value = 'first

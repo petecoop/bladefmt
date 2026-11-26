@@ -329,7 +329,7 @@ fixture_cases! {
         (use_tab_for_indent_inside_inline_directive, r#"{"useTabs":true,"indentSize":1}"#),
         (use_tab_for_indent_inside_inline_directive_true_2, r#"{"useTabs":true,"indentSize":2}"#),
         (no_php_syntax_check_option, r#"{"noPhpSyntaxCheck":true}"#),
-        (no_php_syntax_check_option_with_multi_lined_inline_directive, r#"{"noPhpSyntaxCheck":true}"#),
+        (no_php_syntax_check_option_with_multi_lined_inline_directive, r#"{"expectPreserved":"Invalid multiline PHP directive arguments are preserved"}"#),
         (customs_html_attributes_order_option, r#"{"sortHtmlAttributes":"custom","customHtmlAttributesOrder":["id","aria-.+","src","class"]}"#),
         (end_of_line_option, r#"{"endOfLine":"CRLF"}"#),
         (wrapattributesminattrs_option, r#"{"wrapAttributesMinAttrs":0,"wrapAttributes":"force-expand-multiline"}"#),

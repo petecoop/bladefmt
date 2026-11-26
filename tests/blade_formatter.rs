@@ -87,71 +87,82 @@ fn check_fixture(group: &str, name: &str, options: &str) {
 
     let options: Value = serde_json::from_str(options).expect("parse upstream options");
     let preservation = options["expectPreserved"].as_str();
-    let mut config = json!({
-        "tabWidth": 4,
-        "printWidth": 120,
-        "endOfLine": "lf",
-        "sortTailwindcssClasses": false,
-    });
+    let project = tempfile::tempdir().expect("create fixture project");
+    let root = project.path();
+    let mut config = json!({});
+    let mut php = String::new();
     let mut unmapped = Vec::new();
 
     for (option, value) in options.as_object().expect("upstream options object") {
         match option.as_str() {
             "expectPreserved" => assert!(preservation.is_some(), "expected a preservation reason"),
-            "indentSize" => config["tabWidth"] = value.clone(),
-            "wrapLineLength" => config["printWidth"] = value.clone(),
-            "useTabs"
-            | "embeddedLanguageFormatting"
-            | "semi"
-            | "singleAttributePerLine"
-            | "singleQuote"
-            | "phpVersion"
-            | "noSingleQuote"
-            | "noTrailingCommaPhp"
-            | "noPhpSyntaxCheck"
+            "indentSize" | "wrapLineLength" | "useTabs" | "endOfLine" | "phpVersion" => {}
+            "embeddedLanguageFormatting" | "semi" | "singleAttributePerLine" | "singleQuote" => {
+                config[option] = value.clone();
+            }
+            "noSingleQuote" => {
+                php.push_str(&format!("single-quote = {}\n", !value.as_bool().unwrap()));
+            }
+            "noTrailingCommaPhp" => {
+                php.push_str(&format!("trailing-comma = {}\n", !value.as_bool().unwrap()));
+            }
+            "tailwindcssConfigPath" => {
+                fs::copy(
+                    Path::new(FIXTURES).join(value.as_str().unwrap()),
+                    root.join("tailwind.config.js"),
+                )
+                .unwrap();
+            }
+            "tailwindcssConfig" => {
+                fs::write(root.join("tailwind.config.json"), value.to_string()).unwrap();
+            }
+            // These upstream options use bladefmt's fixed template defaults.
+            "noPhpSyntaxCheck"
+            | "componentPrefix"
+            | "wrapAttributes"
+            | "wrapAttributesMinAttrs"
+            | "sortHtmlAttributes"
+            | "customHtmlAttributesOrder"
             | "noMultipleEmptyLines"
             | "sortTailwindcssClasses"
-            | "tailwindcssConfig"
-            | "componentPrefix"
-            | "sortHtmlAttributes"
-            | "customHtmlAttributesOrder" => {
-                config[option] = value.clone();
-            }
-            "wrapAttributes"
-                if matches!(
-                    value.as_str(),
-                    Some("force-expand-multiline" | "aligned-multiple" | "force-aligned")
-                ) =>
-            {
-                config[option] = value.clone();
-            }
-            "wrapAttributesMinAttrs"
-                if matches!(
-                    options["wrapAttributes"].as_str(),
-                    Some("force-expand-multiline" | "aligned-multiple" | "force-aligned")
-                ) =>
-            {
-                config[option] = value.clone();
-            }
-            "endOfLine" => config["endOfLine"] = json!(value.as_str().unwrap().to_lowercase()),
-            "tailwindcssConfigPath" => {
-                config[option] = json!(Path::new(FIXTURES).join(value.as_str().unwrap()));
-            }
-            // These settings select the native Oxfmt layout with no extra separators.
-            "indentInnerHtml" if value == true => {}
-            "extraLiners" if value.as_array().is_some_and(Vec::is_empty) => {}
+            | "indentInnerHtml"
+            | "extraLiners" => {}
             _ => unmapped.push(option.as_str()),
         }
     }
 
-    let project = tempfile::tempdir().expect("create fixture project");
-    let config_path = project.path().join(".oxfmtrc.json");
+    let style = if options["useTabs"] == true {
+        "tab"
+    } else {
+        "space"
+    };
+    let width = options["indentSize"].as_u64().unwrap_or(4);
+    let line_width = options["wrapLineLength"].as_u64().unwrap_or(120);
+    let ending = options["endOfLine"].as_str().unwrap_or("lf").to_lowercase();
+    fs::write(root.join(".editorconfig"), format!(
+        "root = true\n[*.blade.php]\nindent_style = {style}\nindent_size = {width}\nmax_line_length = {line_width}\nend_of_line = {ending}\n"
+    )).unwrap();
+    let config_path = root.join(".oxfmtrc.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).expect("write test config");
     let mago_path = directory.join(format!("{name}.mago.toml"));
-    match fs::copy(&mago_path, project.path().join("mago.toml")) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!("could not copy {}: {error}", mago_path.display()),
+    let preset = match fs::read_to_string(&mago_path) {
+        Ok(preset) => preset,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("could not read {}: {error}", mago_path.display()),
+    };
+    let mut mago = String::new();
+    if let Some(version) = options["phpVersion"].as_str() {
+        mago.push_str(&format!("php-version = {version:?}\n"));
+    }
+    mago.push_str(&preset);
+    if !php.is_empty() {
+        if preset.is_empty() {
+            mago.push_str("[formatter]\n");
+        }
+        mago.push_str(&php);
+    }
+    if !mago.is_empty() {
+        fs::write(root.join("mago.toml"), mago).unwrap();
     }
 
     let actual = format_fixture(&input_path, &config_path);

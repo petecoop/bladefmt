@@ -41,7 +41,7 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
             continue;
         };
         let tag = element.name.slice(source);
-        let owner = ElementKind::classify(tag, &engine.component_prefixes);
+        let owner = ElementKind::classify(tag);
         let dotted_fallback = element.self_closing && tag.contains('.');
         if !owner.is_component() && !dotted_fallback {
             continue;
@@ -143,10 +143,7 @@ impl<'a> QuotedBindings<'a> {
             let Some((_, tag)) = head.rsplit_once('<') else {
                 continue;
             };
-            let owner = ElementKind::classify(
-                tag.split_ascii_whitespace().next().unwrap_or(""),
-                &engine.component_prefixes,
-            );
+            let owner = ElementKind::classify(tag.split_ascii_whitespace().next().unwrap_or(""));
             if !owner.is_component()
                 || tag.contains('>')
                 || owner.attribute(name.as_str()) != AttributeKind::BladeBinding
@@ -204,8 +201,7 @@ impl<'a> QuotedBindings<'a> {
             let NodeKind::Element(element) = &node.kind else {
                 continue;
             };
-            let owner =
-                ElementKind::classify(element.name.slice(&masked), &engine.component_prefixes);
+            let owner = ElementKind::classify(element.name.slice(&masked));
             if owner.is_component() {
                 found += element
                     .attributes
@@ -273,10 +269,7 @@ pub(super) struct SlotTags<'a> {
 }
 
 impl<'a> SlotTags<'a> {
-    pub fn project(source: &'a str, prefixes: &[String]) -> Option<Self> {
-        if !ElementKind::classify("x-slot", prefixes).is_component() {
-            return None;
-        }
+    pub fn project(source: &'a str) -> Option<Self> {
         static SLOTS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)<(/?)(x-slot(?::[a-z0-9_.-]+)?)[\s/>]").unwrap());
         let mut projected = String::with_capacity(source.len());

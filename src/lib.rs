@@ -2,10 +2,9 @@
 
 mod alpine;
 mod ast;
+mod editorconfig;
 mod engine;
 mod format;
-mod html_attributes;
-mod html_spacing;
 mod php;
 mod tailwind;
 

@@ -1,0 +1,4 @@
+root = true
+
+[*.blade.php]
+max_line_length = 64

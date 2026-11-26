@@ -36,8 +36,7 @@ impl Kind {
             Self::RawMarkup => {
                 raw_markup::Projection::from_source(source).map(Projection::RawMarkup)
             }
-            Self::SlotTags => component::SlotTags::project(source, &engine.component_prefixes)
-                .map(Projection::SlotTags),
+            Self::SlotTags => component::SlotTags::project(source).map(Projection::SlotTags),
             Self::PairedTags => paired_tags::project(source).map(Projection::PairedTags),
             Self::RestartedTags => paired_tags::restart(source).map(Projection::PairedTags),
             Self::QuotedBindings => {

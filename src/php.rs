@@ -9,14 +9,11 @@ use mago_formatter::{
 use mago_php_version::PHPVersion;
 use mago_syntax::{lexer::Lexer, settings::LexerSettings, token::TokenKind};
 use mago_syntax_core::input::Input;
-use oxc_formatter_core::{CoreFormatOptions, IndentStyle};
 
 #[derive(Clone)]
 pub struct PhpFormatter {
     pub version: PHPVersion,
     pub settings: FormatSettings,
-    pub template_layout: CoreFormatOptions,
-    pub no_syntax_check: bool,
 }
 
 impl PhpFormatter {
@@ -106,25 +103,17 @@ impl PhpFormatter {
     }
 
     pub fn depth(&self, indent: &str) -> usize {
-        if self.template_layout.indent_style == IndentStyle::Tab {
+        if self.settings.use_tabs {
             indent.len()
         } else {
             indent
                 .len()
-                .checked_div(self.template_layout.indent_width.value().into())
+                .checked_div(self.settings.tab_width)
                 .unwrap_or(0)
         }
     }
 
-    fn indent(&self, depth: usize) -> String {
-        if self.template_layout.indent_style == IndentStyle::Tab {
-            "\t".repeat(depth)
-        } else {
-            " ".repeat(depth * usize::from(self.template_layout.indent_width.value()))
-        }
-    }
-
-    fn php_indent(&self, depth: usize) -> String {
+    pub(crate) fn indent(&self, depth: usize) -> String {
         if self.settings.use_tabs {
             "\t".repeat(depth)
         } else {
@@ -172,40 +161,7 @@ impl PhpFormatter {
         if lines[..depth].iter().any(|line| line.trim() != "{") {
             return None;
         }
-        let body = lines[depth..].join(newline);
-        let php_indent = self.php_indent(depth);
-        let template_indent = self.indent(depth);
-        if php_indent == template_indent {
-            return Some(body);
-        }
-        // The wrapper depth belongs to the template. Keep Mago's indentation
-        // within the PHP fragment, but rebase code lines onto the HTML depth.
-        // Only touch lexer whitespace: multiline string contents stay literal.
-        let mut tokens = lexer(&body);
-        let mut whitespace = Vec::new();
-        while let Some(token) = tokens.advance() {
-            let token = token.ok()?;
-            if token.kind == TokenKind::Whitespace {
-                let start = token.start.offset as usize;
-                whitespace.push(start..start + token.value.len());
-            }
-        }
-        let mut offset = 0;
-        let mut rebased = String::with_capacity(body.len());
-        for line in body.split_inclusive(newline) {
-            if line.starts_with(&php_indent)
-                && whitespace
-                    .iter()
-                    .any(|span| span.start <= offset && offset + php_indent.len() <= span.end)
-            {
-                rebased.push_str(&template_indent);
-                rebased.push_str(&line[php_indent.len()..]);
-            } else {
-                rebased.push_str(line);
-            }
-            offset += line.len();
-        }
-        Some(rebased)
+        Some(lines[depth..].join(newline))
     }
 
     fn format(&self, source: &str) -> Option<String> {

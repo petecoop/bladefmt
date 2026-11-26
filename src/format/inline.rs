@@ -103,13 +103,7 @@ fn conservative_indent(root: &Root<'_>, mut parent: Option<NodeId>, engine: &Eng
         }
         parent = root[id].parent;
     }
-    let layout = engine.php.template_layout;
-    match layout.indent_style {
-        oxc_formatter_core::IndentStyle::Tab => "\t".repeat(depth),
-        oxc_formatter_core::IndentStyle::Space => {
-            " ".repeat(depth * usize::from(layout.indent_width.value()))
-        }
-    }
+    engine.php.indent(depth)
 }
 
 #[derive(Clone, Copy)]
@@ -222,7 +216,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     /// printer. The old restoration path still handles mixed or multiline values.
     pub fn ast_layout(&self, source: &str, engine: &Engine) -> Option<Layout> {
         if self.is_empty()
-            || !engine.supports_ast_layout()
             || ["prettier-ignore", "oxfmt-ignore"]
                 .iter()
                 .any(|marker| source.contains(marker))
@@ -242,10 +235,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     {
                         continue;
                     }
-                    let owner = ElementKind::classify(
-                        element.name.slice(source),
-                        &engine.component_prefixes,
-                    );
+                    let owner = ElementKind::classify(element.name.slice(source));
                     let indent = conservative_indent(&root, node.parent, engine);
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
@@ -387,7 +377,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         &self,
         root: &Root<'_>,
         source: &str,
-        prefixes: &[String],
         embedded_bodies: &[(NodeId, String)],
     ) -> bool {
         let mut found = vec![false; self.fragments.len()];
@@ -443,7 +432,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     }
                     let parent = node.parent.unwrap();
                     let markup_context = normal_markup_context(root, parent, true);
-                    let owner = ElementKind::classify(element.name.slice(source), prefixes);
+                    let owner = ElementKind::classify(element.name.slice(source));
                     let mut blocks = Directives::default();
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
@@ -755,7 +744,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     } else if let Some(formatted) = php.arguments(name, arguments, indent, newline)
                     {
                         formatted
-                    } else if !php.no_syntax_check && arguments.contains(['\r', '\n']) {
+                    } else if arguments.contains(['\r', '\n']) {
                         return None;
                     } else {
                         arguments.to_owned()

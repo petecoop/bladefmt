@@ -1,7 +1,4 @@
 {
-  "printWidth": 64,
-  "tabWidth": 4,
-  "singleAttributePerLine": true,
   "singleQuote": true,
   "semi": false
 }

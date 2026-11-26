@@ -31,7 +31,7 @@ fn format_stdin(root: &Path, path: &str, source: &str, args: &[&str]) -> String 
 }
 
 #[test]
-fn discovers_oxfmt_jsonc_and_applies_matching_overrides_in_file_mode() {
+fn editorconfig_owns_template_layout_and_oxfmt_overrides_style_embedded_code() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let input = r#"<main id='demo' data-theme='dark'>
@@ -43,17 +43,28 @@ fn discovers_oxfmt_jsonc_and_applies_matching_overrides_in_file_mode() {
         fs::write(root.join(name), input).unwrap();
     }
     fs::write(
+        root.join(".editorconfig"),
+        "root = true\n[*.php]\nindent_size = 8\n[views/*.blade.php]\nindent_size = 2\n[views/skip.blade.php]\nindent_size = unset\n",
+    )
+    .unwrap();
+    fs::write(
         root.join(".oxfmtrc.jsonc"),
         r#"{
           // Project settings apply to embedded JavaScript and CSS.
-          "tabWidth": 4,
+          "tabWidth": 12,
+          "useTabs": true,
+          "printWidth": 8,
+          "endOfLine": "crlf",
+          "insertFinalNewline": false,
+          "wrapAttributes": "force-expand-multiline",
+          "sortHtmlAttributes": "alphabetical",
           "singleQuote": true,
           "semi": false,
           "overrides": [
             {
               "files": ["views/*.blade.php"],
               "excludeFiles": ["views/skip.blade.php"],
-              "options": { "singleAttributePerLine": true, "tabWidth": 2 },
+              "options": { "singleAttributePerLine": true, "singleQuote": false },
             },
           ],
         }"#,
@@ -64,16 +75,13 @@ fn discovers_oxfmt_jsonc_and_applies_matching_overrides_in_file_mode() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         fs::read_to_string(root.join("views/show.blade.php")).unwrap(),
-        r#"<main
-  id="demo"
-  data-theme="dark"
->
+        r#"<main id="demo" data-theme="dark">
   <script>
-    const message = 'hello'
+    const message = "hello"
   </script>
   <style>
     .demo {
-      font-family: 'example';
+      font-family: "example";
     }
   </style>
 </main>
@@ -115,15 +123,15 @@ if(true){ echo 'hello'; }
     assert_eq!(
         format_stdin(root, path, input, &[]),
         r#"<main>
-  <p>{{ new Widget }} {{ render('hello', true) }}</p>
-  @foreach ([true, false] as $enabled)
-    <p>{{ $enabled }}</p>
-  @endforeach
-  @php
-    if (true) {
-      echo 'hello';
-    }
-  @endphp
+    <p>{{ new Widget }} {{ render('hello', true) }}</p>
+    @foreach ([true, false] as $enabled)
+        <p>{{ $enabled }}</p>
+    @endforeach
+    @php
+        if (true) {
+            echo 'hello';
+        }
+    @endphp
 </main>
 "#
     );
@@ -140,6 +148,9 @@ uppercase-literal-keyword = true
 control-brace-style = "always-next-line"
 inline-empty-control-braces = false
 tab-width = 3
+use-tabs = true
+print-width = 8
+end-of-line = "crlf"
 "#,
     )
     .unwrap();
@@ -148,16 +159,16 @@ tab-width = 3
     assert_eq!(
         formatted,
         r#"<main>
-  <p>{{ new Widget() }} {{ render("hello", TRUE) }}</p>
-  @foreach ([TRUE, FALSE] as $enabled)
-    <p>{{ $enabled }}</p>
-  @endforeach
-  @php
-    if (TRUE)
-    {
-       echo "hello";
-    }
-  @endphp
+    <p>{{ new Widget() }} {{ render("hello", TRUE) }}</p>
+    @foreach ([TRUE, FALSE] as $enabled)
+        <p>{{ $enabled }}</p>
+    @endforeach
+    @php
+        if (TRUE)
+        {
+            echo "hello";
+        }
+    @endphp
 </main>
 "#
     );
@@ -165,7 +176,58 @@ tab-width = 3
 }
 
 #[test]
-fn explicit_config_selects_oxfmt_settings_and_can_override_mago_php_options() {
+fn nested_editorconfig_merges_rules_and_stops_at_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::create_dir_all(root.join("project/views")).unwrap();
+    for (path, config) in [
+        (".editorconfig", "[*]\ninsert_final_newline = false\n"),
+        (
+            "project/.editorconfig",
+            "root = true\n[*.blade.php]\nindent_size = 3\nend_of_line = crlf\n",
+        ),
+        (
+            "project/views/.editorconfig",
+            "[tabbed.blade.php]\nindent_style = tab\nindent_size = tab\ntab_width = 6\n",
+        ),
+    ] {
+        fs::write(root.join(path), config).unwrap();
+    }
+    fs::write(
+        root.join("project/mago.toml"),
+        "[formatter]\npreset = \"laravel-pint\"\n",
+    )
+    .unwrap();
+
+    let input = "<main>\n@php\nif($ready){ log_it(); }\n@endphp\n<script>if(ready){ logIt(); }</script>\n</main>";
+    for (path, indent) in [
+        ("project/views/tabbed.blade.php", "\t"),
+        ("project/views/spaced.blade.php", "   "),
+    ] {
+        let expected = [
+            "<main>".to_owned(),
+            format!("{indent}@php"),
+            format!("{indent}{indent}if ($ready) {{"),
+            format!("{indent}{indent}{indent}log_it();"),
+            format!("{indent}{indent}}}"),
+            format!("{indent}@endphp"),
+            format!("{indent}<script>"),
+            format!("{indent}{indent}if (ready) {{"),
+            format!("{indent}{indent}{indent}logIt();"),
+            format!("{indent}{indent}}}"),
+            format!("{indent}</script>"),
+            "</main>".to_owned(),
+            String::new(),
+        ]
+        .join("\r\n");
+        let formatted = format_stdin(root, path, input, &[]);
+        assert_eq!(formatted, expected);
+        assert_eq!(format_stdin(root, path, &formatted, &[]), formatted);
+    }
+}
+
+#[test]
+fn explicit_oxfmt_config_only_changes_embedded_oxc_options() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     fs::write(
@@ -178,26 +240,30 @@ fn explicit_config_selects_oxfmt_settings_and_can_override_mago_php_options() {
         "[formatter]\npreset = \"drupal\"\nsingle-quote = false\n",
     )
     .unwrap();
-    fs::write(root.join("explicit.json"), r#"{"noSingleQuote":false}"#).unwrap();
+    fs::write(
+        root.join("explicit.json"),
+        r#"{"noSingleQuote":false,"phpVersion":"8.2","tabWidth":8}"#,
+    )
+    .unwrap();
     let input = r#"<script>const message="hello";</script>
 <p>{{ render('hello',true) }}</p>"#;
     let path = "view.blade.php";
 
     assert_eq!(
         format_stdin(root, path, input, &[]),
-        "<script>\n  const message = 'hello'\n</script>\n<p>{{ render(\"hello\", TRUE) }}</p>\n"
+        "<script>\n    const message = 'hello'\n</script>\n<p>{{ render(\"hello\", TRUE) }}</p>\n"
     );
     let args = ["--config", "explicit.json"];
     let formatted = format_stdin(root, path, input, &args);
     assert_eq!(
         formatted,
-        "<script>\n  const message = \"hello\";\n</script>\n<p>{{ render('hello', TRUE) }}</p>\n"
+        "<script>\n    const message = \"hello\";\n</script>\n<p>{{ render(\"hello\", TRUE) }}</p>\n"
     );
     assert_eq!(format_stdin(root, path, &formatted, &args), formatted);
 }
 
 #[test]
-fn sorts_tailwind_classes_by_default_and_honors_the_config_opt_out() {
+fn tailwind_class_sorting_uses_the_template_default() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let path = "view.blade.php";
@@ -217,7 +283,7 @@ fn sorts_tailwind_classes_by_default_and_honors_the_config_opt_out() {
         r#"{"sortTailwindcssClasses":false}"#,
     )
     .unwrap();
-    assert_eq!(format_stdin(root, path, input, &[]), input);
+    assert_eq!(format_stdin(root, path, input, &[]), sorted);
 }
 
 #[test]

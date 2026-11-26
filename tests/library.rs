@@ -33,8 +33,8 @@ fn reports_skipped_templates_and_preserves_the_original_text() {
 fn project_settings_match_the_cli_for_an_unsaved_buffer() {
     let project = tempfile::tempdir().unwrap();
     fs::write(
-        project.path().join(".oxfmtrc.json"),
-        r#"{"tabWidth": 6, "insertFinalNewline": false}"#,
+        project.path().join(".editorconfig"),
+        "root = true\n[*.blade.php]\nindent_size = 6\ninsert_final_newline = false\n",
     )
     .unwrap();
     let path = project.path().join("view.blade.php");
