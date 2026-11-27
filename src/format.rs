@@ -603,6 +603,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
     }
 
     fn restore(&self, html: &str, engine: &Engine, rendered: &[usize]) -> Option<String> {
+        self.inline.check_script_escapes(html)?;
         let php = &engine.php;
         let newline = if html.contains("\r\n") {
             "\r\n"

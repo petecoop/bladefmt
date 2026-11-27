@@ -230,7 +230,9 @@ impl<'a> ParsedTemplate<'a> {
                 unprocessed = remainder;
                 (BoundaryKind::Literal, BoundaryText::Echo(echo))
             } else if !tag.inside
-                && ((content.starts_with("@@") && escaped_directive(content))
+                && ((tag.raw_text != Some("script")
+                    && content.starts_with("@@")
+                    && escaped_directive(content))
                     || opaque_inline_directive(content))
             {
                 unprocessed = next_line;
@@ -254,6 +256,7 @@ impl<'a> ParsedTemplate<'a> {
             } else if !tag.inside
                 && content.starts_with('@')
                 && !content.starts_with("@@")
+                && !(tag.in_style_body() && starts_css_at_rule(content))
                 && verbatim_end(unprocessed.trim_start_matches([' ', '\t'])).is_none()
                 && (!starts_inline_directive(content) || leading_directive(content).is_some())
             {
@@ -793,7 +796,7 @@ pub(super) fn markup_end(source: &str) -> Option<usize> {
     Some(source.len())
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct OpenTag {
     pub(super) inside: bool,
     quote: Option<char>,
@@ -802,6 +805,14 @@ pub(super) struct OpenTag {
 }
 
 impl OpenTag {
+    pub(super) fn in_script_body(self) -> bool {
+        !self.inside && self.raw_text == Some("script")
+    }
+
+    pub(super) fn in_style_body(self) -> bool {
+        !self.inside && self.raw_text == Some("style")
+    }
+
     // This cursor only selects candidates. The HTML tree checks the actual
     // attribute spans and rejects a chain that crosses an element or value.
     pub(super) fn consume(&mut self, mut text: &str) {
@@ -966,7 +977,6 @@ fn style_rules(line: &str) -> Option<Vec<(usize, &str)>> {
     let mut rules = Vec::new();
     let mut copied = 0;
     for (offset, _) in line.match_indices('@') {
-        let before = &line[copied..offset];
         let rule = &line[offset + 1..];
         if !rule
             .as_bytes()
@@ -975,42 +985,69 @@ fn style_rules(line: &str) -> Option<Vec<(usize, &str)>> {
         {
             continue;
         }
-        let name_len = rule
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphabetic() || *byte == b'-')
-            .count();
-        let name = rule[..name_len].to_ascii_lowercase();
-        if has_blade_syntax(before)
-            || !matches!(
-                name.as_str(),
-                "charset"
-                    | "container"
-                    | "counter-style"
-                    | "font-face"
-                    | "font-feature-values"
-                    | "font-palette-values"
-                    | "import"
-                    | "keyframes"
-                    | "-webkit-keyframes"
-                    | "layer"
-                    | "media"
-                    | "namespace"
-                    | "page"
-                    | "property"
-                    | "scope"
-                    | "starting-style"
-                    | "supports"
-                    | "view-transition"
-            )
-            || rule[name_len..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
-        {
-            return None;
-        }
+        let name_len =
+            css_at_rule_name_len(rule).filter(|_| !has_blade_syntax(&line[copied..offset]))?;
         rules.push((offset, &rule[..name_len]));
         copied = offset + name_len + 1;
     }
     let remaining = &line[copied..];
     (!rules.is_empty() && !has_blade_syntax(remaining)).then_some(rules)
+}
+
+fn css_at_rule_name_len(rule: &str) -> Option<usize> {
+    let name_len = rule
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphabetic() || *byte == b'-')
+        .count();
+    let is_css_at_rule = matches!(
+        rule[..name_len].to_ascii_lowercase().as_str(),
+        "charset"
+            | "container"
+            | "counter-style"
+            | "font-face"
+            | "font-feature-values"
+            | "font-palette-values"
+            | "import"
+            | "keyframes"
+            | "-webkit-keyframes"
+            | "layer"
+            | "media"
+            | "namespace"
+            | "page"
+            | "property"
+            | "scope"
+            | "starting-style"
+            | "supports"
+            | "view-transition"
+    );
+    (is_css_at_rule && !rule[name_len..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        .then_some(name_len)
+}
+
+pub(super) fn starts_css_at_rule(source: &str) -> bool {
+    source
+        .strip_prefix('@')
+        .is_some_and(|rule| css_at_rule_name_len(rule).is_some())
+}
+
+pub(super) fn directive_at_in_context(source: &str, index: usize, tag: OpenTag) -> bool {
+    if starts_css_at_rule(&source[index..]) {
+        let mut context = tag;
+        context.consume(&source[..index]);
+        if context.in_style_body() {
+            return false;
+        }
+    }
+    directive_at_in_tag(source, index, tag.inside)
+}
+
+pub(super) fn has_blade_syntax_in_context(source: &str, tag: OpenTag) -> bool {
+    source.contains("{{")
+        || source.contains("{!!")
+        || source.contains("<?")
+        || source
+            .match_indices('@')
+            .any(|(index, _)| directive_at_in_context(source, index, tag))
 }
 
 pub(crate) fn mask_blade(source: &str) -> Option<std::borrow::Cow<'_, str>> {

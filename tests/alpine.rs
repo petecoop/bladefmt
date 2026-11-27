@@ -77,7 +77,7 @@ fn event_statements_share_html_handler_layout() {
 
 #[test]
 fn alpine_layout_in_blade_matches_html_at_the_same_depth() {
-    let code = r#"<div x-bind:class="{ 'text-gray-500': !enabled, 'bg-red-500': hasFailed, 'font-bold': isSelected }" x-init="start();setup()"></div>"#;
+    let code = r#"<div x-bind:class="{ 'text-gray-500': !enabled, 'bg-red-500': hasFailed, 'font-bold': isSelected }" x-init="start();setup()" x-modelable="state[ index ]" x-intersect:enter.once="load();track()"></div>"#;
     let blade = stable(&format!("<main>\n@if($ready)\n{code}\n@endif\n</main>"));
     let html = stable(&format!("<main><section>{code}</section></main>"));
     assert_eq!(

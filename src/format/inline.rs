@@ -1,10 +1,11 @@
 use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectProperty, StringLiteral};
+use oxc_ast::ast::{Expression, ObjectProperty, StringLiteral, TemplateElement};
 use oxc_ast_visit::{Visit, walk};
 use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
+use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_htmlish_parser::{
     Dialect, Parser as HtmlParser,
     ast::{Element, Namespace, NodeId, NodeKind, Quote, Root},
@@ -32,6 +33,7 @@ pub(super) struct InlineProjection<'parsed, 'a> {
     arguments_on_one_line: Vec<bool>,
     strings: Vec<Preserved>,
     attributes: Vec<Preserved>,
+    script_escapes: Option<ScriptEscapes>,
 }
 
 pub(super) struct ValidatedFragments {
@@ -75,6 +77,11 @@ struct Preserved {
     marker: String,
     source: String,
     fragments: Vec<usize>,
+}
+
+struct ScriptEscapes {
+    fragments: Vec<usize>,
+    count: usize,
 }
 
 enum AttributePart<'a> {
@@ -252,7 +259,9 @@ enum Site {
     QuotedComponentBinding,
     ScriptExpression,
     ScriptString,
+    ScriptTemplate,
     ScriptComment,
+    JsonString,
 }
 
 impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
@@ -270,6 +279,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             arguments_on_one_line: vec![false; fragments.len()],
             strings: Vec::new(),
             attributes: Vec::new(),
+            script_escapes: None,
         }
     }
 
@@ -564,6 +574,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         let text = projected.map_or(text, |(_, projected)| projected);
                         self.validate_script(text, script_type, &mut checks)
                     } else if let NodeKind::Element(element) = &root[parent].kind
+                        && element.key == "script"
+                        && let Some(variant) = script_json_variant(element, source)
+                    {
+                        self.validate_json(text, variant, &mut checks)
+                    } else if let NodeKind::Element(element) = &root[parent].kind
                         && element.key == "title"
                     {
                         self.record_fragments(text, Site::TitleText, &mut checks, || {
@@ -699,20 +714,66 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let mut protected = String::new();
         let mut copied = 0;
         for (start, end) in spans {
-            protected.push_str(&html[copied..start]);
             let mut marker = format!("{PREFIX}{}__", self.strings.len());
             marker.extend(std::iter::repeat_n(
                 '_',
                 (end - start).saturating_sub(marker.len() + 2),
             ));
+            let literal = self.preserve(&html[start..end], marker)?;
+            if literal
+                .fragments
+                .iter()
+                .all(|&index| matches!(self.fragments[index], Fragment::ScriptEscape(_)))
+            {
+                continue;
+            }
+            protected.push_str(&html[copied..start]);
             protected.push('\'');
-            protected.push_str(&marker);
+            protected.push_str(&literal.marker);
             protected.push('\'');
-            self.strings.push(self.preserve(&html[start..end], marker)?);
+            self.strings.push(literal);
             copied = end;
         }
         protected.push_str(&html[copied..]);
-        Some(protected)
+        self.expose_script_escapes(protected)
+    }
+
+    fn expose_script_escapes(&mut self, html: String) -> Option<String> {
+        if !self
+            .fragments
+            .iter()
+            .any(|fragment| matches!(fragment, Fragment::ScriptEscape(_)))
+        {
+            return Some(html);
+        }
+        let mut projected = String::with_capacity(html.len());
+        let mut remaining = html.as_str();
+        let mut fragments = Vec::new();
+        while let Some((before, marker)) = remaining.split_once(MARKER) {
+            let (index, rest) = fragment_index(marker)?;
+            projected.push_str(before);
+            if let Fragment::ScriptEscape(original) = self.fragments.get(index)? {
+                projected.push_str(original);
+                fragments.push(index);
+            } else {
+                projected.push_str(MARKER);
+                projected.push_str(&marker[..marker.len() - rest.len()]);
+            }
+            remaining = rest;
+        }
+        projected.push_str(remaining);
+        self.script_escapes = Some(ScriptEscapes {
+            count: projected.matches("@@").count(),
+            fragments,
+        });
+        Some(projected)
+    }
+
+    pub fn check_script_escapes(&self, html: &str) -> Option<()> {
+        self.script_escapes
+            .as_ref()
+            .is_none_or(|escapes| html.matches("@@").count() == escapes.count)
+            .then_some(())
     }
 
     fn preserve(&self, mut text: &str, marker: String) -> Option<Preserved> {
@@ -751,6 +812,9 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         rendered: &[usize],
     ) -> Option<String> {
         let mut consumed = rendered.to_vec();
+        if let Some(escapes) = &self.script_escapes {
+            consumed.extend_from_slice(&escapes.fragments);
+        }
         let mut preserved = Vec::new();
         for item in self.strings.iter().chain(&self.attributes) {
             let count = html.matches(&item.marker).count();
@@ -899,6 +963,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 | Fragment::ScriptPhp(value)
                 | Fragment::Verbatim(value)
                 | Fragment::Escaped(value)
+                | Fragment::ScriptEscape(value)
                 | Fragment::Comment(value) => blade.push_str(value),
                 Fragment::Directive(directive) => {
                     let name = &directive.keyword;
@@ -956,8 +1021,45 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 let text = comment.span.source_text(source);
                 text.contains(MARKER).then_some((text, Site::ScriptComment))
             }));
-        // There must be one full identifier expression for each marker,
-        // including markers the JS parser sees as string or comment content.
+        self.validate_script_markers(source, visitor, checks)
+    }
+
+    fn validate_json(
+        &self,
+        source: &str,
+        variant: JsonVariant,
+        checks: &mut FragmentChecks,
+    ) -> bool {
+        let allocator = Allocator::default();
+        let options = JsonFormatOptions {
+            variant,
+            ..JsonFormatOptions::default()
+        };
+        let Ok(parsed) = oxc_formatter_json::parse_for_format(&allocator, source, options) else {
+            return false;
+        };
+        let Some(expression) = parsed.expression else {
+            return false;
+        };
+        let mut visitor = ScriptExpressions::default();
+        visitor.visit_expression(expression);
+        visitor.markers.retain_mut(|(_, site)| {
+            if matches!(site, Site::ScriptString) {
+                *site = Site::JsonString;
+                true
+            } else {
+                false
+            }
+        });
+        self.validate_script_markers(source, visitor, checks)
+    }
+
+    fn validate_script_markers(
+        &self,
+        source: &str,
+        visitor: ScriptExpressions<'_>,
+        checks: &mut FragmentChecks,
+    ) -> bool {
         visitor
             .markers
             .iter()
@@ -992,6 +1094,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             for statement in statements {
                 match statement {
                     Statement::AtRule(rule) => {
+                        let prelude_end = rule
+                            .block
+                            .as_ref()
+                            .map_or(rule.span.end, |block| block.span.start);
+                        let prelude = &source[rule.name.span.end as usize..prelude_end as usize];
+                        count += prelude.matches(MARKER).count();
+                        if !self.record_fragments(prelude, Site::StyleValue, checks, || true) {
+                            return false;
+                        }
                         if let Some(block) = &rule.block {
                             pending.push(&block.statements);
                         }
@@ -1068,6 +1179,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         && rest.len() == self.padding[index]
                 }
                 (Fragment::Echo(echo), Site::ScriptString) => !echo.kind.is_client(),
+                (
+                    Fragment::ScriptEscape(_),
+                    Site::ScriptString | Site::ScriptTemplate | Site::JsonString,
+                ) => true,
                 (Fragment::Echo(echo), Site::TitleText | Site::StyleValue) => {
                     !echo.kind.is_client()
                 }
@@ -1188,6 +1303,42 @@ impl<'a> Visit<'a> for ScriptExpressions<'a> {
             self.markers.push((value, Site::ScriptString));
         }
     }
+
+    fn visit_template_element(&mut self, element: &TemplateElement<'a>) {
+        let raw = element.value.raw.as_str();
+        if raw.contains(MARKER) {
+            self.markers.push((raw, Site::ScriptTemplate));
+        }
+    }
+}
+
+fn script_attribute<'a>(element: &Element<'_>, source: &'a str, name: &str) -> Option<&'a str> {
+    element.attributes.iter().find_map(|attribute| {
+        attribute
+            .name
+            .slice(source)
+            .eq_ignore_ascii_case(name)
+            .then_some(attribute.value?)
+            .map(|value| value.span.slice(source))
+    })
+}
+
+fn script_json_variant(element: &Element<'_>, source: &str) -> Option<JsonVariant> {
+    if script_attribute(element, source, "src").is_some() {
+        return None;
+    }
+    Some(match script_attribute(element, source, "lang") {
+        Some("json") => JsonVariant::Json,
+        Some("jsonc") => JsonVariant::Jsonc,
+        Some("json5") => JsonVariant::Json5,
+        None if script_attribute(element, source, "type").is_some_and(|kind| {
+            kind.ends_with("json") || kind.ends_with("importmap") || kind == "speculationrules"
+        }) =>
+        {
+            JsonVariant::Json
+        }
+        _ => return None,
+    })
 }
 
 pub(super) fn script_type(
@@ -1195,16 +1346,7 @@ pub(super) fn script_type(
     source: &str,
     allow_src: bool,
 ) -> Option<SourceType> {
-    let attribute = |name: &str| {
-        element.attributes.iter().find_map(|attribute| {
-            attribute
-                .name
-                .slice(source)
-                .eq_ignore_ascii_case(name)
-                .then_some(attribute.value?)
-                .map(|value| value.span.slice(source))
-        })
-    };
+    let attribute = |name| script_attribute(element, source, name);
     if !allow_src && attribute("src").is_some() {
         return None;
     }

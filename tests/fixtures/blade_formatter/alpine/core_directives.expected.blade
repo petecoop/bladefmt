@@ -1,0 +1,45 @@
+<main>
+    @if ($enabled)
+        <div
+            x-data="{ open: false, items: [], index: 0 }"
+            x-init="
+                prepare();
+                start();
+            "
+            x-effect="
+                refresh();
+                log(open);
+            "
+            x-id="['panel', 'title']"
+            x-cloak
+        >
+            <button
+                x-on:click.prevent="open = !open"
+                @keydown.escape="open = false"
+                x-bind:aria-expanded="open && ready"
+                :id="$id('title')"
+            >
+                Toggle
+            </button>
+            <input x-model.debounce.250ms="items[index]" x-modelable="state[index]" />
+            <span
+                x-show.important="open && ready"
+                x-text="items[index] + suffix"
+                x-ref="menu[ index ]"
+            ></span>
+            <div
+                x-html="open ? content : fallback"
+                x-transition.opacity
+                x-transition:enter-start="opacity-0  scale-95"
+            ></div>
+            <template x-if="open && ready">
+                <template x-for="(item, index) in items.filter((item) => item.visible)">
+                    <span x-text="item.label"></span>
+                </template>
+            </template>
+            <template x-teleport.prepend=".modal > .slot">
+                <div x-ignore>External content</div>
+            </template>
+        </div>
+    @endif
+</main>

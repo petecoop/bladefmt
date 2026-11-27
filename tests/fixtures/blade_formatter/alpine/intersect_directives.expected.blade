@@ -1,0 +1,15 @@
+<section>
+    <div
+        x-intersect="visible = true"
+        x-intersect:enter.once="
+            load();
+            track();
+        "
+        x-intersect:leave="visible = false"
+    ></div>
+    <div
+        x-modelable="items[ ]"
+        x-intersect:enter="load({{ $item }})"
+        x-intersect-report="visible=true"
+    ></div>
+</section>

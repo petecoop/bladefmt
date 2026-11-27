@@ -1,0 +1,31 @@
+<div>
+    <style>
+        @media (min-width: {{ $breakpoint }}px) {
+            .panel {
+                display: grid;
+            }
+        }
+        @media screen and (min-width: {{ $min }}px) and (max-width: {!! $max !!}px) {
+            .panel {
+                width: {{ $width }}px;
+            }
+        }
+        @supports (display: {{ $display }}) {
+            .panel {
+                gap: 1rem;
+            }
+        }
+        @container {{ $container }} (min-width: 400px) {
+            .panel {
+                padding: 0;
+            }
+        }
+        @if ($dark)
+            @media (prefers-color-scheme: {{ $scheme }}) {
+                .panel {
+                    color: black;
+                }
+            }
+        @endif
+    </style>
+</div>

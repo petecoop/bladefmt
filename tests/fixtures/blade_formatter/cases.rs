@@ -2,6 +2,8 @@
 // with bladefmt-specific expectations and additional bladefmt regressions.
 fixture_cases! {
     alpine {
+        (core_directives, r#"{"wrapLineLength":88}"#),
+        (intersect_directives, r#"{"wrapLineLength":88}"#),
         (factory_call_blade_values, r#"{"indentSize":2,"wrapLineLength":60}"#),
         (factory_call_blade_values_tabs, r#"{"indentSize":2,"wrapLineLength":60,"useTabs":true}"#),
         (ambiguous_factory_call_blade_values),
@@ -388,6 +390,9 @@ fixture_cases! {
         (nested_long_props),
     }
     scripts {
+        (escaped_at_in_javascript, r#"{"wrapLineLength":72}"#),
+        (escaped_at_in_json, r#"{"wrapLineLength":72}"#),
+        (escaped_at_outside_script_literals, r#"{"expectPreserved":"An escaped at-sign sequence appears in TypeScript code rather than a literal"}"#),
         (embedded_typescript_and_json, r#"{"wrapLineLength":64,"singleAttributePerLine":true,"singleQuote":true,"semi":false}"#),
         (format_blade_directive_in_scripts),
         (format_multiple_blade_directive_in_script_tag),
@@ -440,6 +445,7 @@ fixture_cases! {
     }
     styles {
         (css_at_rule),
+        (css_at_rule_echoes),
         (conditional_css_echoes),
         (unclosed_css_echo, r#"{"expectPreserved":"The CSS echo has no closing delimiter"}"#),
     }

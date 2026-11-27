@@ -1,0 +1,14 @@
+<main>
+    <section>
+        <script type="module">
+            const handlers = { "@@click": "open", "@@close": "cancel" };
+            const modifiers = {
+                "@@click.prevent": "openDialog",
+                "@@keyup.enter": "submitForm",
+                "@@blur.window": "close",
+            };
+            const event = `before@@focus:${handlers["@@click"]}`;
+            const note = "@@";
+        </script>
+    </section>
+</main>

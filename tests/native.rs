@@ -227,6 +227,20 @@ fn formats_blade_script_expressions_with_oxc_at_the_surrounding_depth() {
 }
 
 #[test]
+fn escaped_at_signs_share_script_layout_with_plain_html() {
+    for source in [
+        include_str!("fixtures/blade_formatter/scripts/escaped_at_in_javascript.input.blade"),
+        include_str!("fixtures/blade_formatter/scripts/escaped_at_in_json.input.blade"),
+    ] {
+        let equivalent_html = source.replace("@@", "##");
+        let expected = successfully_formatted(blade_output(&equivalent_html)).replace("##", "@@");
+        let output = blade_output(source);
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        assert_eq!(successfully_formatted(output), expected);
+    }
+}
+
+#[test]
 fn keeps_css_at_rules_in_oxc_style_layout_inside_a_blade_branch() {
     let css = "<style>@media(max-width:40rem){.card+.card{color:red}}</style>";
     let source = format!("<main>\n@if($enabled)\n{css}\n@endif\n</main>\n");

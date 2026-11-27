@@ -4,7 +4,9 @@ use super::{
     Echo,
     comments::mentions_ignore_marker,
     grammar::{Directive, directive_head},
-    template::{OpenTag, directive_at_in_tag, has_blade_syntax_in_tag, split_line, verbatim_end},
+    template::{
+        OpenTag, directive_at_in_context, has_blade_syntax_in_context, split_line, verbatim_end,
+    },
 };
 use crate::php::{block_end, is_script_setup};
 
@@ -31,6 +33,7 @@ pub(crate) enum Fragment<'a> {
     ScriptPhp(&'a str),
     Verbatim(&'a str),
     Escaped(&'a str),
+    ScriptEscape(&'a str),
     Comment(&'a str),
     Directive(Directive<'a>),
 }
@@ -44,6 +47,7 @@ impl<'a> Fragment<'a> {
             | Self::ScriptPhp(source)
             | Self::Verbatim(source)
             | Self::Escaped(source)
+            | Self::ScriptEscape(source)
             | Self::Comment(source) => source,
         }
     }
@@ -64,13 +68,19 @@ impl<'a> InlineParser<'a> {
                 .filter_map(|opening| {
                     line.match_indices(opening)
                         .find(|(index, _)| {
-                            opening != "@" || directive_at_in_tag(line, *index, tag.inside)
+                            opening != "@"
+                                || directive_at_in_context(line, *index, *tag)
+                                || (line[*index..].starts_with("@@") && {
+                                    let mut context = *tag;
+                                    context.consume(&line[..*index]);
+                                    context.in_script_body()
+                                })
                         })
                         .map(|(index, _)| index)
                 })
                 .min()
             else {
-                if has_blade_syntax_in_tag(line, tag.inside) || parts.is_empty() {
+                if has_blade_syntax_in_context(line, *tag) || parts.is_empty() {
                     return None;
                 }
                 if !line.is_empty() {
@@ -94,7 +104,7 @@ impl<'a> InlineParser<'a> {
                 "malformed or unsupported inline Blade directive"
             };
             self.failure = Some((&source[start..], message));
-            if has_blade_syntax_in_tag(before, tag.inside) || before.ends_with('@') {
+            if has_blade_syntax_in_context(before, *tag) || before.ends_with('@') {
                 return None;
             }
             if !before.is_empty() {
@@ -115,7 +125,14 @@ impl<'a> InlineParser<'a> {
                 && !fragment.starts_with("@{!!")
             {
                 let directive = &source[start..];
-                if let Some((_, end)) = verbatim_end(directive) {
+                if tag.in_script_body() && directive.starts_with("@@") {
+                    let len = directive.bytes().take_while(|&byte| byte == b'@').count();
+                    let following = &directive[len..];
+                    if following.starts_with("{{") || following.starts_with("{!!") {
+                        return None;
+                    }
+                    (Fragment::ScriptEscape(&directive[..len]), len)
+                } else if let Some((_, end)) = verbatim_end(directive) {
                     (Fragment::Verbatim(&directive[..end]), end)
                 } else if let Some(end) = blade_php_end(directive) {
                     let source = &directive[..end];

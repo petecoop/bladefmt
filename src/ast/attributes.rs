@@ -49,27 +49,24 @@ impl ElementKind {
                 }
             };
         }
-        let alpine = if name
-            .strip_prefix('@')
-            .is_some_and(|event| !event.is_empty())
-            || name.starts_with("x-on:")
-        {
-            Alpine::Handler
-        } else if name == "x-bind" || name.starts_with("x-bind:") {
-            Alpine::Binding
-        } else if matches!(
-            name,
-            "x-data" | "x-show" | "x-text" | "x-html" | "x-model" | "x-if" | "x-id"
-        ) || name.starts_with("x-model.")
-            || name.starts_with("x-show.")
-        {
-            Alpine::Expression
-        } else if matches!(name, "x-init" | "x-effect") {
-            Alpine::Statements
-        } else if name == "x-for" {
-            Alpine::For
-        } else {
-            return Plain;
+        let directive = name.split('.').next().unwrap();
+        let alpine = match directive {
+            "x-bind" => Alpine::Binding,
+            "x-data" | "x-show" | "x-text" | "x-html" | "x-model" | "x-modelable" | "x-if"
+            | "x-id" => Alpine::Expression,
+            "x-init" | "x-effect" => Alpine::Statements,
+            "x-for" => Alpine::For,
+            "x-intersect" | "x-intersect:enter" | "x-intersect:leave" => Alpine::Handler,
+            "x-cloak" | "x-ignore" | "x-ref" | "x-teleport" | "x-transition" => return Plain,
+            _ if directive.starts_with("x-bind:") => Alpine::Binding,
+            _ if directive.starts_with("x-on:")
+                || name
+                    .strip_prefix('@')
+                    .is_some_and(|event| !event.is_empty()) =>
+            {
+                Alpine::Handler
+            }
+            _ => return Plain,
         };
         AttributeKind::Alpine(alpine)
     }
