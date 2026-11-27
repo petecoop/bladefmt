@@ -1,6 +1,5 @@
 // Includes cases adapted from shufo/blade-formatter 1.44.6 (MIT; see LICENSE),
 // with bladefmt-specific expectations and additional bladefmt regressions.
-// Fixture ids, explicit options, and reasons to preserve ambiguous inputs.
 fixture_cases! {
     alpine {
         (factory_call_blade_values, r#"{"indentSize":2,"wrapLineLength":60}"#),
@@ -39,6 +38,7 @@ fixture_cases! {
         (svg_unquoted_echo, r#"{"expectPreserved":"The echo supplies an unquoted SVG attribute value"}"#),
         (svg_conditional_attributes),
         (dynamic_attribute_names),
+        (long_inline_directive_arguments, r#"{"wrapLineLength":100}"#),
     }
     basic {
         (format_plain_text),
@@ -272,6 +272,8 @@ fixture_cases! {
         (ignore_formatting_entire_file_if_blade_formatter_disable_on_a_first_line, r#"{"expectPreserved":"The first line disables Blade formatting for the entire file"}"#),
         (ignore_formatting_within_front_matter_blocks),
         (prettier_ignore_syntax),
+        (bladefmt_ignore_syntax),
+        (oxfmt_ignore_syntax),
     }
     indent {
         (basic_blade_directive_indent),

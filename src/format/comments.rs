@@ -3,7 +3,10 @@ use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::NodeKind;
 
 use super::{BoundaryText, has_blade_syntax, inline::InlineProjection};
-use crate::ast::template::markup_chunks;
+use crate::ast::{
+    DirectiveEvent,
+    template::{BodyPart, ChunkKind, ParsedTemplate, markup_chunks, split_line},
+};
 
 pub(super) fn validate(boundary: &BoundaryText<'_>) -> Option<&'static str> {
     match boundary {
@@ -44,13 +47,30 @@ fn terminal_self_closing_tag(source: &str) -> bool {
 fn independent_protected_body(source: &str) -> bool {
     // A branch or a tag spanning an edge would otherwise disappear from
     // the host boundary check when this region is replaced with a comment.
-    let Some((chunks, fragments)) = markup_chunks(source) else {
+    if let Some((chunks, fragments)) = markup_chunks(source) {
+        let inline = InlineProjection::new(&fragments, None);
+        let mut masked = String::new();
+        for chunk in chunks {
+            inline.write_chunk(&chunk, &mut masked);
+            masked.push('\n');
+        }
+        if independent_markup(&masked, &inline) {
+            return true;
+        }
+    }
+    let Ok(parsed) = ParsedTemplate::parse(source, false) else {
         return false;
     };
-    let inline = InlineProjection::new(&fragments, None);
+    let inline = InlineProjection::new(&parsed.fragments, None);
     let mut masked = String::new();
-    for chunk in chunks {
-        inline.write_chunk(&chunk, &mut masked);
+    for event in parsed.tree.events() {
+        let DirectiveEvent::Content(BodyPart::Chunk { source, kind, .. }) = event else {
+            continue;
+        };
+        match kind {
+            ChunkKind::Inline(chunk) => inline.write_chunk(chunk, &mut masked),
+            ChunkKind::Opaque | ChunkKind::Style(_) => masked.push_str(split_line(source).0),
+        }
         masked.push('\n');
     }
     independent_markup(&masked, &inline)
@@ -67,5 +87,5 @@ pub(super) fn independent_markup(source: &str, inline: &InlineProjection<'_, '_>
             NodeKind::EndTag(_) | NodeKind::DocType(_) => false,
             _ => true,
         })
-        && inline.validate(parsed.root, parsed.source, &[])
+        && inline.validate(parsed.root, parsed.source, &[]).is_some()
 }

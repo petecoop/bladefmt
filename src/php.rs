@@ -10,6 +10,8 @@ use mago_php_version::PHPVersion;
 use mago_syntax::{lexer::Lexer, settings::LexerSettings, token::TokenKind};
 use mago_syntax_core::input::Input;
 
+const UNBOUNDED_PRINT_WIDTH: usize = u16::MAX as usize;
+
 #[derive(Clone)]
 pub struct PhpFormatter {
     pub version: PHPVersion,
@@ -62,6 +64,14 @@ impl PhpFormatter {
             ));
         }
         Some(contents.to_owned())
+    }
+
+    pub fn arguments_on_one_line(&self, directive: &str, source: &str) -> Option<String> {
+        let mut unbounded = self.clone();
+        unbounded.settings.print_width = UNBOUNDED_PRINT_WIDTH;
+        unbounded
+            .arguments(directive, source, "", "\n")
+            .filter(|formatted| !formatted.contains(['\r', '\n']))
     }
 
     pub fn echo(&self, source: &str) -> Option<String> {
@@ -141,8 +151,6 @@ impl PhpFormatter {
             _ => EndOfLine::Lf,
         };
         let mut formatted = formatter.format(&wrapped)?;
-        // Mago attaches a leading line comment to a wrapped condition and
-        // settles its blank lines on the next pass.
         if formatted.lines().any(|line| {
             let line = line.trim_start_matches([' ', '\t']);
             line.starts_with(')') && line.trim_start_matches(')').starts_with("//")

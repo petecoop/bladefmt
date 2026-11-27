@@ -67,6 +67,27 @@ directories.
 
 See [Oxfmt Configuration Reference](https://oxc.rs/docs/guide/usage/formatter/config-file-reference.html) for a full list of values.
 
+### Ignoring code from formatting
+
+Ignore next line
+
+```blade
+{{-- bladefmt-ignore --}}
+<td   align="right">{{ $total }}</td>
+```
+
+Ignore block:
+
+```blade
+{{-- bladefmt-ignore-start --}}
+@if ($table)
+    <td   align="right">{{ $total }}</td>
+@endif
+{{-- bladefmt-ignore-end --}}
+```
+
+Also supported for compatibility: `oxfmt-ignore`, `prettier-ignore`, `prettier-ignore-start`/`-end`, and blade-formatter's `blade-formatter-disable-next-line`, `blade-formatter-disable`/`-enable`.
+
 ## VS Code Auto Formatting
 
 Install [Custom Local Formatters](https://marketplace.visualstudio.com/items?itemName=jkillian.custom-local-formatters)

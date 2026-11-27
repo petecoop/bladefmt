@@ -116,7 +116,6 @@ fn check_fixture(group: &str, name: &str, options: &str) {
             "tailwindcssConfig" => {
                 fs::write(root.join("tailwind.config.json"), value.to_string()).unwrap();
             }
-            // These upstream options use bladefmt's fixed template defaults.
             "noPhpSyntaxCheck"
             | "componentPrefix"
             | "wrapAttributes"

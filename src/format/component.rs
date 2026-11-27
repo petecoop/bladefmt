@@ -161,8 +161,6 @@ impl<'a> QuotedBindings<'a> {
             {
                 continue;
             }
-            // A later delimiter must end a complete PHP expression and be
-            // followed by a possible attribute or tag boundary.
             let Some((end, _)) = tail
                 .match_indices(delimiter)
                 .skip(1)

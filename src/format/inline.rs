@@ -29,8 +29,46 @@ pub(crate) const MARKER: &str = "bFmt_";
 pub(super) struct InlineProjection<'parsed, 'a> {
     fragments: &'parsed [Fragment<'a>],
     padding: Vec<usize>,
+    arguments_on_one_line: Vec<bool>,
     strings: Vec<Preserved>,
     attributes: Vec<Preserved>,
+}
+
+pub(super) struct ValidatedFragments {
+    arguments_on_one_line: Vec<bool>,
+}
+
+struct FragmentChecks {
+    seen: Vec<bool>,
+    arguments_on_one_line: Vec<bool>,
+}
+
+impl FragmentChecks {
+    fn new(count: usize) -> Self {
+        Self {
+            seen: vec![false; count],
+            arguments_on_one_line: vec![false; count],
+        }
+    }
+
+    fn inline_directive<'a>(
+        &mut self,
+        blocks: &mut Directives<'a>,
+        directive: &Directive<'a>,
+        index: usize,
+    ) -> bool {
+        self.arguments_on_one_line[index] = true;
+        inline_directive(blocks, directive, index)
+    }
+
+    fn into_validated(self) -> Option<ValidatedFragments> {
+        self.seen
+            .iter()
+            .all(|&seen| seen)
+            .then_some(ValidatedFragments {
+                arguments_on_one_line: self.arguments_on_one_line,
+            })
+    }
 }
 
 struct Preserved {
@@ -74,7 +112,6 @@ impl QuotedAttribute<'_> {
                     AttributePart::Echo { fragment, node, .. } => {
                         let single = || single_line_echo(node, engine, indent);
                         let echo = if multiline {
-                            // `name="` and the text before the echo share its first line.
                             let prefix = self.name.len() + 2 + value.chars().count();
                             multiline_echo(node, engine, attribute_indent, prefix).or_else(single)
                         } else {
@@ -87,15 +124,14 @@ impl QuotedAttribute<'_> {
             }
             Some((value, fragments))
         };
-        // Mago sees only an echo's indentation, so measure the whole attribute
-        // where a broken start tag prints it before keeping it on one line.
+        let fits_on_broken_tag_line = |value: &String| {
+            let php = &engine.php;
+            let indent = php.depth(attribute_indent) * php.settings.tab_width;
+            let width = indent + self.name.len() + value.chars().count() + 3;
+            width <= php.settings.print_width
+        };
         let (value, fragments) = value(false)
-            .filter(|(value, _)| {
-                let php = &engine.php;
-                let indent = php.depth(attribute_indent) * php.settings.tab_width;
-                let width = indent + self.name.len() + value.chars().count() + 3;
-                width <= php.settings.print_width
-            })
+            .filter(|(value, _)| fits_on_broken_tag_line(value))
             .or_else(|| value(true))?;
         // Match the ordinary HTML printer's quote preference when both
         // delimiters are safe. Escaping PHP quotes would change its source.
@@ -116,13 +152,6 @@ fn single_line_echo(echo: &Echo<'_>, engine: &Engine, indent: &str) -> Option<St
     (!output.contains(['\r', '\n'])).then_some(output)
 }
 
-/// Format an echo that breaks at `indent`, the indentation of an attribute
-/// once its start tag breaks, after `prefix` columns of that attribute.
-///
-/// Mago measures from an indentation only, so the prefix narrows its width by
-/// whole indentation levels while a third of the print width remains. Continuation lines are rebased to `indent`,
-/// which the layout printer adds back as each line starts, so a multiline
-/// value expands its tag as the same value in plain HTML does.
 fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize) -> Option<String> {
     if echo.kind.is_client() || echo.source.contains('\r') {
         return None;
@@ -131,10 +160,10 @@ fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize)
     let (open, _) = echo.kind.delimiters();
     let levels = (prefix + open.len() + 1).div_ceil(php.settings.tab_width.max(1));
     let depth = php.depth(indent) + levels;
-    // Far into a long value, Mago would break the echo into fragments
-    // narrower than the code they hold. Keep such an echo on one line.
-    let width = php.settings.print_width;
-    if width.saturating_sub(depth * php.settings.tab_width.max(1)) < width / 3 {
+    let print_width = php.settings.print_width;
+    let remaining_width = print_width.saturating_sub(depth * php.settings.tab_width.max(1));
+    let too_narrow_to_break = remaining_width < print_width / 3;
+    if too_narrow_to_break {
         return None;
     }
     let measured = php.indent(depth);
@@ -142,9 +171,9 @@ fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize)
     let (first, rest) = output.split_once('\n')?;
     let mut rebased = first.to_owned();
     for line in rest.split('\n') {
-        // A blank line would print the attribute indentation as trailing space.
         let line = line.strip_prefix(measured.as_str())?;
-        if line.trim().is_empty() {
+        let would_leave_trailing_indent = line.trim().is_empty();
+        if would_leave_trailing_indent {
             return None;
         }
         rebased.push('\n');
@@ -153,8 +182,6 @@ fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize)
     Some(rebased)
 }
 
-/// Oxc prints these values in its own form, so a projected value stays a
-/// placeholder there.
 fn reformatted_attribute(name: &str) -> bool {
     matches!(name, "class" | "style" | "srcset" | "sizes" | "allow")
         || name.starts_with("on")
@@ -166,6 +193,7 @@ fn preview_padding(
     index: usize,
     php: &PhpFormatter,
     indent: &str,
+    arguments_on_one_line: bool,
 ) -> usize {
     let width = match fragment {
         Fragment::Echo(echo) => echo.preview_width(php, indent),
@@ -176,7 +204,11 @@ fn preview_padding(
             if arguments.is_empty() {
                 prefix.len()
             } else {
-                let preview = php.arguments(name, arguments, indent, "\n");
+                let preview = if arguments_on_one_line {
+                    php.arguments_on_one_line(name, arguments)
+                } else {
+                    php.arguments(name, arguments, indent, "\n")
+                };
                 let (first_line, _) = split_line(preview.as_deref().unwrap_or(arguments));
                 let prefix_width = if space_before_arguments(name) {
                     prefix.trim_end().len() + 1
@@ -197,7 +229,6 @@ fn conservative_indent(root: &Root<'_>, parent: Option<NodeId>, engine: &Engine)
     engine.php.indent(3 + element_depth(root, parent))
 }
 
-/// The number of elements from `node` up to the root, `node` included.
 fn element_depth(root: &Root<'_>, mut node: Option<NodeId>) -> usize {
     let mut depth = 0;
     while let Some(id) = node {
@@ -229,25 +260,19 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let padding = fragments
             .iter()
             .enumerate()
-            .map(|(index, fragment)| php.map_or(0, |php| preview_padding(fragment, index, php, "")))
+            .map(|(index, fragment)| {
+                php.map_or(0, |php| preview_padding(fragment, index, php, "", false))
+            })
             .collect();
         Self {
             fragments,
             padding,
+            arguments_on_one_line: vec![false; fragments.len()],
             strings: Vec::new(),
             attributes: Vec::new(),
         }
     }
 
-    /// Measure each fragment at the indentation of its place in the projected
-    /// markup instead of at the left margin.
-    ///
-    /// Mago can break a fragment at its final indentation and some presets
-    /// keep those breaks on the next run. A preview measured at the left
-    /// margin would then see a different width on each run. The indentation
-    /// depends only on the markup structure and stays at or beyond the
-    /// indentation the fragment receives in the output, so a fragment that
-    /// fits in the preview also fits where it is printed.
     pub(super) fn measure_at_depth(&mut self, html: &str, php: &PhpFormatter) -> Option<String> {
         if !html.contains(MARKER) {
             return None;
@@ -273,10 +298,14 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             if !filler.bytes().all(|byte| byte == b'_') {
                 return None;
             }
-            // Each enclosing element, including one whose start tag holds the
-            // fragment, adds at most one level once Oxc breaks it.
             let depth = elements.iter().filter(|span| span.contains(&start)).count();
-            padding[index] = preview_padding(fragment, index, php, &php.indent(depth));
+            padding[index] = preview_padding(
+                fragment,
+                index,
+                php,
+                &php.indent(depth),
+                self.arguments_on_one_line[index],
+            );
             output.push_str(before);
             output.push_str(MARKER);
             output.push_str(&marker[..marker.len() - rest.len()]);
@@ -341,7 +370,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     /// printer. The old restoration path still handles mixed or multiline values.
     pub fn ast_layout(&self, source: &str, engine: &Engine) -> Option<Layout> {
         if self.is_empty()
-            || ["prettier-ignore", "oxfmt-ignore"]
+            || ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
                 .iter()
                 .any(|marker| source.contains(marker))
         {
@@ -380,8 +409,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         if !content.contains(MARKER) || content.contains(['&', '\r', '\n']) {
                             continue;
                         }
-                        // The printer sorts a class list it sees. This one
-                        // bypasses it, so it is sorted here around the Blade.
                         let sorted;
                         let content = if class {
                             sorted = engine.sort_classes(content);
@@ -507,13 +534,17 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         Some(output)
     }
 
+    pub fn use_validated(&mut self, validated: ValidatedFragments) {
+        self.arguments_on_one_line = validated.arguments_on_one_line;
+    }
+
     pub fn validate(
         &self,
         root: &Root<'_>,
         source: &str,
         embedded_bodies: &[(NodeId, String)],
-    ) -> bool {
-        let mut found = vec![false; self.fragments.len()];
+    ) -> Option<ValidatedFragments> {
+        let mut checks = FragmentChecks::new(self.fragments.len());
         for node in &root.nodes {
             match &node.kind {
                 NodeKind::Text(_) => {
@@ -531,11 +562,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     };
                     let valid = if let Some(script_type) = script_type {
                         let text = projected.map_or(text, |(_, projected)| projected);
-                        self.validate_script(text, script_type, &mut found)
+                        self.validate_script(text, script_type, &mut checks)
                     } else if let NodeKind::Element(element) = &root[parent].kind
                         && element.key == "title"
                     {
-                        self.record_fragments(text, Site::TitleText, &mut found, || {
+                        self.record_fragments(text, Site::TitleText, &mut checks, || {
                             normal_markup_context(root, root[parent].parent.unwrap(), true)
                         })
                     } else if let NodeKind::Element(element) = &root[parent].kind
@@ -544,20 +575,20 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     {
                         embedded::style_variant(element, source).is_some_and(|variant| {
                             if let Some((_, body)) = projected {
-                                self.validate_style(body, variant, &mut found)
+                                self.validate_style(body, variant, &mut checks)
                             } else {
                                 embedded::restore_at_rules(text).is_some_and(|css| {
-                                    self.validate_style(&css, variant, &mut found)
+                                    self.validate_style(&css, variant, &mut checks)
                                 })
                             }
                         })
                     } else {
-                        self.record_fragments(text, Site::Text, &mut found, || {
+                        self.record_fragments(text, Site::Text, &mut checks, || {
                             normal_markup_context(root, parent, true)
                         })
                     };
                     if !valid {
-                        return false;
+                        return None;
                     }
                 }
                 NodeKind::Element(element) => {
@@ -576,11 +607,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 Some(_) => Site::AttributeWithValue,
                                 None => Site::AttributeName,
                             },
-                            &mut found,
+                            &mut checks,
                             &mut blocks,
                             || markup_context,
                         ) {
-                            return false;
+                            return None;
                         }
                         if let Some(value) = attribute.value
                             && !self.record_fragments(
@@ -594,21 +625,21 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 } else {
                                     Site::QuotedValue
                                 },
-                                &mut found,
+                                &mut checks,
                                 || value.quote != Quote::None && markup_context,
                             )
                         {
-                            return false;
+                            return None;
                         }
                     }
                     if blocks.current().is_some() {
-                        return false;
+                        return None;
                     }
                 }
                 _ => {}
             }
         }
-        found.into_iter().all(|present| present)
+        checks.into_validated()
     }
 
     // Keep source attributes for the ambiguous-quote fallback, and hide each
@@ -875,6 +906,9 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     let prefix = directive.prefix();
                     let formatted = if arguments.is_empty() {
                         String::new()
+                    } else if self.arguments_on_one_line[index] {
+                        php.arguments_on_one_line(name, arguments)
+                            .unwrap_or_else(|| arguments.to_owned())
                     } else if let Some(formatted) = php.arguments(name, arguments, indent, newline)
                     {
                         formatted
@@ -903,7 +937,12 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         Some(blade)
     }
 
-    fn validate_script(&self, source: &str, source_type: SourceType, found: &mut [bool]) -> bool {
+    fn validate_script(
+        &self,
+        source: &str,
+        source_type: SourceType,
+        checks: &mut FragmentChecks,
+    ) -> bool {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, source_type).parse();
         if !parsed.diagnostics.is_empty() {
@@ -928,10 +967,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             && visitor
                 .markers
                 .into_iter()
-                .all(|(marker, site)| self.record_fragments(marker, site, found, || true))
+                .all(|(marker, site)| self.record_fragments(marker, site, checks, || true))
     }
 
-    fn validate_style(&self, source: &str, variant: CssVariant, found: &mut [bool]) -> bool {
+    fn validate_style(
+        &self,
+        source: &str,
+        variant: CssVariant,
+        checks: &mut FragmentChecks,
+    ) -> bool {
         let allocator = Allocator::default();
         let options = CssFormatOptions {
             variant,
@@ -958,7 +1002,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         let value = &source
                             [declaration.colon_span.end as usize..declaration.span.end as usize];
                         count += value.matches(MARKER).count();
-                        if !self.record_fragments(value, Site::StyleValue, found, || true) {
+                        if !self.record_fragments(value, Site::StyleValue, checks, || true) {
                             return false;
                         }
                     }
@@ -973,11 +1017,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         &self,
         text: &str,
         site: Site,
-        found: &mut [bool],
+        checks: &mut FragmentChecks,
         allowed: impl Fn() -> bool,
     ) -> bool {
         let mut blocks = Directives::default();
-        self.record_fragments_in(text, site, found, &mut blocks, allowed)
+        self.record_fragments_in(text, site, checks, &mut blocks, allowed)
             && blocks.current().is_none()
     }
 
@@ -985,7 +1029,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         &'b self,
         text: &str,
         site: Site,
-        found: &mut [bool],
+        checks: &mut FragmentChecks,
         blocks: &mut Directives<'b>,
         allowed: impl Fn() -> bool,
     ) -> bool {
@@ -993,9 +1037,9 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             let Some((index, rest)) = fragment_index(marker) else {
                 return false;
             };
-            let Some(present) = found.get_mut(index) else {
+            if index >= checks.seen.len() {
                 return false;
-            };
+            }
             let supported = match (&self.fragments[index], site) {
                 (Fragment::Echo(echo), _) if !echo.can_format() => false,
                 (
@@ -1012,8 +1056,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     text.starts_with(MARKER) && rest.len() == self.padding[index]
                 }
                 (Fragment::Echo(echo), Site::AttributeName | Site::AttributeWithValue) => {
-                    // The parser has isolated the name from its value. An echo
-                    // can supply either the whole name or any part of it.
                     (text.starts_with(MARKER) && rest.len() == self.padding[index])
                         || (!echo.kind.is_client()
                             && text.bytes().all(|byte| {
@@ -1049,7 +1091,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 ) || !is_script_directive(name)) =>
                         {
                             (is_leaf(name, arguments) || !text.contains(['\r', '\n']))
-                                && inline_directive(blocks, directive, index)
+                                && checks.inline_directive(blocks, directive, index)
                         }
                         Site::QuotedComponentBinding => name == "env" && whole,
                         Site::ScriptExpression => is_script_directive(name) && whole,
@@ -1059,21 +1101,21 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 && (name == "php"
                                     || is_attribute_directive(name)
                                     || (!is_leaf(name, arguments)
-                                        && inline_directive(blocks, directive, index)))
+                                        && checks.inline_directive(blocks, directive, index)))
                         }
                         Site::AttributeWithValue => {
                             text.starts_with(MARKER)
                                 && rest.len() > self.padding[index]
                                 && !arguments.is_empty()
                                 && block_opener(name, arguments).is_some()
-                                && inline_directive(blocks, directive, index)
+                                && checks.inline_directive(blocks, directive, index)
                         }
                         _ => false,
                     }
                 }
                 _ => false,
             };
-            if !supported || !allowed() || std::mem::replace(present, true) {
+            if !supported || !allowed() || std::mem::replace(&mut checks.seen[index], true) {
                 return false;
             }
         }

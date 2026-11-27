@@ -1,0 +1,26 @@
+<aside>
+    <nav>
+        <ul>
+            <li>
+                <ul>
+                    @if ($show)
+                        <li class="nav-item">
+                            <a
+                                href="{{ route('vendor.drugs', [$vendor->hashid()]) }}"
+                                class="nav-link @if (sidemenu_active($resource->link_menu, 0, 'drugs_medical_tools')) {{ 'active' }} @endif"
+                            >
+                                <i class="fas fa-pills"></i> Drugs
+                            </a>
+                            <input
+                                type="checkbox"
+                                @if (in_array($vendor->category_vendor->id, config('feature.reservation.allow')))
+                                checked
+                                @endif
+                            />
+                        </li>
+                    @endif
+                </ul>
+            </li>
+        </ul>
+    </nav>
+</aside>

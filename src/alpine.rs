@@ -151,10 +151,6 @@ impl<'a> Projection<'a> {
     }
 }
 
-/// Every Blade fragment must occupy a complete object-property value, either
-/// in a data object or the sole object argument to a factory such as chart().
-/// Oxc formats the surroundings while Blade restoration owns the PHP arguments
-/// and the final HTML delimiter.
 fn safe_blade_data_values(source: &str, blade_values: &[(usize, AlpineBladeValue)]) -> bool {
     if blade_values.is_empty() {
         return false;

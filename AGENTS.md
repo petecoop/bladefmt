@@ -14,6 +14,10 @@ bladefmt is a standalone Rust formatter for Laravel Blade. For plain markup and 
 
 Add regressions for new Blade syntax that check idempotence and preservation of ambiguous input. For shared layout rules, compare against equivalent HTML at the same depth.
 
+## Code style
+
+Minimise code comments. Make the code explain itself with descriptive function, variable, and type names, and pull an unclear expression into a well-named helper or local instead of annotating it. If a comment is a useful explanation keep it short maximum 2 lines.
+
 ## Verification
 
 Run `cargo test` from the repository root to verify changes.

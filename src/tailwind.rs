@@ -123,9 +123,6 @@ impl Sorter {
         if !value.contains(INLINE_MARKER) {
             return self.sort_static(&value);
         }
-        // Blade stays where the author placed it, and the static classes on
-        // each side sort on their own, so a later class can still override
-        // an earlier one. A conditional group is kept whole.
         let mut chunks = Vec::new();
         let mut run = Vec::new();
         let tokens: Vec<_> = value.split_ascii_whitespace().collect();

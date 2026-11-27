@@ -72,8 +72,6 @@ impl Layout {
                 remaining = next;
             }
             rendered.push_str(remaining);
-            // A hard break indents each continuation line where the node is
-            // printed and expands the enclosing groups.
             for (index, line) in rendered.split('\n').enumerate() {
                 if index > 0 {
                     out.push(FormatElement::Line(LineMode::Hard));

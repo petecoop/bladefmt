@@ -95,8 +95,6 @@ pub(super) fn project(source: &str) -> Option<Projection<'_>> {
     Some(projection)
 }
 
-/// A conditional loop iteration can close its current element and open another
-/// one with the same tag. Both paths then have the same HTML stack.
 pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
     if source.contains(MARKER) {
         return None;

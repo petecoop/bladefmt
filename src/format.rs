@@ -570,14 +570,14 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 }
             }
         }
-        if parents.len() != self.boundaries.len()
-            || style_rules != self.style_rules
-            || !self
-                .inline
-                .validate(parsed.root, parsed.source, &embedded_bodies)
-        {
+        let Some(validated) = self
+            .inline
+            .validate(parsed.root, parsed.source, &embedded_bodies)
+            .filter(|_| parents.len() == self.boundaries.len() && style_rules == self.style_rules)
+        else {
             return Err(issue(None));
-        }
+        };
+        self.inline.use_validated(validated);
         if !replacements.is_empty() {
             let mut html = String::with_capacity(self.html.len());
             let mut remaining = self.html.as_str();
@@ -592,8 +592,6 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             html.push_str(remaining);
             self.html = html;
         }
-        // Branch wrappers now match their HTML context, so the markup gives
-        // each fragment its nesting depth.
         if let Some(html) = self.inline.measure_at_depth(&self.html, php) {
             self.html = html;
         }
@@ -938,8 +936,6 @@ fn markup_context(
     true
 }
 
-/// HTML and SVG share Blade syntax; the namespace only selects a valid
-/// temporary wrapper for branch indentation.
 fn normal_markup_context(root: &Root<'_>, ancestor: NodeId, allow_paragraph: bool) -> bool {
     markup_context(root, ancestor, allow_paragraph, true)
 }

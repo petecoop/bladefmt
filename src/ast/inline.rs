@@ -2,6 +2,7 @@
 
 use super::{
     Echo,
+    comments::mentions_ignore_marker,
     grammar::{Directive, directive_head},
     template::{OpenTag, directive_at_in_tag, has_blade_syntax_in_tag, split_line, verbatim_end},
 };
@@ -104,9 +105,7 @@ impl<'a> InlineParser<'a> {
             let (node, len) = if fragment.starts_with("{{--") {
                 let comment = &source[start + 4..];
                 let end = comment.find("--}}")?;
-                if comment[..end].trim().starts_with("blade-formatter-")
-                    || comment[..end].trim().starts_with("prettier-ignore")
-                {
+                if mentions_ignore_marker(&comment[..end]) {
                     return None;
                 }
                 let len = end + 8;

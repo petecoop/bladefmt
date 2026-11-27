@@ -33,8 +33,6 @@ impl Projection {
         let mut original_end = 0;
         let mut projected_end = 0;
         let mut block_ranges = None;
-        // The parser reports the first error. Every repair advances through
-        // the original source and the limit bounds repeated parsing.
         for _ in 0..32 {
             let allocator = Allocator::default();
             let diagnostic = match Parser::new(&allocator, &masked, Dialect::Xhtml).parse() {

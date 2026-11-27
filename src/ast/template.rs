@@ -2,7 +2,7 @@
 
 use super::{
     DirectiveBlock, DirectiveHeader, DirectiveTransition, Directives, Echo, RelatedDirective,
-    comments::{is_html_ignored_directive, standalone_comment},
+    comments::{is_html_ignored_directive, mentions_ignore_marker, standalone_comment},
     custom::CustomEnds,
     grammar::{
         Directive, block_opener, directive_head, is_alternate, is_attribute_directive,
@@ -166,9 +166,6 @@ impl<'a> ParsedTemplate<'a> {
                 continue;
             }
 
-            // Laravel copies a verbatim body without compiling it, so the body
-            // is ordinary markup: it gets a block's indentation and Oxc
-            // formats it, but nothing inside is read as Blade.
             if !tag.inside
                 && let Some(block) = standalone_verbatim(unprocessed)
             {
@@ -246,7 +243,10 @@ impl<'a> ParsedTemplate<'a> {
                 (BoundaryKind::Literal, text)
             } else if html_ignore
                 || content.starts_with("{{--")
-                    && (content.contains("blade-formatter-") || content.contains("prettier-ignore"))
+                    && content
+                        .strip_prefix("{{--")
+                        .and_then(|comment| comment.split_once("--}}"))
+                        .is_some_and(|(body, _)| mentions_ignore_marker(body))
             {
                 return Err(issue(
                     "unterminated or unsupported Blade comment or ignore region".into(),
@@ -639,9 +639,6 @@ struct VerbatimBlock<'a> {
     remaining: &'a str,
 }
 
-/// A verbatim block whose opening and `@endverbatim` sit on lines of their
-/// own. Text after `@verbatim` on its line belongs to the raw body in
-/// Laravel, so it stays on the opening line.
 fn standalone_verbatim(source: &str) -> Option<VerbatimBlock<'_>> {
     let source = source.trim_start_matches([' ', '\t']);
     let (closing, width) = verbatim_end(source)?;
@@ -1016,8 +1013,6 @@ fn style_rules(line: &str) -> Option<Vec<(usize, &str)>> {
     (!rules.is_empty() && !has_blade_syntax(remaining)).then_some(rules)
 }
 
-// Leave positions aligned with the original template for callers recovering
-// HTML spans. Blade expressions may contain quotes and markup of their own.
 pub(crate) fn mask_blade(source: &str) -> Option<std::borrow::Cow<'_, str>> {
     let (_, fragments) = markup_chunks(source)?;
     if fragments.is_empty() {
