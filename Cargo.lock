@@ -86,6 +86,7 @@ dependencies = [
  "oxc_formatter_json",
  "oxc_parser",
  "oxc_span",
+ "rayon",
  "regex",
  "rustywind_core",
  "serde",

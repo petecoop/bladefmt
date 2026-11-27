@@ -37,6 +37,7 @@ oxc-htmlish-parser = "=0.0.5"
 # Keep CSS boundary checks on the same parser as oxc_formatter_css.
 oxc-css-parser = "=0.0.22"
 rustywind_core = "0.7.0"
+rayon = "1.12.0"
 
 # The external HTML, CSS and GraphQL parsers must use the same arena type
 # as the formatters. This mirrors the patch in the pinned Oxc workspace.

@@ -63,18 +63,27 @@ fn skip_messages_include_the_issue_and_line_without_changing_the_source() {
             assert_eq!(output.stdout, source.as_bytes());
         } else {
             assert!(stderr.starts_with(&diagnostic), "{stderr}");
-            assert_summary(stderr.strip_prefix(&diagnostic).unwrap(), 1);
+            assert_summary(stderr.strip_prefix(&diagnostic).unwrap(), 1, Some(1));
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
     }
 }
 
-fn assert_summary(summary: &str, files: usize) {
+fn assert_summary(summary: &str, files: usize, threads: Option<usize>) {
     let rest = summary.strip_prefix("Finished in ").unwrap();
     let (elapsed, rest) = rest.split_once("ms on ").unwrap();
     elapsed.parse::<u128>().unwrap();
     let noun = if files == 1 { "file" } else { "files" };
-    assert_eq!(rest, format!("{files} {noun}.\n"));
+    let (selection, workers) = rest.split_once(" using ").unwrap();
+    assert_eq!(selection, format!("{files} {noun}"));
+    let (count, unit) = workers.split_once(' ').unwrap();
+    let count: usize = count.parse().unwrap();
+    assert!((1..=files).contains(&count), "{summary}");
+    if let Some(threads) = threads {
+        assert_eq!(count, threads, "{summary}");
+    }
+    let unit_noun = if count == 1 { "thread" } else { "threads" };
+    assert_eq!(unit, format!("{unit_noun}.\n"));
 }
 
 #[test]
@@ -92,7 +101,7 @@ fn file_runs_report_elapsed_time_and_selected_file_count() {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
-        assert_summary(&String::from_utf8(output.stderr).unwrap(), 2);
+        assert_summary(&String::from_utf8(output.stderr).unwrap(), 2, None);
     }
 }
 
@@ -107,5 +116,64 @@ fn check_reports_summary_without_changing_its_file_list_or_exit_code() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"view.blade.php\n");
-    assert_summary(&String::from_utf8(output.stderr).unwrap(), 1);
+    assert_summary(&String::from_utf8(output.stderr).unwrap(), 1, Some(1));
+}
+
+#[test]
+fn thread_counts_from_the_flag_or_environment_format_every_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..8)
+        .map(|index| format!("view{index}.blade.php"))
+        .collect();
+    for name in &names {
+        fs::write(directory.path().join(name), "<p   >hello</p>").unwrap();
+    }
+
+    for (args, env_threads, expected_threads) in [
+        (vec!["--check", "--threads", "4"], None, 4),
+        (vec!["--check", "--threads=1"], Some("abc"), 1),
+        (vec!["--check"], Some("3"), 3),
+        (vec!["--check", "--threads", "64"], None, names.len()),
+        (vec!["--check", "--threads", "0"], Some("3"), 0),
+        (vec!["--check"], Some("0"), 0),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bladefmt"));
+        command.current_dir(directory.path()).args(&args);
+        if let Some(threads) = env_threads {
+            command.env("BLADEFMT_THREADS", threads);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let listed = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(listed.lines().collect::<Vec<_>>(), names, "{args:?}");
+        assert_summary(
+            &String::from_utf8(output.stderr).unwrap(),
+            names.len(),
+            (expected_threads > 0).then_some(expected_threads),
+        );
+    }
+}
+
+#[test]
+fn invalid_thread_counts_are_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    for (args, env_threads) in [
+        (vec!["--threads", "-1"], None),
+        (vec!["--threads=many"], None),
+        (vec!["--threads"], None),
+        (vec![], Some("two")),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bladefmt"));
+        command.current_dir(directory.path()).args(&args);
+        if let Some(threads) = env_threads {
+            command.env("BLADEFMT_THREADS", threads);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("--threads") || stderr.contains("BLADEFMT_THREADS"),
+            "{stderr}"
+        );
+    }
 }
