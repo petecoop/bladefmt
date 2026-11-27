@@ -1,0 +1,32 @@
+<x-mail::message>
+# Invoice
+
+<table   class="items"><tr><td>Item</td><td   align="right">Total</td></tr>
+@foreach($items as $item)
+<tr><td>{{$item->name}}</td><td align="right">{{ $item->total   }}</td></tr>
+@endforeach
+</table>
+
+<div align="center">
+
+**Markdown inside** {{$x}}
+
+</div>
+
+```html
+<table><tr><td>example</td></tr></table>
+```
+
+<p>Short {{$y}}</p> trailing
+
+    <table><tr><td>code</td></tr></table>
+
+{{-- bladefmt-ignore-start --}}
+<table><tr><td>{{$kept}}</td></tr></table>
+{{-- bladefmt-ignore-end --}}
+{{-- bladefmt-ignore --}}
+{{$alsoKept}}
+{{$formatted}}
+
+<TABLE><tr><td>upper</td></tr></TABLE>
+</x-mail::message>

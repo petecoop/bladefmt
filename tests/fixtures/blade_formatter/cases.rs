@@ -275,6 +275,7 @@ fixture_cases! {
         (ignore_formatting_within_front_matter_blocks),
         (prettier_ignore_syntax),
         (bladefmt_ignore_syntax),
+        (bladefmt_ignore_file),
         (oxfmt_ignore_syntax),
     }
     indent {
@@ -442,6 +443,12 @@ fixture_cases! {
         (unless_space),
         (unmatched_xslot_close_tag, r#"{"wrapAttributes":"force-expand-multiline","wrapAttributesMinAttrs":1}"#),
         (wrap_attributes_min_attrs, r#"{"wrapAttributesMinAttrs":0,"wrapAttributes":"force-expand-multiline"}"#),
+    }
+    mail {
+        (markdown_html_block),
+        (markdown_message_component),
+        (markdown_message_directive),
+        (unterminated_markdown_echo, r#"{"expectPreserved":"The Markdown mail echo has no closing delimiter"}"#),
     }
     styles {
         (css_at_rule),

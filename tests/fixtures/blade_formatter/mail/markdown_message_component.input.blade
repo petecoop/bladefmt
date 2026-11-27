@@ -1,0 +1,37 @@
+<x-mail::message>
+# Order Shipped
+
+Hello {{$order->customer->name}},  
+your order **#{{ $order->id   }}** has shipped!
+
+@if($order->items->count()>1)
+- item one
+- item two
+@endif
+
+    indented code block stays
+
+<x-mail::table>
+| Item       | Qty |
+| ---------- | --: |
+@foreach($order->items as $item)
+| {{ $item->name }} | {{$item->qty}} |
+@endforeach
+</x-mail::table>
+
+@php
+$total=$order->items->sum(fn($i)=>$i->price*$i->qty);
+@endphp
+
+<x-mail::button   :url="route('orders.show',['order'=>$order])"   color="success">
+View Order
+</x-mail::button>
+
+<x-mail::button :url="route('orders.show', ['order' => $order, 'tab' => 'details', 'highlight' => true])" color="success">
+Long
+</x-mail::button>
+
+{{-- a comment {{ $x }} --}}
+Thanks,<br>
+{{ config("app.name") }}
+</x-mail::message>

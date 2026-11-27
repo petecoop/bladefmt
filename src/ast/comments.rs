@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use super::template::{BoundaryText, split_line};
 
 const IGNORE_NEXT_LINE: [&str; 4] = [
@@ -12,6 +14,63 @@ const IGNORE_REGIONS: [(&str, &str); 3] = [
     ("prettier-ignore-start", "prettier-ignore-end"),
     ("blade-formatter-disable", "blade-formatter-enable"),
 ];
+
+const IGNORE_FILE: &str = "bladefmt-ignore-file";
+
+pub(crate) fn has_ignore_file_marker(source: &str) -> bool {
+    [("{{--", "--}}"), ("<!--", "-->")]
+        .iter()
+        .any(|(open, close)| {
+            source.match_indices(open).any(|(start, _)| {
+                source[start + open.len()..]
+                    .split_once(close)
+                    .is_some_and(|(body, _)| body.trim() == IGNORE_FILE)
+            })
+        })
+}
+
+pub(crate) fn ignored_spans(source: &str) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut rest = source;
+    while !rest.is_empty() {
+        let (line, next) = split_line(rest);
+        lines.push((source.len() - rest.len(), line));
+        rest = next;
+    }
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let (start, line) = lines[index];
+        let marker = marker_comment(line);
+        let region_end = IGNORE_REGIONS
+            .iter()
+            .find(|(start, _)| Some(*start) == marker)
+            .map(|&(_, end)| end);
+        let last = if marker.is_some_and(|marker| IGNORE_NEXT_LINE.contains(&marker)) {
+            index + 1
+        } else if let Some(end) = region_end {
+            lines[index + 1..]
+                .iter()
+                .position(|(_, line)| marker_comment(line) == Some(end))
+                .map_or(lines.len(), |offset| index + 1 + offset)
+        } else {
+            index += 1;
+            continue;
+        };
+        let (last_start, last_line) = lines[last.min(lines.len() - 1)];
+        spans.push(start..last_start + last_line.len());
+        index = last + 1;
+    }
+    spans
+}
+
+fn marker_comment(line: &str) -> Option<&str> {
+    let line = line.trim();
+    [("{{--", "--}}"), ("<!--", "-->")]
+        .iter()
+        .find_map(|(open, close)| line.strip_prefix(open)?.strip_suffix(close))
+        .map(str::trim)
+}
 
 pub(crate) fn mentions_ignore_marker(body: &str) -> bool {
     let body = body.trim_start();

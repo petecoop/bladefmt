@@ -10,6 +10,7 @@ use oxc_htmlish_parser::ast::{Content, Namespace, NodeId, NodeKind, Root};
 use crate::ast::{
     AttributeKind, DirectiveEvent, ElementKind, RelatedDirective,
     grammar::space_before_arguments,
+    has_ignore_file_marker,
     template::{
         BodyPart, BoundaryKind, BoundaryText, ChunkKind, ParsedTemplate, SourceLines,
         starts_section,
@@ -18,6 +19,7 @@ use crate::ast::{
 use crate::engine::{Engine, MarkupContext};
 use crate::php::PhpFormatter;
 
+mod blade_only;
 mod comments;
 mod component;
 mod echo;
@@ -29,6 +31,7 @@ pub(crate) mod layout;
 mod paired_tags;
 mod raw_markup;
 pub(crate) use crate::ast::template::{has_blade_syntax, split_line};
+pub(crate) use blade_only::{TextTemplate, text_template_for_path};
 use component::{component_bindings, is_variable_name};
 use embedded::{Language, Layout};
 use inline::InlineProjection;
@@ -71,6 +74,12 @@ impl std::fmt::Display for SkipReason {
 }
 
 pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
+    if has_ignore_file_marker(source) {
+        return Ok(FormatResult::Formatted(source.to_owned()));
+    }
+    if let Some(kind) = blade_only::detect(source, engine) {
+        return blade_only::format(source, kind, engine);
+    }
     let result = format_template(source, engine)?;
     if matches!(result, FormatResult::Skipped(_))
         && let Some(restored) = fallback::format(source, engine)?

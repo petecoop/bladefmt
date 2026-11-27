@@ -165,3 +165,59 @@ fn reports_an_unmatched_or_invalid_glob() {
         "{output:?}"
     );
 }
+
+#[test]
+fn formats_only_blade_syntax_in_envoy_and_boost_guideline_templates() {
+    const TEXT: &str = "@task(\"deploy\")\n    cd   /var/www && git pull {{$branch}}\n<div   id='a'>x</div>\n@endtask\n";
+    const BLADE_ONLY: &str = "@task('deploy')\n    cd   /var/www && git pull {{ $branch }}\n<div   id='a'>x</div>\n@endtask\n";
+    const MARKDOWN: &str = "@task('deploy')\n    cd   /var/www && git pull {{ $branch }}\n<div id=\"a\">x</div>\n@endtask\n";
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let blade_only = [
+        ("Envoy.blade.php", BLADE_ONLY),
+        ("deploy/envoy.blade.php", BLADE_ONLY),
+        ("resources/boost/guidelines/core.blade.php", MARKDOWN),
+        (".ai/guidelines/team.blade.php", MARKDOWN),
+    ];
+    write(root, "index.blade.php", UNFORMATTED);
+    for (name, _) in blade_only {
+        write(root, name, TEXT);
+    }
+
+    let output = run(root, &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("index.blade.php")).unwrap(),
+        FORMATTED
+    );
+    for (name, expected) in blade_only {
+        assert_eq!(
+            fs::read_to_string(root.join(name)).unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
+        .current_dir(root)
+        .env_remove("PATH")
+        .arg("--config")
+        .arg(CONFIG)
+        .args(["--stdin-filepath", "Envoy.blade.php"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(TEXT.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), BLADE_ONLY);
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

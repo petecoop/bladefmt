@@ -43,6 +43,7 @@ pub struct Engine {
     final_newline: bool,
     tailwind: Arc<tailwind::Sorter>,
     pub php: PhpFormatter,
+    pub(crate) text_template: Option<crate::format::TextTemplate>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -78,7 +79,9 @@ impl Engine {
             None => OxfmtConfig::default(),
         };
         let tailwind = tailwind::Config::find(&path)?;
-        Ok(oxfmt.into_engine(layout, mago, tailwind))
+        let mut engine = oxfmt.into_engine(layout, mago, tailwind);
+        engine.text_template = crate::format::text_template_for_path(&path);
+        Ok(engine)
     }
 
     pub(crate) fn sort_classes(&self, classes: &str) -> String {
@@ -583,6 +586,7 @@ impl OxfmtConfig {
             final_newline: layout.final_newline,
             tailwind: Arc::new(tailwind::Sorter::new(tailwind)),
             php,
+            text_template: None,
         }
     }
 }

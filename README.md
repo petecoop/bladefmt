@@ -86,6 +86,12 @@ Ignore block:
 {{-- bladefmt-ignore-end --}}
 ```
 
+Ignore the whole file:
+
+```blade
+{{-- bladefmt-ignore-file --}}
+```
+
 Also supported for compatibility: `oxfmt-ignore`, `prettier-ignore`, `prettier-ignore-start`/`-end`, and blade-formatter's `blade-formatter-disable-next-line`, `blade-formatter-disable`/`-enable`.
 
 ## VS Code Auto Formatting

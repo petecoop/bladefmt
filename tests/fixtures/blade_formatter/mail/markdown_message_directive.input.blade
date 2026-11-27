@@ -1,0 +1,15 @@
+@component("mail::message")
+# Hi {{$name}}
+
+Your invoice is ready:
+* total: {{ $invoice->total( ) }}
+* due: {{$invoice->due_at->format("d/m/Y")}}
+
+@component("mail::button", ["url" => $url])
+Pay now
+@endcomponent
+
+@slot("subcopy")
+Questions? Reply to this email.
+@endslot
+@endcomponent
