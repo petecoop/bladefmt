@@ -32,7 +32,7 @@ pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>
         let path: PathBuf = cwd.join(target).components().collect();
         if let Some(pattern) = target.to_str()
             && pattern.contains(['*', '?', '[', '{'])
-            && !path.try_exists()?
+            && !path.exists()
         {
             let pattern = pattern
                 .strip_prefix("./")
