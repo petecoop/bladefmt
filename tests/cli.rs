@@ -19,10 +19,27 @@ fn version_aliases_work_without_runtime_git_or_formatting_files() {
         assert!(output.stderr.is_empty(), "{output:?}");
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
-            format!("bladefmt ({})\n", env!("BLADEFMT_COMMIT"))
+            format!("bladefmt {}\n", env!("BLADEFMT_VERSION"))
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
     }
+}
+
+#[test]
+fn self_update_refuses_copies_not_installed_by_the_installer_script() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("LOCALAPPDATA", home.path())
+        .arg("self-update")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("installer script"),
+        "{output:?}"
+    );
 }
 
 #[test]

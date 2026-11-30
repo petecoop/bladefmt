@@ -1,6 +1,14 @@
-use std::io;
+use std::cell::RefCell;
 
-use super::{FormatResult, component, format_template, html_repair, paired_tags, raw_markup};
+use std::io;
+use std::rc::Rc;
+
+use oxc_allocator::Allocator;
+use rustc_hash::FxHashMap;
+
+use super::{
+    FormatResult, SkipReason, component, format_template, html_repair, paired_tags, raw_markup,
+};
 use crate::engine::Engine;
 
 #[derive(Clone, Copy)]
@@ -71,49 +79,124 @@ impl Projection<'_> {
     }
 }
 
-pub(super) fn format(source: &str, engine: &Engine) -> io::Result<Option<String>> {
+/// Format through the fallback projections, or explain the furthest failure.
+pub(super) fn format(
+    source: &str,
+    engine: &Engine,
+    reason: SkipReason,
+) -> io::Result<FormatResult> {
+    let arena = Allocator::default();
+    let search = Search {
+        engine,
+        arena: &arena,
+        original: source,
+        projections: RefCell::default(),
+        furthest: RefCell::new(reason),
+    };
     // Try each original fallback before combining them. A structural repair
     // can make a second projection possible, such as masking a <pre> body
     // once a named slot's tags match.
     for count in 1..=KINDS.len() {
-        if let Some(formatted) =
-            try_projections(source, engine, count, [false; KINDS.len()], &Some)?
-        {
-            return Ok(Some(formatted));
+        if let Some(formatted) = search.run(source, count, [false; KINDS.len()], &Some)? {
+            return Ok(FormatResult::Formatted(formatted));
         }
     }
-    Ok(None)
+    Ok(FormatResult::Skipped(search.furthest.into_inner()))
 }
 
-fn try_projections(
-    source: &str,
-    engine: &Engine,
-    count: usize,
-    used: [bool; KINDS.len()],
-    restore: &dyn Fn(String) -> Option<String>,
-) -> io::Result<Option<String>> {
-    if count == 0 {
-        return match format_template(source, engine)? {
-            FormatResult::Formatted(formatted) => Ok(restore(formatted)),
-            FormatResult::Skipped(_) => Ok(None),
-        };
+struct Projected<'a> {
+    projection: Projection<'a>,
+    source: &'a str,
+}
+
+type CachedProjection<'a> = Option<Rc<Projected<'a>>>;
+
+// Deeper passes revisit the same projections, so build each one once.
+struct Search<'a> {
+    engine: &'a Engine,
+    arena: &'a Allocator,
+    original: &'a str,
+    furthest: RefCell<SkipReason>,
+    projections: RefCell<FxHashMap<(usize, &'a str), CachedProjection<'a>>>,
+}
+
+impl<'a> Search<'a> {
+    fn project(&self, index: usize, source: &'a str) -> Option<Rc<Projected<'a>>> {
+        if let Some(cached) = self.projections.borrow().get(&(index, source)) {
+            return cached.clone();
+        }
+        let projected = KINDS[index].project(source, self.engine).map(|projection| {
+            Rc::new(Projected {
+                source: self.arena.alloc_str(projection.source()),
+                projection,
+            })
+        });
+        self.projections
+            .borrow_mut()
+            .insert((index, source), projected.clone());
+        projected
     }
 
-    for (index, kind) in KINDS.into_iter().enumerate() {
-        if used[index] {
-            continue;
-        }
-        let Some(projection) = kind.project(source, engine) else {
-            continue;
+    // A projection that fails later in the file has repaired everything before
+    // that point, so its reason names the construct that actually blocks formatting.
+    fn record_failure(&self, projected: &str, reason: SkipReason) {
+        let Some(line) = reason
+            .line
+            .and_then(|line| original_line(self.original, projected, line))
+        else {
+            return;
         };
-        let mut used = used;
-        used[index] = true;
-        let restore = |formatted: String| restore(projection.restore(&formatted)?);
-        if let Some(formatted) =
-            try_projections(projection.source(), engine, count - 1, used, &restore)?
-        {
-            return Ok(Some(formatted));
+        let mut furthest = self.furthest.borrow_mut();
+        if furthest.line.is_none_or(|furthest| line > furthest) {
+            *furthest = SkipReason::new(reason.message, Some(line));
         }
     }
-    Ok(None)
+
+    fn run(
+        &self,
+        source: &'a str,
+        count: usize,
+        used: [bool; KINDS.len()],
+        restore: &dyn Fn(String) -> Option<String>,
+    ) -> io::Result<Option<String>> {
+        if count == 0 {
+            return match format_template(source, self.engine)? {
+                FormatResult::Formatted(formatted) => Ok(restore(formatted)),
+                FormatResult::Skipped(reason) => {
+                    self.record_failure(source, reason);
+                    Ok(None)
+                }
+            };
+        }
+
+        for index in 0..KINDS.len() {
+            if used[index] {
+                continue;
+            }
+            let Some(projected) = self.project(index, source) else {
+                continue;
+            };
+            let mut used = used;
+            used[index] = true;
+            let restore = |formatted: String| restore(projected.projection.restore(&formatted)?);
+            if let Some(formatted) = self.run(projected.source, count - 1, used, &restore)? {
+                return Ok(Some(formatted));
+            }
+        }
+        Ok(None)
+    }
+}
+
+// Projections can add or remove lines, so locate the failing line by its text.
+fn original_line(original: &str, projected: &str, line: usize) -> Option<usize> {
+    let text = projected.lines().nth(line.checked_sub(1)?)?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    original
+        .lines()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.trim() == text)
+        .map(|(index, _)| index + 1)
+        .min_by_key(|candidate| candidate.abs_diff(line))
 }

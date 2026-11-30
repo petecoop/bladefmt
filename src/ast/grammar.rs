@@ -50,7 +50,15 @@ pub(crate) fn split_directive(line: &str) -> Option<(&str, &str)> {
             end += 2 + length;
         }
     }
-    Some((&directive[..end], directive[end..].trim_start()))
+    let name = &directive[..end];
+    // Laravel only reads arguments after spaces or tabs. A condition is the
+    // exception: without its arguments it cannot compile, so join the next line.
+    let arguments = if space_before_arguments(name) {
+        directive[end..].trim_start()
+    } else {
+        directive[end..].trim_start_matches([' ', '\t'])
+    };
+    Some((name, arguments))
 }
 
 pub(super) fn directive_head(source: &str) -> Option<Directive<'_>> {

@@ -16,6 +16,20 @@ fn main() {
             println!("cargo:rerun-if-changed={path}");
         }
     }
-    let commit = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=BLADEFMT_COMMIT={commit}");
+    println!("cargo:rustc-env=BLADEFMT_VERSION={}", version());
+}
+
+fn version() -> String {
+    let package_version = env!("CARGO_PKG_VERSION");
+    let Some(commit) = git(&["rev-parse", "--short", "HEAD"]) else {
+        return package_version.to_owned();
+    };
+    let release_tag = format!("v{package_version}");
+    let tagged = git(&["tag", "--points-at", "HEAD"])
+        .is_some_and(|tags| tags.lines().any(|tag| tag == release_tag));
+    if tagged {
+        package_version.to_owned()
+    } else {
+        format!("{package_version}-dev ({commit})")
+    }
 }

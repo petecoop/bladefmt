@@ -1,4 +1,5 @@
 mod paths;
+mod self_update;
 
 use std::env;
 use std::ffi::OsString;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use bladefmt::{FormatResult, Formatter, SkipReason};
+use bladefmt::{ConfigCache, FormatResult, Formatter, SkipReason};
 use rayon::prelude::*;
 
 const THREADS_ENV: &str = "BLADEFMT_THREADS";
@@ -18,6 +19,7 @@ const WORKER_STACK_BYTES: usize = 12 * 1024 * 1024;
 const HELP: &str = "\
 Usage: bladefmt [--check | --write] [--config PATH] [--threads N] [PATH]...
        bladefmt [--config PATH] --stdin-filepath FILE.blade.php
+       bladefmt self-update [VERSION]
        bladefmt version | -v | --version
 
 PATH accepts files, directories, and quoted globs. Prefix an exclusion with
@@ -31,7 +33,10 @@ and exit 1, or --stdin-filepath to format a buffer to stdout. Use
 Format files in parallel on one thread per CPU. Use --threads N or the
 BLADEFMT_THREADS environment variable to set the thread count; the flag takes
 precedence and 0 means one per CPU. A single file or stdin is formatted on the
-current thread.";
+current thread.
+
+Use self-update to install the latest release, or VERSION, when bladefmt was
+installed with the standalone installer.";
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -51,10 +56,20 @@ struct Options {
 enum Command {
     Format(Options),
     Help,
+    SelfUpdate(Option<String>),
     Version,
 }
 
-fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.peekable();
+    if args.peek().is_some_and(|arg| arg == "self-update") {
+        args.next();
+        let version = args.next().map(|arg| arg.to_string_lossy().into_owned());
+        if let Some(extra) = args.next() {
+            return Err(format!("unexpected argument {}", extra.to_string_lossy()));
+        }
+        return Ok(Command::SelfUpdate(version));
+    }
     let mut mode = None;
     let mut targets = Vec::new();
     let mut stdin_path = None;
@@ -156,8 +171,13 @@ fn worker_count(configured: Option<NonZeroUsize>, file_count: usize) -> usize {
     requested.min(file_count).max(1)
 }
 
-fn format_source(source: &str, path: &Path, config: Option<&Path>) -> io::Result<FormatResult> {
-    Formatter::from_path(path, config)?.format_with_outcome(source)
+fn format_source(
+    source: &str,
+    path: &Path,
+    config: Option<&Path>,
+    cache: &ConfigCache,
+) -> io::Result<FormatResult> {
+    Formatter::from_path_cached(path, config, cache)?.format_with_outcome(source)
 }
 
 fn report_skip(path: &Path, reason: &SkipReason) {
@@ -176,7 +196,7 @@ fn run(options: Options) -> io::Result<ExitCode> {
     if let Some(path) = options.stdin_path {
         let mut source = String::new();
         io::stdin().read_to_string(&mut source)?;
-        let output = match format_source(&source, &path, config)? {
+        let output = match format_source(&source, &path, config, &ConfigCache::default())? {
             FormatResult::Formatted(output) => output,
             FormatResult::Skipped(reason) => {
                 report_skip(&path, &reason);
@@ -239,7 +259,8 @@ fn format_files(
     mode: Mode,
     workers: usize,
 ) -> io::Result<Vec<io::Result<FileOutcome>>> {
-    let format = |path: &PathBuf| format_file(path, config, mode);
+    let cache = ConfigCache::default();
+    let format = |path: &PathBuf| format_file(path, config, &cache, mode);
     if workers == 1 {
         return Ok(files.iter().map(format).collect());
     }
@@ -251,9 +272,14 @@ fn format_files(
     Ok(pool.install(|| files.par_iter().map(format).collect()))
 }
 
-fn format_file(path: &Path, config: Option<&Path>, mode: Mode) -> io::Result<FileOutcome> {
+fn format_file(
+    path: &Path,
+    config: Option<&Path>,
+    cache: &ConfigCache,
+    mode: Mode,
+) -> io::Result<FileOutcome> {
     let source = fs::read_to_string(path)?;
-    let output = match format_source(&source, path, config)? {
+    let output = match format_source(&source, path, config, cache)? {
         FormatResult::Formatted(output) => output,
         FormatResult::Skipped(reason) => return Ok(FileOutcome::Skipped(reason)),
     };
@@ -274,9 +300,10 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(Command::Version) => {
-            println!("bladefmt ({})", env!("BLADEFMT_COMMIT"));
+            println!("bladefmt {}", env!("BLADEFMT_VERSION"));
             return ExitCode::SUCCESS;
         }
+        Ok(Command::SelfUpdate(version)) => self_update::run(version),
         Err(error) => Err(format!("{error}\n\n{HELP}")),
     };
     match result {

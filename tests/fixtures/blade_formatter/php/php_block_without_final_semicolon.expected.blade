@@ -1,0 +1,10 @@
+@php
+    $colorClasses = match ($method) {
+        'GET' => 'text-purple-400',
+        default => 'text-gray-400',
+    };
+@endphp
+<span class="{{ $colorClasses }}">{{ $method }}</span>
+@php
+    $label = strtoupper($method); // shown in the badge
+@endphp

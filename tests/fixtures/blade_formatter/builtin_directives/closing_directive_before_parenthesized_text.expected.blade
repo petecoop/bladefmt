@@ -1,0 +1,12 @@
+<ul>
+    @foreach ($conflicts as $conflict)
+        <li>
+            @if ($conflict['internal'])
+                <strong>{{ $conflict['name'] }}</strong>
+            @else
+                <a href="{{ $conflict['link'] }}">{{ $conflict['name'] }}</a>
+            @endif
+            ({{ $conflict['type'] }})
+        </li>
+    @endforeach
+</ul>

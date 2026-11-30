@@ -1,0 +1,20 @@
+<section
+    x-data="{
+        loading: false,
+        init() {
+            @if (isset($_instance))
+                Livewire.hook('commit', ({ component, succeed }) => {
+                    if (component.id === $wire.__instance.id) { succeed(() => this.loading = false) }
+                })
+            @elseif ($polling)
+            @else
+                this.loading=true
+            @endif
+            @foreach ($events as $event)
+            window.addEventListener('refresh', () => this.refresh())
+            @endforeach
+        }
+    }"
+>
+    {{ $slot }}
+</section>

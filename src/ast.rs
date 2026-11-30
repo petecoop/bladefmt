@@ -9,7 +9,7 @@ pub(crate) mod grammar;
 pub(crate) mod inline;
 pub(crate) mod template;
 
-pub(crate) use attributes::{Alpine, AlpineBladeValue, AlpineFor, AttributeKind, ElementKind};
+pub(crate) use attributes::{Alpine, AlpineFor, AttributeKind, ElementKind};
 pub(crate) use comments::{has_ignore_file_marker, ignored_spans};
 pub(crate) use directives::{
     Block as DirectiveBlock, Directives, Event as DirectiveEvent, Header as DirectiveHeader,

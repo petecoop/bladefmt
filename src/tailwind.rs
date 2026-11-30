@@ -199,28 +199,6 @@ fn screen_width(value: &str) -> Option<f64> {
 }
 
 impl Config {
-    pub fn find(source: &Path) -> io::Result<Option<Self>> {
-        let source = std::path::absolute(source)?;
-        for directory in source.ancestors().skip(1) {
-            for name in [
-                "tailwind.config.js",
-                "tailwind.config.cjs",
-                "tailwind.config.mjs",
-                "tailwind.config.json",
-            ] {
-                let path = directory.join(name);
-                if path.try_exists()? {
-                    return match Self::from_path(&path) {
-                        // Automatically discovered configs can contain executable JavaScript.
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
-                        result => result.map(Some),
-                    };
-                }
-            }
-        }
-        Ok(None)
-    }
-
     pub fn from_path(path: &Path) -> io::Result<Self> {
         let text = fs::read_to_string(path)?;
         let options = if path.extension().and_then(|name| name.to_str()) == Some("json") {

@@ -1,0 +1,12 @@
+<button x-on:click="
+open = !open;
+@can('update', $post)
+editing = true
+@endcan
+">Edit</button>
+<button x-on:click="
+open = !open
+@can('update', $post)
+editing = true
+@endcan
+">Edit</button>

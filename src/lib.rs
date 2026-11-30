@@ -2,6 +2,7 @@
 
 mod alpine;
 mod ast;
+mod config_cache;
 mod editorconfig;
 mod engine;
 mod format;
@@ -12,6 +13,7 @@ use std::{io, path::Path};
 
 use engine::Engine;
 
+pub use config_cache::ConfigCache;
 pub use format::{FormatResult, SkipReason};
 
 /// Format a Blade template with the built-in settings.
@@ -61,6 +63,22 @@ impl Formatter {
     pub fn from_path(path: &Path, config: Option<&Path>) -> io::Result<Self> {
         Ok(Self {
             engine: Engine::load(path, config)?,
+        })
+    }
+
+    /// Resolve project settings like [`Formatter::from_path`], sharing
+    /// configuration lookups with other formatters that use the same cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if configuration cannot be read or is invalid.
+    pub fn from_path_cached(
+        path: &Path,
+        config: Option<&Path>,
+        cache: &ConfigCache,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            engine: Engine::load_cached(path, config, cache)?,
         })
     }
 

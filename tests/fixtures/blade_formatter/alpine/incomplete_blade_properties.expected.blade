@@ -1,5 +1,5 @@
 <div x-data="{text:'@js($value)',count:1+2}"></div>
-<div x-data="{value:@js($value)+1,count:1+2}"></div>
-<div x-data="{value:@js($value).live,count:1+2}"></div>
-<div x-data="{text:{{ $text }},count:1+2}"></div>
-<div x-data="{value:@json($value),count:1+2}"></div>
+<div x-data="{ value: @js($value) + 1, count: 1 + 2 }"></div>
+<div x-data="{ value: @js($value).live, count: 1 + 2 }"></div>
+<div x-data="{ text: {{ $text }}, count: 1 + 2 }"></div>
+<div x-data="{ value: @json($value), count: 1 + 2 }"></div>

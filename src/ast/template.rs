@@ -403,18 +403,32 @@ impl<'a> ParsedTemplate<'a> {
         }
 
         if let Some(chain) = tree.first_unclosed() {
+            let opening = chain.opening().source;
+            let mut message = format!(
+                "unclosed @{} block; expected {}",
+                chain.name,
+                chain
+                    .ends
+                    .iter()
+                    .map(|end| format!("@{end}"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+            if let Some(after) = source_lines
+                .offset(opening)
+                .map(|start| start + opening.len())
+                && let Some(hidden) = hidden_closer(source, after, &chain.ends)
+            {
+                message.push_str(&format!(
+                    "; @{} on line {} is inside a tag or quoted value that starts on line {}",
+                    hidden.name,
+                    source_lines.line_at(hidden.offset),
+                    hidden.since
+                ));
+            }
             return Err(ParseError {
-                message: format!(
-                    "unclosed @{} block; expected {}",
-                    chain.name,
-                    chain
-                        .ends
-                        .iter()
-                        .map(|end| format!("@{end}"))
-                        .collect::<Vec<_>>()
-                        .join(" or ")
-                ),
-                line: source_lines.line(chain.opening().source),
+                message,
+                line: source_lines.line(opening),
             });
         }
         Ok(Self {
@@ -445,6 +459,15 @@ impl<'a> SourceLines<'a> {
         Self { source, starts }
     }
 
+    pub(crate) fn offset(&self, fragment: &str) -> Option<usize> {
+        let offset = (fragment.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
+        (offset.checked_add(fragment.len())? <= self.source.len()).then_some(offset)
+    }
+
+    pub(crate) fn line_at(&self, offset: usize) -> usize {
+        self.starts.partition_point(|start| *start <= offset)
+    }
+
     pub(crate) fn line(&self, fragment: &str) -> Option<usize> {
         let offset = (fragment.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
         if offset.checked_add(fragment.len())? > self.source.len() {
@@ -454,8 +477,50 @@ impl<'a> SourceLines<'a> {
     }
 }
 
+// A stray quote or unterminated tag can hide the closing directive from the
+// parser. Report the closer and the line where the hiding context began.
+struct HiddenCloser<'e> {
+    name: &'e str,
+    offset: usize,
+    since: usize,
+}
+
+fn hidden_closer<'e>(source: &str, after: usize, ends: &'e [String]) -> Option<HiddenCloser<'e>> {
+    let (name, offset) = ends.iter().find_map(|end| {
+        let offset = after + source[after..].find(&format!("@{end}"))?;
+        Some((end.as_str(), offset))
+    })?;
+    let mut tag = OpenTag::default();
+    let mut hidden_since = None;
+    let mut line_start = 0;
+    for (index, line) in source[..offset].split_inclusive('\n').enumerate() {
+        let consumed = &line[..line.len().min(offset - line_start)];
+        let was_hidden = tag.inside;
+        tag.consume(consumed);
+        if tag.inside && !was_hidden {
+            hidden_since = Some(index + 1);
+        }
+        line_start += line.len();
+    }
+    tag.inside.then_some(HiddenCloser {
+        name,
+        offset,
+        since: hidden_since?,
+    })
+}
+
 pub(crate) fn has_blade_syntax(source: &str) -> bool {
     has_blade_syntax_in_tag(source, false)
+}
+
+/// Like [`has_blade_syntax`] for embedded code, where CSS at-rules are text.
+pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
+    source.contains("{{")
+        || source.contains("{!!")
+        || source.contains("<?")
+        || source
+            .match_indices('@')
+            .any(|(index, _)| !starts_css_at_rule(&source[index..]) && directive_at(source, index))
 }
 
 pub(super) fn has_blade_syntax_in_tag(source: &str, inside_tag: bool) -> bool {
@@ -492,6 +557,10 @@ pub(super) fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) 
         ..OpenTag::default()
     };
     tag.consume(&source[..index]);
+    let in_code = tag.inside || tag.in_script_body() || tag.in_style_body();
+    if in_code && starts_css_at_rule(&source[index..]) {
+        return false;
+    }
     if tag.inside {
         if let Some(quote) = tag.quote
             && let Some((_, value)) = source[..index].rsplit_once(quote)
@@ -526,7 +595,7 @@ pub(super) fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) 
 }
 
 pub(crate) fn split_line(source: &str) -> (&str, &str) {
-    let Some(end) = source.find(['\r', '\n']) else {
+    let Some(end) = memchr::memchr2(b'\r', b'\n', source.as_bytes()) else {
         return (source, "");
     };
     let separator = if source[end..].starts_with("\r\n") {
@@ -774,7 +843,12 @@ pub(super) fn markup_end(source: &str) -> Option<usize> {
     }
     let mut offset = source.len() - tag.len();
     let mut quote = None;
-    while let Some(character) = source[offset..].chars().next() {
+    while let Some(skipped) = source.as_bytes()[offset..]
+        .iter()
+        .position(|byte| matches!(byte, b'@' | b'{' | b'\'' | b'"' | b'>'))
+    {
+        offset += skipped;
+        let character = char::from(source.as_bytes()[offset]);
         if let Some((_, len)) = Echo::parse(&source[offset..]) {
             offset += len;
             continue;
@@ -783,7 +857,7 @@ pub(super) fn markup_end(source: &str) -> Option<usize> {
             offset += directive.source.len();
             continue;
         }
-        offset += character.len_utf8();
+        offset += 1;
         match quote {
             Some(delimiter) if character == delimiter => quote = None,
             None if matches!(character, '\'' | '"') => quote = Some(character),
@@ -816,7 +890,7 @@ impl OpenTag {
     // This cursor only selects candidates. The HTML tree checks the actual
     // attribute spans and rejects a chain that crosses an element or value.
     pub(super) fn consume(&mut self, mut text: &str) {
-        while let Some(character) = text.chars().next() {
+        while !text.is_empty() {
             if self.comment {
                 let Some((_, after)) = text.split_once("-->") else {
                     return;
@@ -843,7 +917,12 @@ impl OpenTag {
                 text = end;
                 continue;
             }
-            let rest = &text[character.len_utf8()..];
+            let Some(offset) = self.next_significant_byte(text) else {
+                return;
+            };
+            text = &text[offset..];
+            let character = char::from(text.as_bytes()[0]);
+            let rest = &text[1..];
             if !self.inside && text.starts_with("<!--") {
                 self.comment = true;
                 text = &text[4..];
@@ -857,9 +936,7 @@ impl OpenTag {
                     None if character == '>' => self.inside = false,
                     _ => {}
                 }
-            } else if character == '<'
-                && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            {
+            } else if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
                 self.inside = true;
                 let name = rest
                     .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
@@ -870,6 +947,19 @@ impl OpenTag {
                     .find(|raw| name.eq_ignore_ascii_case(raw));
             }
             text = rest;
+        }
+    }
+
+    // Every byte the tag cursor reacts to is ASCII, so the offset is a char boundary.
+    fn next_significant_byte(self, text: &str) -> Option<usize> {
+        let bytes = text.as_bytes();
+        match (self.inside, self.quote) {
+            (false, _) => memchr::memchr(b'<', bytes),
+            (true, Some(quote)) => memchr::memchr(quote as u8, bytes),
+            (true, None) if self.raw_text.is_some() => bytes
+                .iter()
+                .position(|byte| matches!(byte, b'\'' | b'"' | b'>' | b'/')),
+            (true, None) => memchr::memchr3(b'\'', b'"', b'>', bytes),
         }
     }
 }
@@ -1034,7 +1124,7 @@ pub(super) fn directive_at_in_context(source: &str, index: usize, tag: OpenTag) 
     if starts_css_at_rule(&source[index..]) {
         let mut context = tag;
         context.consume(&source[..index]);
-        if context.in_style_body() {
+        if context.in_style_body() || context.in_script_body() {
             return false;
         }
     }

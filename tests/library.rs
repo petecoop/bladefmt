@@ -113,6 +113,31 @@ fn skip_diagnostics_locate_the_original_blade_construct() {
             2,
             "ambiguous component binding `:missing`",
         ),
+        (
+            "<div>\n@isset($actions)\n{{ $actions }}\n@else\n<p>{{ $description }}</span></p>\n@endisset\n</div>\n",
+            5,
+            "unexpected end tag `</span>`",
+        ),
+        (
+            "<div>\n<x-slot:title>Title</x-slot>\n@if ($open)\n<section>\n@endif\n</section>\n</div>\n",
+            5,
+            "`@if ($open)` and this directive are in different HTML elements",
+        ),
+        (
+            "<div>\n@if ($open)\n<button wire:click='stop(true)''>\nStop\n</button>\n@endif\n</div>\n",
+            2,
+            "@endif on line 6 is inside a tag or quoted value that starts on line 3",
+        ),
+        (
+            "<div>\nType <span>{{</span> to reference\n</div>\n",
+            2,
+            "unterminated or unsupported Blade echo",
+        ),
+        (
+            "<div>\n<span class=@if($active) active @endif>Hi</span>\n</div>\n",
+            2,
+            "Blade block directive in an unquoted attribute value",
+        ),
     ];
     let formatter = Formatter::new();
     for (source, line, message) in cases {

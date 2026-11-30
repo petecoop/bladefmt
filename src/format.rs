@@ -30,6 +30,7 @@ mod inline;
 pub(crate) mod layout;
 mod paired_tags;
 mod raw_markup;
+pub(crate) mod script;
 pub(crate) use crate::ast::template::{has_blade_syntax, split_line};
 pub(crate) use blade_only::{TextTemplate, text_template_for_path};
 use component::{component_bindings, is_variable_name};
@@ -80,13 +81,10 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     if let Some(kind) = blade_only::detect(source, engine) {
         return blade_only::format(source, kind, engine);
     }
-    let result = format_template(source, engine)?;
-    if matches!(result, FormatResult::Skipped(_))
-        && let Some(restored) = fallback::format(source, engine)?
-    {
-        return Ok(FormatResult::Formatted(restored));
+    match format_template(source, engine)? {
+        FormatResult::Skipped(reason) => fallback::format(source, engine, reason),
+        formatted => Ok(formatted),
     }
-    Ok(result)
 }
 
 fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
@@ -168,9 +166,9 @@ fn format_projection(
     } else {
         HtmlishVariant::Html
     };
-    let alpine_values = projection.inline.alpine_values(&engine.php);
+    let alpine_fragments = projection.inline.alpine_fragments();
     let context = MarkupContext {
-        alpine_values: &alpine_values,
+        alpine_fragments,
         ..MarkupContext::default()
     };
     if let Some(ast) = projection.inline.ast_layout(&projection.html, engine)
@@ -183,6 +181,7 @@ fn format_projection(
                 ..context
             },
         )
+        && let Some(formatted) = crate::alpine::unwrap_blade_blocks(&formatted, alpine_fragments)
     {
         let formatted = component_bindings(&formatted, engine, true).unwrap_or(formatted);
         if let Some(restored) = projection.restore(&formatted, engine, &ast.fragments) {
@@ -191,7 +190,15 @@ fn format_projection(
     }
     let layout = engine.format_markup(&projection.html, variant, context);
     let formatted = match layout {
-        Ok(formatted) => formatted,
+        Ok(formatted) => match crate::alpine::unwrap_blade_blocks(&formatted, alpine_fragments) {
+            Some(formatted) => formatted,
+            None => {
+                return Ok(FormatResult::Skipped(SkipReason::new(
+                    "could not restore Blade blocks in Alpine code",
+                    None,
+                )));
+            }
+        },
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return Ok(FormatResult::Skipped(SkipReason::new(
                 "template could not be parsed as independent HTML fragments",
@@ -409,12 +416,17 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             },
         )
         .map_err(|error| {
+            let label = error
+                .labels
+                .first()
+                .map(|label| (label.offset() as usize, label.len() as usize));
+            let snippet = label
+                .and_then(|(offset, len)| masked.get(offset..offset + len))
+                .filter(|text| text.len() <= 80 && !text.contains(['\r', '\n']))
+                .filter(|text| !text.contains(MARKER) && !text.contains(inline::MARKER));
             SkipReason::new(
-                format!("template HTML could not be parsed: {error}"),
-                error
-                    .labels
-                    .first()
-                    .and_then(|label| location(label.offset() as usize)),
+                html_error_message(&error.to_string(), snippet),
+                label.and_then(|(offset, _)| location(offset)),
             )
         })?;
         // Every sentinel must be a whole HTML comment in normal markup. In
@@ -558,11 +570,24 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 return Err(issue(boundary.line));
             }
 
+            let opening = related_opening(boundary.kind);
             if !record_parent(boundary, &mut parents, parent) {
-                return Err(SkipReason::new(
-                    "Blade branches cross HTML tag boundaries",
-                    boundary.line,
-                ));
+                let line = boundary.line;
+                let opener = opening.and_then(|index| match self.boundaries.get(index)?.text {
+                    BoundaryText::Line(text)
+                    | BoundaryText::BareCustomDirective(text)
+                    | BoundaryText::Directive { source: text, .. } => {
+                        Some(text.trim()).filter(|text| text.len() <= 80 && !text.contains('\n'))
+                    }
+                    _ => None,
+                });
+                let message = match opener {
+                    Some(opener) => format!(
+                        "Blade branches cross HTML tag boundaries; `{opener}` and this directive are in different HTML elements"
+                    ),
+                    None => "Blade branches cross HTML tag boundaries".to_owned(),
+                };
+                return Err(SkipReason::new(message, line));
             }
             if !matches!(boundary.kind, BoundaryKind::Literal) {
                 let layout = match &parsed.root[parent].kind {
@@ -584,6 +609,15 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             .validate(parsed.root, parsed.source, &embedded_bodies)
             .filter(|_| parents.len() == self.boundaries.len() && style_rules == self.style_rules)
         else {
+            if let Some(offset) = self
+                .inline
+                .unquoted_block_directive(parsed.root, parsed.source)
+            {
+                return Err(SkipReason::new(
+                    "Blade block directive in an unquoted attribute value; quote the value",
+                    location(offset),
+                ));
+            }
             return Err(issue(None));
         };
         self.inline.use_validated(validated);
@@ -889,14 +923,41 @@ impl Boundary<'_, '_> {
     }
 }
 
-fn record_parent(boundary: &Boundary<'_, '_>, parents: &mut Vec<NodeId>, parent: NodeId) -> bool {
-    // Branches must share a parent. This detects crossings accepted via HTML's optional end tags.
-    let related = match boundary.kind {
+// Parser spans index the projected HTML, so name the source text instead.
+fn html_error_message(error: &str, snippet: Option<&str>) -> String {
+    let error = error
+        .rsplit_once(" at ")
+        .filter(|(_, span)| {
+            span.split_once("..").is_some_and(|(start, end)| {
+                [start, end]
+                    .iter()
+                    .all(|offset| offset.parse::<usize>().is_ok())
+            })
+        })
+        .map_or(error, |(message, _)| message);
+    let error = error.strip_prefix("Syntax error: ").unwrap_or(error);
+    match snippet {
+        Some(snippet) if !snippet.trim().is_empty() => {
+            format!(
+                "template HTML could not be parsed: {error} `{}`",
+                snippet.trim()
+            )
+        }
+        _ => format!("template HTML could not be parsed: {error}"),
+    }
+}
+
+fn related_opening(kind: BoundaryKind) -> Option<usize> {
+    match kind {
         BoundaryKind::Switch(related) | BoundaryKind::Close(related) => Some(related.opening),
         BoundaryKind::OpenCase { switch } => Some(switch),
         _ => None,
-    };
-    if related.is_some_and(|index| parents.get(index) != Some(&parent)) {
+    }
+}
+
+fn record_parent(boundary: &Boundary<'_, '_>, parents: &mut Vec<NodeId>, parent: NodeId) -> bool {
+    // Branches must share a parent. This detects crossings accepted via HTML's optional end tags.
+    if related_opening(boundary.kind).is_some_and(|index| parents.get(index) != Some(&parent)) {
         return false;
     }
     parents.push(parent);

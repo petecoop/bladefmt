@@ -2,6 +2,10 @@
 // with bladefmt-specific expectations and additional bladefmt regressions.
 fixture_cases! {
     alpine {
+        (blade_blocks_in_data_methods),
+        (blade_blocks_in_handler_statements),
+        (blade_in_alpine_code),
+        (blade_blocks_between_data_properties),
         (core_directives, r#"{"wrapLineLength":88}"#),
         (intersect_directives, r#"{"wrapLineLength":88}"#),
         (factory_call_blade_values, r#"{"indentSize":2,"wrapLineLength":60}"#),
@@ -37,7 +41,8 @@ fixture_cases! {
         (zero_attribute_wrap_threshold, r#"{"wrapAttributes":"force-expand-multiline","useTabs":true,"endOfLine":"crlf","wrapAttributesMinAttrs":0}"#),
         (scoped_package_urls_and_raw_title),
         (svg_echoes_and_attribute_spreads),
-        (svg_unquoted_echo, r#"{"expectPreserved":"The echo supplies an unquoted SVG attribute value"}"#),
+        (svg_unquoted_echo),
+        (unquoted_echo_values),
         (svg_conditional_attributes),
         (dynamic_attribute_names),
         (long_inline_directive_arguments, r#"{"wrapLineLength":100}"#),
@@ -48,6 +53,7 @@ fixture_cases! {
         (format_simple_html_tag),
     }
     behaviour {
+        (preformatted_text_with_blade_loop),
         (not_clear_inline_level_directive),
         (not_clear_php_code_inside_inline_php_directive),
         (indent_correctly_even_if_inline_directive_and_div_tags_are_mixed),
@@ -103,6 +109,7 @@ fixture_cases! {
         (php_delimiters_in_strings_and_comments, r#"{"singleAttributePerLine":true,"singleQuote":true,"semi":false,"wrapLineLength":64}"#),
     }
     builtin_directives {
+        (closing_directive_before_parenthesized_text),
         (authorization_branches_with_nested_php),
         (include_without_arguments, r#"{"expectPreserved":"@include requires arguments"}"#),
         (auth),
@@ -252,6 +259,7 @@ fixture_cases! {
         (unmatched_custom_closer, r#"{"expectPreserved":"@enddisplayOffer has no matching opener"}"#),
     }
     escape {
+        (escaped_client_echo_after_at),
         (escaped_blade_directive),
     }
     escaped_character {
@@ -345,6 +353,7 @@ fixture_cases! {
         (extra_liners_option, r#"{"extraLiners":[]}"#),
     }
     php {
+        (php_block_without_final_semicolon),
         (template_depth_with_mago_preset, r#"{"indentSize":2,"singleAttributePerLine":true}"#),
         (template_depth_with_mago_preset_tabs, r#"{"indentSize":2,"singleAttributePerLine":true,"useTabs":true}"#),
         (template_depth_with_mago_preset_crlf, r#"{"indentSize":2,"singleAttributePerLine":true,"endOfLine":"crlf"}"#),
@@ -419,6 +428,8 @@ fixture_cases! {
         (keep_format_if_shorthand_attribute_includes_arrow_operator),
     }
     slot {
+        (short_close_with_blade_in_tags),
+        (short_close_with_repaired_markup),
         (named_slot_with_preformatted_echo),
         (conditional_tag_pair_in_named_slot),
         (slot_without_endslot_directive),
@@ -451,6 +462,7 @@ fixture_cases! {
         (unterminated_markdown_echo, r#"{"expectPreserved":"The Markdown mail echo has no closing delimiter"}"#),
     }
     styles {
+        (at_rules_in_alpine_and_script_strings),
         (css_at_rule),
         (css_at_rule_echoes),
         (conditional_css_echoes),

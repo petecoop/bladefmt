@@ -1,8 +1,6 @@
 use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, ObjectProperty, StringLiteral, TemplateElement};
-use oxc_ast_visit::{Visit, walk};
 use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
 use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
@@ -13,9 +11,10 @@ use oxc_htmlish_parser::{
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
+use super::script::{self, BlockRole, CodeFragment};
 use super::{embedded, layout::Layout, normal_markup_context, split_line};
 use crate::ast::{
-    AlpineBladeValue, AttributeKind, DirectiveHeader, Directives, Echo, ElementKind,
+    Alpine, AttributeKind, DirectiveHeader, Directives, Echo, ElementKind,
     grammar::{
         Directive, block_opener, is_attribute_directive, is_custom_leaf, is_leaf,
         is_script_directive, space_before_arguments,
@@ -34,15 +33,19 @@ pub(super) struct InlineProjection<'parsed, 'a> {
     strings: Vec<Preserved>,
     attributes: Vec<Preserved>,
     script_escapes: Option<ScriptEscapes>,
+    alpine: Vec<(usize, CodeFragment)>,
 }
 
 pub(super) struct ValidatedFragments {
     arguments_on_one_line: Vec<bool>,
+    alpine: Vec<(usize, CodeFragment)>,
 }
 
+#[derive(Clone)]
 struct FragmentChecks {
     seen: Vec<bool>,
     arguments_on_one_line: Vec<bool>,
+    alpine: Vec<(usize, CodeFragment)>,
 }
 
 impl FragmentChecks {
@@ -50,6 +53,7 @@ impl FragmentChecks {
         Self {
             seen: vec![false; count],
             arguments_on_one_line: vec![false; count],
+            alpine: Vec::new(),
         }
     }
 
@@ -69,6 +73,7 @@ impl FragmentChecks {
             .all(|&seen| seen)
             .then_some(ValidatedFragments {
                 arguments_on_one_line: self.arguments_on_one_line,
+                alpine: self.alpine,
             })
     }
 }
@@ -77,6 +82,7 @@ struct Preserved {
     marker: String,
     source: String,
     fragments: Vec<usize>,
+    unquoted: bool,
 }
 
 struct ScriptEscapes {
@@ -248,19 +254,21 @@ fn element_depth(root: &Root<'_>, mut node: Option<NodeId>) -> usize {
 }
 
 #[derive(Clone, Copy)]
-enum Site {
+pub(super) enum Site {
     Text,
     TitleText,
     StyleValue,
     AttributeName,
     AttributeWithValue,
     QuotedValue,
+    QuotedAlpineValue,
     QuotedDataValue,
     QuotedComponentBinding,
     ScriptExpression,
     ScriptString,
     ScriptTemplate,
     ScriptComment,
+    ScriptBlock,
     JsonString,
 }
 
@@ -280,6 +288,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             strings: Vec::new(),
             attributes: Vec::new(),
             script_escapes: None,
+            alpine: Vec::new(),
         }
     }
 
@@ -349,31 +358,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
 
     pub fn is_empty(&self) -> bool {
         self.fragments.is_empty()
-    }
-
-    /// Blade directives that can stand in for an Alpine data property value.
-    pub fn alpine_values(&self, php: &PhpFormatter) -> Vec<(usize, AlpineBladeValue)> {
-        self.fragments
-            .iter()
-            .enumerate()
-            .filter_map(|(index, fragment)| {
-                let Fragment::Directive(directive) = fragment else {
-                    return None;
-                };
-                let name = &directive.keyword;
-                let arguments = directive.arguments;
-                let kind = match name.as_str() {
-                    "js" => AlpineBladeValue::Js,
-                    "entangle" => AlpineBladeValue::Entangle,
-                    _ => return None,
-                };
-                if arguments.contains(['"', '\r', '\n']) {
-                    return None;
-                }
-                let printed = php.arguments(name, arguments, "", "\n")?;
-                (!printed.contains(['"', '\r', '\n'])).then_some((index, kind))
-            })
-            .collect()
     }
 
     /// Lift supported echoes out of the projection before it reaches Oxc's
@@ -544,8 +528,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         Some(output)
     }
 
-    pub fn use_validated(&mut self, validated: ValidatedFragments) {
+    pub fn use_validated(&mut self, mut validated: ValidatedFragments) {
         self.arguments_on_one_line = validated.arguments_on_one_line;
+        validated.alpine.sort_unstable_by_key(|(index, _)| *index);
+        self.alpine = validated.alpine;
+    }
+
+    /// Fragments that Alpine code validated like a script body.
+    pub fn alpine_fragments(&self) -> &[(usize, CodeFragment)] {
+        &self.alpine
     }
 
     pub fn validate(
@@ -628,7 +619,16 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         ) {
                             return None;
                         }
+                        let checked_as_code = match (owner.attribute(name), attribute.value) {
+                            (AttributeKind::Alpine(kind), Some(value))
+                                if value.quote != Quote::None =>
+                            {
+                                self.validate_alpine(value.span.slice(source), kind, &mut checks)
+                            }
+                            _ => false,
+                        };
                         if let Some(value) = attribute.value
+                            && !checked_as_code
                             && !self.record_fragments(
                                 value.span.slice(source),
                                 if name == "x-data" && value.quote == Quote::Double {
@@ -637,11 +637,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                     && owner.attribute(name) == AttributeKind::BladeBinding
                                 {
                                     Site::QuotedComponentBinding
+                                } else if value.quote != Quote::None
+                                    && matches!(owner.attribute(name), AttributeKind::Alpine(_))
+                                {
+                                    Site::QuotedAlpineValue
                                 } else {
                                     Site::QuotedValue
                                 },
                                 &mut checks,
-                                || value.quote != Quote::None && markup_context,
+                                || markup_context,
                             )
                         {
                             return None;
@@ -673,13 +677,16 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         for node in &parsed.nodes {
             if let NodeKind::Element(element) = &node.kind {
                 for attribute in &element.attributes {
-                    if attribute
-                        .value
-                        .is_some_and(|value| value.span.slice(html).contains(MARKER))
+                    if let Some(value) = attribute.value
+                        && value.span.slice(html).contains(MARKER)
                     {
                         let text = attribute.span().slice(html);
                         let marker = format!("__bladefmt_attribute_{}__", self.attributes.len());
-                        self.attributes.push(self.preserve(text, marker)?);
+                        let preserved = Preserved {
+                            unquoted: value.quote == Quote::None,
+                            ..self.preserve(text, marker)?
+                        };
+                        self.attributes.push(preserved);
                     }
                 }
             }
@@ -701,9 +708,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 continue;
             };
             let script = Parser::new(&allocator, body, source_type).parse();
-            let mut strings = LiteralStrings::default();
-            strings.visit_program(&script.program);
-            for (start, end) in strings.spans {
+            for (start, end) in script::marker_strings(&script.program) {
                 spans.push((
                     node.span.start as usize + start,
                     node.span.start as usize + end,
@@ -776,6 +781,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             .then_some(())
     }
 
+    fn preserved_attribute(&self, attribute: &str) -> Option<&Preserved> {
+        let fragments = self.preserve(attribute, String::new())?.fragments;
+        self.attributes
+            .iter()
+            .find(|item| item.fragments == fragments)
+    }
+
     fn preserve(&self, mut text: &str, marker: String) -> Option<Preserved> {
         let mut source = String::new();
         let mut fragments = Vec::new();
@@ -801,6 +813,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             marker,
             source,
             fragments,
+            unquoted: false,
         })
     }
 
@@ -851,10 +864,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         rendered: &[usize],
     ) -> Option<String> {
         if self.attributes.iter().all(|attribute| {
-            attribute
-                .fragments
-                .iter()
-                .all(|fragment| rendered.contains(fragment))
+            !attribute.unquoted
+                && attribute
+                    .fragments
+                    .iter()
+                    .all(|fragment| rendered.contains(fragment))
         }) {
             return Some(html.to_owned());
         }
@@ -878,6 +892,17 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 if value.quote == Quote::None || !text.contains(MARKER) {
                     continue;
                 }
+                // Quoting an unquoted echo can change how its output splits into attributes.
+                if let Some(original) = self.preserved_attribute(attribute.span().slice(&html))
+                    && original.unquoted
+                {
+                    quotes.push((
+                        attribute.span().start as usize,
+                        attribute.span().end as usize,
+                        original.marker.clone(),
+                    ));
+                    continue;
+                }
                 let restored = self.restore_fragments(text, engine, newline, false, &[])?;
                 let preferred = if value.quote == Quote::Single {
                     '\''
@@ -890,11 +915,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 } else if !restored.contains(alternate) {
                     alternate
                 } else {
-                    let original = self.preserve(attribute.span().slice(&html), String::new())?;
-                    let item = self
-                        .attributes
-                        .iter()
-                        .find(|item| item.fragments == original.fragments)?;
+                    let item = self.preserved_attribute(attribute.span().slice(&html))?;
                     quotes.push((
                         attribute.span().start as usize,
                         attribute.span().end as usize,
@@ -1010,18 +1031,132 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     ) -> bool {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, source, source_type).parse();
-        if !parsed.diagnostics.is_empty() {
+        parsed.diagnostics.is_empty()
+            && self.validate_script_markers(
+                source,
+                script::markers(&parsed.program, source),
+                checks,
+            )
+    }
+
+    /// The start of an unquoted attribute value whose Blade block the HTML parser splits.
+    pub fn unquoted_block_directive(&self, root: &Root<'_>, source: &str) -> Option<usize> {
+        root.nodes.iter().find_map(|node| {
+            let NodeKind::Element(element) = &node.kind else {
+                return None;
+            };
+            element.attributes.iter().find_map(|attribute| {
+                let value = attribute.value.filter(|value| value.quote == Quote::None)?;
+                value
+                    .span
+                    .slice(source)
+                    .split(MARKER)
+                    .skip(1)
+                    .filter_map(|marker| self.fragments.get(fragment_index(marker)?.0))
+                    .any(|fragment| {
+                        matches!(fragment, Fragment::Directive(directive)
+                            if !is_leaf(&directive.keyword, directive.arguments))
+                    })
+                    .then_some(attribute.name.start as usize)
+            })
+        })
+    }
+
+    /// Validate Alpine code with Blade like a script body. Unsupported code is
+    /// left to the attribute rules, which keep the value as written.
+    fn validate_alpine(&self, value: &str, kind: Alpine, checks: &mut FragmentChecks) -> bool {
+        if kind == Alpine::For || !value.contains(MARKER) {
             return false;
         }
-        let mut visitor = ScriptExpressions::default();
-        visitor.visit_program(&parsed.program);
-        visitor
-            .markers
-            .extend(parsed.program.comments.iter().filter_map(|comment| {
-                let text = comment.span.source_text(source);
-                text.contains(MARKER).then_some((text, Site::ScriptComment))
-            }));
-        self.validate_script_markers(source, visitor, checks)
+        let Some(code) = crate::alpine::code_of(value) else {
+            return false;
+        };
+        let Some(wrapped) = script::wrap_blocks(&code, |marker| self.block_role(marker)) else {
+            return false;
+        };
+        let allocator = Allocator::default();
+        let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
+        let Some((source, program, offset)) =
+            script::parse_alpine(&allocator, &wrapped.code, statements)
+        else {
+            return false;
+        };
+        let spans: Vec<_> = wrapped
+            .spans
+            .iter()
+            .map(|(start, end)| (start + offset, end + offset))
+            .collect();
+        let comments = source.matches(&format!("/*{MARKER}")).count();
+        if !spans.is_empty()
+            && !script::wrappers_are_blocks(
+                source,
+                SourceType::mjs(),
+                &spans,
+                (MARKER, comments),
+                false,
+            )
+        {
+            return false;
+        }
+        let block_comments: Vec<_> = wrapped
+            .blocks
+            .iter()
+            .map(|marker| script::comment(marker))
+            .collect();
+        let mut markers: Vec<_> = script::markers(&program, source)
+            .into_iter()
+            .filter(|(text, _)| !block_comments.iter().any(|comment| comment == text))
+            .collect();
+        markers.extend(
+            wrapped
+                .blocks
+                .iter()
+                .map(|marker| (marker.as_str(), Site::ScriptBlock)),
+        );
+        if markers
+            .iter()
+            .map(|(marker, _)| marker.matches(MARKER).count())
+            .sum::<usize>()
+            != code.matches(MARKER).count()
+        {
+            return false;
+        }
+        let mut trial = checks.clone();
+        let mut blocks = Directives::default();
+        if !markers.iter().all(|(marker, site)| {
+            self.record_fragments_in(marker, *site, &mut trial, &mut blocks, || true)
+        }) || blocks.current().is_some()
+        {
+            return false;
+        }
+        for marker in code.split(MARKER).skip(1) {
+            let Some((index, _)) = fragment_index(marker) else {
+                return false;
+            };
+            let end = marker
+                .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                .unwrap_or(marker.len());
+            let role = self.block_role(&format!("{MARKER}{}", &marker[..end]));
+            if matches!(self.fragments[index], Fragment::Directive(_)) {
+                trial.arguments_on_one_line[index] = true;
+            }
+            trial
+                .alpine
+                .push((index, role.map_or(CodeFragment::Value, CodeFragment::Block)));
+        }
+        *checks = trial;
+        true
+    }
+
+    fn block_role(&self, marker: &str) -> Option<BlockRole> {
+        let (index, padding) = fragment_index(marker.strip_prefix(MARKER)?)?;
+        if !padding.bytes().all(|byte| byte == b'_') {
+            return None;
+        }
+        let Fragment::Directive(directive) = self.fragments.get(index)? else {
+            return None;
+        };
+        alpine_block(&directive.keyword, directive.arguments)
     }
 
     fn validate_json(
@@ -1041,9 +1176,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let Some(expression) = parsed.expression else {
             return false;
         };
-        let mut visitor = ScriptExpressions::default();
-        visitor.visit_expression(expression);
-        visitor.markers.retain_mut(|(_, site)| {
+        let mut markers = script::expression_markers(expression);
+        markers.retain_mut(|(_, site)| {
             if matches!(site, Site::ScriptString) {
                 *site = Site::JsonString;
                 true
@@ -1051,23 +1185,21 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 false
             }
         });
-        self.validate_script_markers(source, visitor, checks)
+        self.validate_script_markers(source, markers, checks)
     }
 
     fn validate_script_markers(
         &self,
         source: &str,
-        visitor: ScriptExpressions<'_>,
+        markers: Vec<(&str, Site)>,
         checks: &mut FragmentChecks,
     ) -> bool {
-        visitor
-            .markers
+        markers
             .iter()
             .map(|(marker, _)| marker.matches(MARKER).count())
             .sum::<usize>()
             == source.matches(MARKER).count()
-            && visitor
-                .markers
+            && markers
                 .into_iter()
                 .all(|(marker, site)| self.record_fragments(marker, site, checks, || true))
     }
@@ -1160,6 +1292,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     | Fragment::Comment(_),
                     Site::Text
                     | Site::QuotedValue
+                    | Site::QuotedAlpineValue
                     | Site::QuotedDataValue
                     | Site::QuotedComponentBinding,
                 ) => true,
@@ -1196,6 +1329,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     match site {
                         Site::Text => is_leaf(name, arguments) || is_custom_leaf(name, arguments),
                         Site::QuotedValue
+                        | Site::QuotedAlpineValue
                         | Site::QuotedDataValue
                         | Site::QuotedComponentBinding
                             if name != "env"
@@ -1205,11 +1339,21 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                     Site::QuotedDataValue | Site::QuotedComponentBinding
                                 ) || !is_script_directive(name)) =>
                         {
-                            (is_leaf(name, arguments) || !text.contains(['\r', '\n']))
+                            // Alpine code that is not valid JavaScript keeps its lines as written.
+                            let multiline_code =
+                                matches!(site, Site::QuotedAlpineValue | Site::QuotedDataValue);
+                            (is_leaf(name, arguments)
+                                || multiline_code
+                                || !text.contains(['\r', '\n']))
                                 && checks.inline_directive(blocks, directive, index)
                         }
                         Site::QuotedComponentBinding => name == "env" && whole,
                         Site::ScriptExpression => is_script_directive(name) && whole,
+                        Site::ScriptBlock => {
+                            whole
+                                && alpine_block(name, arguments).is_some()
+                                && checks.inline_directive(blocks, directive, index)
+                        }
                         Site::QuotedDataValue => is_script_directive(name),
                         Site::AttributeName => {
                             whole
@@ -1236,6 +1380,48 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         }
         true
     }
+}
+
+// Conditionals and loops can wrap Alpine statements. Bodies of other blocks,
+// such as @php or @switch, are not JavaScript statements.
+fn alpine_block(name: &str, arguments: &str) -> Option<BlockRole> {
+    const BLOCKS: &[&str] = &[
+        "if",
+        "unless",
+        "isset",
+        "empty",
+        "auth",
+        "guest",
+        "env",
+        "production",
+        "can",
+        "cannot",
+        "canany",
+        "foreach",
+        "forelse",
+        "for",
+        "while",
+    ];
+    let has_arguments = !arguments.is_empty();
+    if let Some(block) = name.strip_prefix("end") {
+        return (BLOCKS.contains(&block) && !has_arguments).then_some(BlockRole::Close);
+    }
+    if matches!(name, "else" | "empty") && !has_arguments
+        || matches!(
+            name,
+            "elseif"
+                | "elseauth"
+                | "elseguest"
+                | "elseenv"
+                | "elsecan"
+                | "elsecannot"
+                | "elsecanany"
+        )
+    {
+        return Some(BlockRole::Alternate);
+    }
+    let optional = matches!(name, "auth" | "guest" | "production");
+    (BLOCKS.contains(&name) && (has_arguments || optional)).then_some(BlockRole::Open)
 }
 
 fn comment_fragment(fragment: &Fragment<'_>) -> bool {
@@ -1272,44 +1458,6 @@ fn inline_directive<'a>(
         return true;
     }
     false
-}
-
-#[derive(Default)]
-struct ScriptExpressions<'a> {
-    markers: Vec<(&'a str, Site)>,
-}
-
-impl<'a> Visit<'a> for ScriptExpressions<'a> {
-    fn visit_expression(&mut self, expression: &Expression<'a>) {
-        if let Expression::Identifier(identifier) = expression
-            && identifier.name.starts_with(MARKER)
-        {
-            self.markers
-                .push((identifier.name.as_str(), Site::ScriptExpression));
-        }
-        walk::walk_expression(self, expression);
-    }
-
-    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
-        if !property.shorthand {
-            walk::walk_object_property(self, property);
-        }
-    }
-
-    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
-        if let Some(value) = literal.value.as_str()
-            && value.contains(MARKER)
-        {
-            self.markers.push((value, Site::ScriptString));
-        }
-    }
-
-    fn visit_template_element(&mut self, element: &TemplateElement<'a>) {
-        let raw = element.value.raw.as_str();
-        if raw.contains(MARKER) {
-            self.markers.push((raw, Site::ScriptTemplate));
-        }
-    }
 }
 
 fn script_attribute<'a>(element: &Element<'_>, source: &'a str, name: &str) -> Option<&'a str> {
@@ -1384,23 +1532,5 @@ fn marker_kind(fragment: &Fragment<'_>) -> &'static str {
             }
         }
         _ => "",
-    }
-}
-
-#[derive(Default)]
-struct LiteralStrings {
-    spans: Vec<(usize, usize)>,
-}
-
-impl<'a> Visit<'a> for LiteralStrings {
-    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
-        if literal
-            .value
-            .as_str()
-            .is_some_and(|value| value.contains(MARKER))
-        {
-            self.spans
-                .push((literal.span.start as usize, literal.span.end as usize));
-        }
     }
 }

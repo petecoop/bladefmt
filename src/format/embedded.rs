@@ -2,20 +2,15 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    ArrayExpression, ArrayExpressionElement, BlockStatement, Statement as JsStatement,
-};
-use oxc_ast_visit::{Visit, walk};
 use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
 use oxc_htmlish_parser::ast::{Element, NodeId};
-use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::SourceType;
 
-use super::{Boundary, BoundaryText, MARKER, STYLE_RULE_MARKER, record_parent};
+use super::{Boundary, BoundaryText, MARKER, STYLE_RULE_MARKER, record_parent, script};
 
 pub(super) fn comment(marker: &str) -> String {
-    format!("/*{}*/", &marker[4..marker.len() - 3])
+    script::comment(&marker[4..marker.len() - 3])
 }
 
 #[derive(Clone, Copy, Default)]
@@ -140,11 +135,11 @@ fn project_as(
     }
 
     let valid = match language {
-        Language::Script(source_type) => validate_script(
+        Language::Script(source_type) => script::wrappers_are_blocks(
             &projected,
             source_type,
             &wrapper_spans,
-            comment_count,
+            (MARKER, comment_count),
             matches!(layout, Layout::ScriptArray),
         ),
         Language::Style(variant) => {
@@ -152,58 +147,6 @@ fn project_as(
         }
     };
     valid.then_some(projected)
-}
-
-fn validate_script(
-    projected: &str,
-    source_type: SourceType,
-    wrapper_spans: &[(usize, usize)],
-    comment_count: usize,
-    arrays: bool,
-) -> bool {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, projected, source_type).parse();
-    if !parsed.diagnostics.is_empty()
-        || parsed
-            .program
-            .comments
-            .iter()
-            .filter(|comment| comment.span.source_text(projected).contains(MARKER))
-            .count()
-            != comment_count
-    {
-        return false;
-    }
-    if !arrays {
-        // Removing Blade's temporary blocks must not join expressions or
-        // change ASI. Compare statement spans while retaining source offsets.
-        let mut unwrapped = projected.as_bytes().to_vec();
-        for &(start, end) in wrapper_spans {
-            unwrapped[start] = b' ';
-            unwrapped[end - 1] = b' ';
-        }
-        let unwrapped = String::from_utf8(unwrapped).unwrap();
-        let plain = Parser::new(&allocator, &unwrapped, source_type).parse();
-        if !plain.diagnostics.is_empty() {
-            return false;
-        }
-        let mut wrapped_statements = Statements::default();
-        wrapped_statements.visit_program(&parsed.program);
-        for span in wrapper_spans {
-            wrapped_statements.spans.remove(span);
-        }
-        let mut plain_statements = Statements::default();
-        plain_statements.visit_program(&plain.program);
-        if wrapped_statements.spans != plain_statements.spans {
-            return false;
-        }
-    }
-    let mut blocks = Blocks {
-        spans: HashSet::new(),
-        arrays,
-    };
-    blocks.visit_program(&parsed.program);
-    wrapper_spans.iter().all(|span| blocks.spans.contains(span))
 }
 
 fn validate_style(
@@ -277,46 +220,5 @@ pub(super) fn style_variant(element: &Element<'_>, source: &str) -> Option<CssVa
         Some("scss") => Some(CssVariant::Scss),
         Some("less") => Some(CssVariant::Less),
         _ => None,
-    }
-}
-
-struct Blocks {
-    spans: HashSet<(usize, usize)>,
-    arrays: bool,
-}
-
-impl<'a> Visit<'a> for Blocks {
-    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
-        if !self.arrays {
-            self.spans
-                .insert((block.span.start as usize, block.span.end as usize));
-        }
-        walk::walk_block_statement(self, block);
-    }
-
-    fn visit_array_expression(&mut self, array: &ArrayExpression<'a>) {
-        if self.arrays {
-            // A wrapper must occupy one array item, with its own bracket pair.
-            for item in &array.elements {
-                if let ArrayExpressionElement::ArrayExpression(item) = item {
-                    self.spans
-                        .insert((item.span.start as usize, item.span.end as usize));
-                }
-            }
-        }
-        walk::walk_array_expression(self, array);
-    }
-}
-
-#[derive(Default)]
-struct Statements {
-    spans: HashSet<(usize, usize)>,
-}
-
-impl<'a> Visit<'a> for Statements {
-    fn visit_statement(&mut self, statement: &JsStatement<'a>) {
-        let span = statement.span();
-        self.spans.insert((span.start as usize, span.end as usize));
-        walk::walk_statement(self, statement);
     }
 }

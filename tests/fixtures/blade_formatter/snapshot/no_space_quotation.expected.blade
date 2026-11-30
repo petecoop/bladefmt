@@ -4,7 +4,10 @@
     :class="isHovered && !currently_dragging ? 'opacity-100 delay-50' : 'opacity-0 delay-0'"
     x-data="{ tippyInstance: null }"
     x-init="tippyInstance = window.tippy($root)"
-    x-on:click="tippyInstance.hide(); $dispatch('open-prestation-modal', {{ $task->id }})"
+    x-on:click="
+        tippyInstance.hide();
+        $dispatch('open-prestation-modal', {{ $task->id }});
+    "
 >
     @include('svg.misc.tag')
 </button>
@@ -14,7 +17,10 @@
     :class="isHovered && !currently_dragging ? 'opacity-100 delay-50' : 'opacity-0 delay-0'"
     x-data="{ tippyInstance: null }"
     x-init="tippyInstance = window.tippy($root)"
-    x-on:click="tippyInstance.hide(); $dispatch('open-duration-modal', {{ $task->id }})"
+    x-on:click="
+        tippyInstance.hide();
+        $dispatch('open-duration-modal', {{ $task->id }});
+    "
 >
     @include('svg.misc.extand')
 </button>

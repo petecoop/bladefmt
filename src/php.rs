@@ -132,6 +132,15 @@ impl PhpFormatter {
     }
 
     pub fn block(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
+        self.statements(source, depth, newline).or_else(|| {
+            // The closing tag ends the last statement, so `@php $x = 1 @endphp` is valid.
+            let code = source.trim_end();
+            self.format(&format!("<?php\n{code}\n?>"))?;
+            self.statements(&format!("{code}\n;"), depth, newline)
+        })
+    }
+
+    fn statements(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
         // Let the PHP printer apply the surrounding indentation so it can
         // distinguish code lines from newlines within multiline strings.
         let mut wrapped = String::from("<?php\n");

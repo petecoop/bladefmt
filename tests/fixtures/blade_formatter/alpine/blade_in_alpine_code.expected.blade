@@ -1,0 +1,30 @@
+<div>
+    <button x-on:click="$wire.delete({{ $post->id }})">a</button>
+    <button x-on:click="$wire.delete('{{ $post->id }}')">a</button>
+    <button x-on:click='$wire.delete("{{ $post->id }}")'>a</button>
+    <button x-on:click="alert('it\'s {{ $name }}')">a</button>
+    <button x-on:click="alert(`hi ${name} {{ $name }}`)">a</button>
+    <button x-on:click="go{{ $suffix }}()">a</button>
+    <button
+        x-on:click="
+            open = !open;
+            {{-- toggle --}} count++;
+        "
+    >
+        a
+    </button>
+    <div x-show="count > {{ $limit }} && open"></div>
+    <div x-text="@js($label) + '!'"></div>
+    <div :class="{ active: tab === '{{ $tab }}' }"></div>
+    <div x-data="{ items: @json($items), selected: {{ $selected }} }"></div>
+    <div
+        x-init="
+            @if ($autoload)
+                @if ($eager)
+                    load(true);
+                @endif
+            @else
+            @endif
+        "
+    ></div>
+</div>

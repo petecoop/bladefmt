@@ -1,6 +1,5 @@
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use mago_formatter::{
@@ -28,6 +27,7 @@ use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_span::SourceType;
 use serde::Deserialize;
 
+use crate::config_cache::{ConfigCache, MAGO_CONFIGS, OXFMT_CONFIGS};
 use crate::editorconfig::LayoutSettings;
 use crate::php::PhpFormatter;
 use crate::tailwind;
@@ -49,7 +49,7 @@ pub struct Engine {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MarkupContext<'a> {
     pub(crate) layout: Option<&'a crate::format::layout::Layout>,
-    pub(crate) alpine_values: &'a [(usize, crate::ast::AlpineBladeValue)],
+    pub(crate) alpine_fragments: &'a [(usize, crate::format::script::CodeFragment)],
 }
 
 impl Engine {
@@ -58,14 +58,22 @@ impl Engine {
     }
 
     pub fn load(path: &Path, explicit: Option<&Path>) -> io::Result<Self> {
+        Self::load_cached(path, explicit, &ConfigCache::default())
+    }
+
+    pub fn load_cached(
+        path: &Path,
+        explicit: Option<&Path>,
+        cache: &ConfigCache,
+    ) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
         let layout = LayoutSettings::for_path(&path)?;
         let config_path = match explicit {
             Some(path) => Some(std::path::absolute(path)?),
-            None => find_config(&path, &[".oxfmtrc.json", ".oxfmtrc.jsonc"])?,
+            None => cache.nearest(&path, OXFMT_CONFIGS)?,
         };
-        let mago = match find_config(&path, &["mago.toml"])? {
-            Some(path) => read_config(&path, |source| {
+        let mago = match cache.nearest(&path, MAGO_CONFIGS)? {
+            Some(path) => read_config(cache, &path, |source| {
                 toml::from_str(source)
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
             })?,
@@ -73,12 +81,12 @@ impl Engine {
         };
 
         let oxfmt = match config_path {
-            Some(config_path) => read_config(&config_path, |source| {
+            Some(config_path) => read_config(cache, &config_path, |source| {
                 OxfmtConfig::from_json(source, &path, &config_path)
             })?,
             None => OxfmtConfig::default(),
         };
-        let tailwind = tailwind::Config::find(&path)?;
+        let tailwind = cache.tailwind(&path)?;
         let mut engine = oxfmt.into_engine(layout, mago, tailwind);
         engine.text_template = crate::format::text_template_for_path(&path);
         Ok(engine)
@@ -144,7 +152,7 @@ impl Engine {
                     source,
                     &options,
                     &self.js,
-                    context.alpine_values,
+                    context.alpine_fragments,
                 )
             })
             .flatten();
@@ -349,20 +357,13 @@ impl Engine {
     }
 }
 
-fn find_config(path: &Path, filenames: &[&str]) -> io::Result<Option<PathBuf>> {
-    for directory in path.ancestors().skip(1) {
-        for filename in filenames {
-            let config = directory.join(filename);
-            if config.try_exists()? {
-                return Ok(Some(config));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn read_config<T>(path: &Path, parse: impl FnOnce(&str) -> io::Result<T>) -> io::Result<T> {
-    fs::read_to_string(path)
+fn read_config<T>(
+    cache: &ConfigCache,
+    path: &Path,
+    parse: impl FnOnce(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    cache
+        .read(path)
         .and_then(|source| parse(source.trim_start_matches('\u{feff}')))
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }

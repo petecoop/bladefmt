@@ -69,7 +69,8 @@ impl<'a> InlineParser<'a> {
                     line.match_indices(opening)
                         .find(|(index, _)| {
                             opening != "@"
-                                || directive_at_in_context(line, *index, *tag)
+                                || (!escapes_client_echo(&line[*index..])
+                                    && directive_at_in_context(line, *index, *tag))
                                 || (line[*index..].starts_with("@@") && {
                                     let mut context = *tag;
                                     context.consume(&line[..*index]);
@@ -104,7 +105,8 @@ impl<'a> InlineParser<'a> {
                 "malformed or unsupported inline Blade directive"
             };
             self.failure = Some((&source[start..], message));
-            if has_blade_syntax_in_context(before, *tag) || before.ends_with('@') {
+            let literal_at = before.ends_with('@') && escapes_client_echo(&line[start - 1..]);
+            if has_blade_syntax_in_context(before, *tag) || (before.ends_with('@') && !literal_at) {
                 return None;
             }
             if !before.is_empty() {
@@ -179,6 +181,13 @@ impl<'a> InlineParser<'a> {
             source = &source[start + len..];
         }
     }
+}
+
+// Laravel reads `@@{{ x }}` as a literal `@` before the client echo `@{{ x }}`.
+fn escapes_client_echo(source: &str) -> bool {
+    source
+        .strip_prefix('@')
+        .is_some_and(|rest| rest.starts_with("@{{") || rest.starts_with("@{!!"))
 }
 
 pub(super) fn raw_php_end(source: &str) -> Option<usize> {

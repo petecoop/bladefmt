@@ -90,12 +90,6 @@ pub(crate) enum Alpine {
     For,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AlpineBladeValue {
-    Js,
-    Entangle,
-}
-
 /// A supported Alpine loop header. Complex alias patterns stay as written.
 pub(crate) struct AlpineFor<'a> {
     pub(crate) aliases: &'a str,

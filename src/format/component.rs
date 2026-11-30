@@ -266,14 +266,15 @@ pub(super) struct SlotTags<'a> {
     names: Vec<(&'a str, bool)>,
 }
 
+static SLOT_TAGS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<(/?)(x-slot(?::[a-z0-9_.-]+)?)[\s/>]").unwrap());
+
 impl<'a> SlotTags<'a> {
     pub fn project(source: &'a str) -> Option<Self> {
-        static SLOTS: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)<(/?)(x-slot(?::[a-z0-9_.-]+)?)[\s/>]").unwrap());
         let mut projected = String::with_capacity(source.len());
         let mut names = Vec::new();
         let mut copied = 0;
-        for capture in SLOTS.captures_iter(source) {
+        for capture in SLOT_TAGS.captures_iter(source) {
             let name = capture.get(2)?;
             projected.push_str(&source[copied..name.start()]);
             projected.push_str("x-slot");
@@ -290,37 +291,22 @@ impl<'a> SlotTags<'a> {
         })
     }
 
+    // Other fallbacks may restore unbalanced markup first, so match tags in order without parsing.
     pub fn restore(&self, source: &str) -> Option<String> {
-        let allocator = Allocator::default();
-        let root = Parser::new(&allocator, source, Dialect::Xhtml)
-            .parse()
-            .ok()?;
-        let mut tags = Vec::new();
-        for node in &root.nodes {
-            let NodeKind::Element(element) = &node.kind else {
-                continue;
-            };
-            if element.key != "x-slot" {
-                continue;
-            }
-            tags.push((element.name.start as usize, false));
-            let end = element.end_tag?;
-            tags.push((end.name.start as usize, true));
-        }
-        tags.sort_unstable_by_key(|(start, _)| *start);
+        let tags: Vec<_> = SLOT_TAGS.captures_iter(source).collect();
         if tags.len() != self.names.len() {
             return None;
         }
-
         let mut restored = String::with_capacity(source.len());
         let mut copied = 0;
-        for ((start, closing), &(name, expected_closing)) in tags.into_iter().zip(&self.names) {
-            if closing != expected_closing || !source[start..].starts_with("x-slot") {
+        for (capture, &(name, expected_closing)) in tags.iter().zip(&self.names) {
+            let tag = capture.get(2)?;
+            if !capture.get(1)?.is_empty() != expected_closing || tag.as_str() != "x-slot" {
                 return None;
             }
-            restored.push_str(&source[copied..start]);
+            restored.push_str(&source[copied..tag.start()]);
             restored.push_str(name);
-            copied = start + "x-slot".len();
+            copied = tag.end();
         }
         restored.push_str(&source[copied..]);
         Some(restored)

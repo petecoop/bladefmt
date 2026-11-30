@@ -3,13 +3,27 @@ name = "bladefmt"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+description = "A fast formatter for Laravel Blade templates"
+repository = "https://github.com/petecoop/bladefmt"
+readme = "README.md"
+keywords = ["blade", "laravel", "formatter", "php"]
+categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.100"
 publish = false
+
+[features]
+self-update = ["dep:axoupdater"]
+
+[package.metadata.dist]
+dist = true
+features = ["self-update"]
 
 [dependencies]
 ec4rs = "1.2"
 ignore = "0.4.30"
 json-strip-comments = "3"
+memchr = "2"
+rustc-hash = "2"
 mago-allocator = "=1.61.0"
 mago-database = "=1.61.0"
 mago-formatter = { version = "=1.61.0", features = ["serde"] }
@@ -38,6 +52,7 @@ oxc-htmlish-parser = "=0.0.5"
 oxc-css-parser = "=0.0.22"
 rustywind_core = "0.7.0"
 rayon = "1.12.0"
+axoupdater = { version = "0.10.3", default-features = false, features = ["github_releases", "blocking"], optional = true }
 
 # The external HTML, CSS and GraphQL parsers must use the same arena type
 # as the formatters. This mirrors the patch in the pinned Oxc workspace.
@@ -46,3 +61,8 @@ oxc_allocator = { git = "https://github.com/oxc-project/oxc.git", tag = "oxfmt_v
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -1,0 +1,17 @@
+<div class="flex">
+    @if ($instantSave)
+        <input
+            type="checkbox"
+            @disabled($disabled)
+            {{ $attributes->class(['shrink-0']) }}
+            wire:model={{ $modelBinding }}
+            id="{{ $htmlId }}"
+            @if ($checked)
+            checked
+            @endif
+        />
+    @else
+        <input value={{$domValue}} id="{{ $htmlId }}" />
+    @endif
+    <form @if ($submitWireAction) wire:submit={{ $submitWireAction }} @endif></form>
+</div>

@@ -3,11 +3,40 @@
 A formatter for Laravel Blade templates that combines other formatting tools: [Oxc](https://oxc.rs/docs/guide/what-is-oxc.html) & [Mago](https://mago.carthage.software/latest/en/) to handle the things they are best at.
 
 **Features**
-- Extremely fast Blade template formatting
+- Extremely fast Blade template formatting (over 50x faster than other Blade formatters, using about a tenth of the memory, [see benchmarks](#benchmarks))
 - html, js, css are formatted by Oxfmt
 - PHP is formatted by Mago
 - Livewire & Alpine.js expression formatting
 - Tailwind class sorting
+
+## Installation
+
+macOS and Linux:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/petecoop/bladefmt/releases/latest/download/bladefmt-installer.sh | sh
+```
+
+Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/petecoop/bladefmt/releases/latest/download/bladefmt-installer.ps1 | iex"
+```
+
+The installer places `bladefmt` in `~/.local/bin`. Update to the latest release, or a
+specific one, with:
+
+```sh
+bladefmt self-update
+bladefmt self-update 1.0.0
+```
+
+Prebuilt archives for each platform are attached to every
+[GitHub release](https://github.com/petecoop/bladefmt/releases). To build from source:
+
+```sh
+cargo install --locked --git https://github.com/petecoop/bladefmt --tag v1.0.0
+```
 
 ## Usage
 
@@ -116,10 +145,21 @@ and make sure `bladefmt` is on your `PATH`. Add this to your VS Code `settings.j
 }
 ```
 
+## Benchmarks
+
+Checking the formatting of 436 Blade templates (1.9 MB) from [Coolify](https://github.com/coollabsio/coolify), [Relaticle](https://github.com/Relaticle/relaticle) and [Laravel Pulse](https://github.com/laravel/pulse) on an Apple M3 Max with 14 cores. Every tool runs in check mode, so each one formats every template without writing any files.
+
+| Tool | Time | Peak memory |
+|:--|--:|--:|
+| bladefmt (14 threads) | 35 ms | 36 MB |
+| bladefmt (1 thread) | 191 ms (×5.5) | 22 MB (×0.6) |
+| [prettier-plugin-laravel-blade](https://www.npmjs.com/package/prettier-plugin-laravel-blade) 1.6.0 | 1.87 s (×54) | 378 MB (×10.5) |
+| [prettier-plugin-blade](https://www.npmjs.com/package/prettier-plugin-blade) 3.3.3 | 2.34 s (×67) | 356 MB (×9.9) |
+| [@shufo/prettier-plugin-blade](https://github.com/shufo/prettier-plugin-blade) 1.16.3 | 6.38 s (×184) | 532 MB (×15) |
+
 ## Acknowledgements
 
 The test suite originates from [shufo/blade-formatter](https://github.com/shufo/blade-formatter)
-
 
 ## License
 

@@ -1,0 +1,8 @@
+<div x-init="@if ($server->id) $wire.check() @endif">
+<x-slot:title>
+Server | Coolify
+</x-slot>
+<div class="flex" @if (!$skip) wire:poll.5000ms="reload" @endif>
+<a {{ wireNavigate() }} href="/">Home</a>
+</div>
+</div>

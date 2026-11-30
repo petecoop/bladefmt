@@ -5,7 +5,10 @@ use oxc_htmlish_parser::{
 };
 
 use super::has_blade_syntax;
-use crate::ast::{Echo, template::mask_blade};
+use crate::ast::{
+    Echo,
+    template::{ParsedTemplate, mask_blade},
+};
 
 const MARKER: &str = "bladefmt-raw-markup-";
 
@@ -59,12 +62,15 @@ impl<'a> Projection<'a> {
             let Some(tag) = element.end_tag else { continue };
             let end = tag.span.start as usize;
             let body = source.get(start..end)?;
-            if !has_blade_syntax(body) || !echoes_only(body) {
+            let is_code = matches!(element.key, "script" | "style");
+            if !has_blade_syntax(body)
+                || !(echoes_only(body) || (!is_code && self_contained_blade(body)))
+            {
                 continue;
             }
             projection.source.push_str(&source[copied..start]);
             let index = projection.bodies.len();
-            let marker = if matches!(element.key, "script" | "style") {
+            let marker = if is_code {
                 format!("/*{MARKER}{index};*/")
             } else {
                 format!("{MARKER}{index};")
@@ -111,6 +117,12 @@ impl<'a> Projection<'a> {
         original.push_str(source);
         Some(original)
     }
+}
+
+// Every block that opens in the body also closes there, so hiding it cannot
+// pair a directive inside the raw text with one outside it.
+fn self_contained_blade(body: &str) -> bool {
+    ParsedTemplate::parse(body, false).is_ok()
 }
 
 fn echoes_only(mut body: &str) -> bool {

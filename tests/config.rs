@@ -334,3 +334,40 @@ fn malformed_mago_config_reports_its_path_and_leaves_the_template_untouched() {
         input
     );
 }
+
+#[test]
+fn one_run_resolves_the_nearest_config_for_each_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let input = r#"<div class="tw-text-white tw-px-4 tw-block"></div>"#;
+    let views = [
+        "prefixed/deep/view.blade.php",
+        "prefixed/view.blade.php",
+        "plain/deep/view.blade.php",
+        "plain/view.blade.php",
+    ];
+    for view in views {
+        fs::create_dir_all(root.join(view).parent().unwrap()).unwrap();
+        fs::write(root.join(view), input).unwrap();
+    }
+    fs::write(
+        root.join("prefixed/tailwind.config.mjs"),
+        r#"export default { prefix: "tw-" };"#,
+    )
+    .unwrap();
+
+    let output = bladefmt(root).args(["--threads", "1"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    for view in views {
+        let expected = if view.starts_with("prefixed/") {
+            "<div class=\"tw-block tw-px-4 tw-text-white\"></div>\n"
+        } else {
+            "<div class=\"tw-text-white tw-px-4 tw-block\"></div>\n"
+        };
+        assert_eq!(
+            fs::read_to_string(root.join(view)).unwrap(),
+            expected,
+            "{view}"
+        );
+    }
+}

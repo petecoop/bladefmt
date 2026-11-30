@@ -1,7 +1,6 @@
 //! Alpine values are JS fragments. Insert their IR before the HTML document is
 //! printed so width, indentation and group IDs belong to the shared session.
 use oxc_allocator::{Allocator, ArenaVec};
-use oxc_ast::ast::{Argument, Expression, ObjectPropertyKind};
 use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
     ProgramSemicolons,
@@ -9,10 +8,10 @@ use oxc_formatter::{
 use oxc_formatter_core::{FormatElement, FormatSession, Group, Tag, map_text_in_ir};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::{NodeKind, Quote};
-use oxc_parser::Parser;
 use oxc_span::SourceType;
 
-use crate::ast::{Alpine, AlpineBladeValue, AlpineFor, AttributeKind, ElementKind};
+use crate::ast::{Alpine, AlpineFor, AttributeKind, ElementKind};
+use crate::format::script::{self, BlockRole, CodeFragment};
 use crate::format::{INLINE_MARKER, fragment_index};
 
 const MARKER: &str = "bladefmt-alpine-value-";
@@ -28,7 +27,7 @@ impl<'a> Projection<'a> {
         source: &str,
         html: &HtmlishFormatOptions,
         js: &JsFormatOptions,
-        blade_values: &[(usize, AlpineBladeValue)],
+        fragments: &[(usize, CodeFragment)],
     ) -> Option<Self> {
         if source.contains(MARKER) {
             return None;
@@ -54,32 +53,38 @@ impl<'a> Projection<'a> {
                     continue;
                 };
                 let raw = value.span.slice(source);
-                // Match Oxc's HTML attribute unescaping; other references stay
-                // opaque, since they may change how JS tokens are read.
-                let code = raw.replace("&quot;", "\"").replace("&apos;", "'");
-                // Character references other than the handled quote entities
-                // remain opaque, as in Oxc's HTML embedder.
-                if value.quote == Quote::None
-                    || code.trim().is_empty()
-                    || crate::format::has_blade_syntax(&code)
-                    || holds_character_reference(&code)
-                    || code.contains("blade-oxc-boundary")
-                {
+                if value.quote == Quote::None {
                     continue;
                 }
-                if code.contains(INLINE_MARKER)
-                    && (name != "x-data"
-                        || value.quote != Quote::Double
-                        || !safe_blade_data_values(&code, blade_values))
-                {
+                let Some(mut code) = code_of(raw) else {
                     continue;
+                };
+                let mut blade_strings = Vec::new();
+                if code.contains(INLINE_MARKER) {
+                    if !all_validated(&code, fragments) {
+                        continue;
+                    }
+                    let Some(wrapped) =
+                        script::wrap_blocks(&code, |marker| block_role(marker, fragments))
+                    else {
+                        continue;
+                    };
+                    code = wrapped.code;
+                    blade_strings = strings_with_blade(&code, kind);
                 }
                 let Some(ir) = format_value(session, &code, js, kind) else {
                     continue;
                 };
+                let mut delimiters_kept = true;
                 // HTML attributes use double delimiters; JS strings use single
                 // quotes, with any remaining double quotes escaped like Oxc Vue.
                 let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
+                    if text.contains(INLINE_MARKER)
+                        && text.starts_with(['\'', '"'])
+                        && !blade_strings.iter().any(|original| original == text)
+                    {
+                        delimiters_kept = false;
+                    }
                     if !text.contains('"') {
                         return false;
                     }
@@ -89,6 +94,9 @@ impl<'a> Projection<'a> {
                     ));
                     true
                 });
+                if !delimiters_kept {
+                    continue;
+                }
                 let marker = format!("{MARKER}{}", values.len());
                 replacements.push((
                     value.span.start as usize,
@@ -151,57 +159,62 @@ impl<'a> Projection<'a> {
     }
 }
 
-fn safe_blade_data_values(source: &str, blade_values: &[(usize, AlpineBladeValue)]) -> bool {
-    if blade_values.is_empty() {
-        return false;
+/// Attribute text as Alpine code. Other character references stay opaque, as
+/// in Oxc's HTML embedder, since they may change how JS tokens are read.
+pub(crate) fn code_of(raw: &str) -> Option<String> {
+    let code = raw.replace("&quot;", "\"").replace("&apos;", "'");
+    (!code.trim().is_empty()
+        && !crate::ast::template::has_blade_syntax_in_code(&code)
+        && !holds_character_reference(&code)
+        && !code.contains("blade-oxc-boundary"))
+    .then_some(code)
+}
+
+fn validated(marker: &str, fragments: &[(usize, CodeFragment)]) -> Option<CodeFragment> {
+    let (index, padding) = fragment_index(marker)?;
+    if !padding.bytes().all(|byte| byte == b'_') {
+        return None;
     }
+    let position = fragments
+        .binary_search_by_key(&index, |(index, _)| *index)
+        .ok()?;
+    Some(fragments[position].1)
+}
+
+fn all_validated(code: &str, fragments: &[(usize, CodeFragment)]) -> bool {
+    code.split(INLINE_MARKER).skip(1).all(|marker| {
+        let end = marker
+            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .unwrap_or(marker.len());
+        validated(&marker[..end], fragments).is_some()
+    })
+}
+
+fn block_role(marker: &str, fragments: &[(usize, CodeFragment)]) -> Option<BlockRole> {
+    match validated(marker.strip_prefix(INLINE_MARKER)?, fragments)? {
+        CodeFragment::Block(role) => Some(role),
+        CodeFragment::Value => None,
+    }
+}
+
+/// Remove the JS blocks that carried Blade blocks through the Alpine printer.
+pub(crate) fn unwrap_blade_blocks(
+    printed: &str,
+    fragments: &[(usize, CodeFragment)],
+) -> Option<String> {
+    script::unwrap_blocks(printed, |marker| block_role(marker, fragments))
+}
+
+fn strings_with_blade(code: &str, kind: Alpine) -> Vec<String> {
     let allocator = Allocator::default();
-    let Ok(expression) = Parser::new(&allocator, source, SourceType::mjs()).parse_expression()
-    else {
-        return false;
+    let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
+    let Some((source, program, _)) = script::parse_alpine(&allocator, code, statements) else {
+        return Vec::new();
     };
-    let object = match &expression {
-        Expression::ObjectExpression(object) => object,
-        Expression::CallExpression(call) if !call.optional && call.arguments.len() == 1 => {
-            let Argument::ObjectExpression(object) = &call.arguments[0] else {
-                return false;
-            };
-            object
-        }
-        _ => return false,
-    };
-    let kind_of = |expression: &Expression<'_>| {
-        let Expression::Identifier(id) = expression else {
-            return None;
-        };
-        let (index, padding) = fragment_index(id.name.as_str().strip_prefix(INLINE_MARKER)?)?;
-        if !padding.bytes().all(|byte| byte == b'_') {
-            return None;
-        }
-        let position = blade_values
-            .binary_search_by_key(&index, |(index, _)| *index)
-            .ok()?;
-        Some(blade_values[position].1)
-    };
-    let found = object
-        .properties
-        .iter()
-        .filter(|property| {
-            let ObjectPropertyKind::ObjectProperty(property) = property else {
-                return false;
-            };
-            match &property.value {
-                // Livewire accepts the .live modifier on an entangled value.
-                Expression::StaticMemberExpression(member)
-                    if !member.optional && member.property.name == "live" =>
-                {
-                    kind_of(&member.object) == Some(AlpineBladeValue::Entangle)
-                }
-                value => kind_of(value).is_some(),
-            }
-        })
-        .count();
-    found == source.matches(INLINE_MARKER).count()
+    script::marker_strings(&program)
+        .into_iter()
+        .map(|(start, end)| source[start..end].to_owned())
+        .collect()
 }
 
 fn format_value<'a>(
