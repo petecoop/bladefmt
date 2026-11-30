@@ -14,6 +14,7 @@ use bladefmt::{ConfigCache, FormatResult, Formatter, SkipReason};
 use rayon::prelude::*;
 
 const THREADS_ENV: &str = "BLADEFMT_THREADS";
+// Matches the stack size Mago uses.
 const WORKER_STACK_BYTES: usize = 12 * 1024 * 1024;
 
 const HELP: &str = "\
@@ -293,6 +294,16 @@ fn format_file(
 }
 
 fn main() -> ExitCode {
+    // The main thread stack size varies by platform, so run on one we size ourselves.
+    std::thread::Builder::new()
+        .stack_size(WORKER_STACK_BYTES)
+        .spawn(run_cli)
+        .expect("spawn main thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run_cli() -> ExitCode {
     let result = match parse_args(env::args_os().skip(1)) {
         Ok(Command::Format(options)) => run(options).map_err(|error| error.to_string()),
         Ok(Command::Help) => {
