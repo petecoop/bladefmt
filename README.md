@@ -8,6 +8,7 @@ A formatter for Laravel Blade templates that combines other formatting tools: [O
 - PHP is formatted by Mago
 - Livewire & Alpine.js expression formatting
 - Tailwind class sorting
+- Formatting failures have nice error messages and works well as a basic linter for blade
 
 ## Installation
 

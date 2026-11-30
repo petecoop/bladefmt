@@ -385,6 +385,83 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         (masked, locations)
     }
 
+    /// Names the innermost element still open at a rejected end tag, and the
+    /// directive that ends its branch first.
+    fn unclosed_element_hint(
+        &self,
+        masked: &str,
+        end_tag_offset: usize,
+        location: impl Fn(usize) -> Option<usize>,
+    ) -> Option<String> {
+        let before_end_tag = masked.get(..end_tag_offset)?;
+        let allocator = Allocator::default();
+        let parsed = parse_for_format(
+            &allocator,
+            before_end_tag,
+            &HtmlishFormatOptions {
+                variant: HtmlishVariant::Xhtml,
+                ..HtmlishFormatOptions::default()
+            },
+        )
+        .ok()?;
+        let open_element = parsed
+            .root
+            .nodes
+            .iter()
+            .rev()
+            .find_map(|node| match &node.kind {
+                NodeKind::Element(element)
+                    if element.end_tag.is_none()
+                        && !element.void
+                        && !element.self_closing
+                        && node.span.end as usize == before_end_tag.len() =>
+                {
+                    Some(element)
+                }
+                _ => None,
+            })?;
+        let name = open_element.name.slice(parsed.source);
+        let element_start = open_element.start_tag.start as usize;
+        let element = match location(element_start) {
+            Some(line) => format!("`<{name}>` opened on line {line}"),
+            None => format!("`<{name}>`"),
+        };
+        let marker_offsets: Vec<_> = self
+            .boundaries
+            .iter()
+            .map(|boundary| masked.find(&boundary.marker))
+            .collect();
+        let branch_end = self
+            .boundaries
+            .iter()
+            .zip(&marker_offsets)
+            .find(|(boundary, offset)| {
+                let (BoundaryKind::Switch(related) | BoundaryKind::Close(related)) = boundary.kind
+                else {
+                    return false;
+                };
+                let opened_before_element = marker_offsets
+                    .get(related.opening)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|opening| opening < element_start);
+                opened_before_element
+                    && offset
+                        .is_some_and(|offset| (element_start..end_tag_offset).contains(&offset))
+            });
+        let Some((boundary, _)) = branch_end else {
+            return Some(format!("{element} is still open"));
+        };
+        let directive = boundary.directive_source().map_or_else(
+            || "the end of its Blade branch".to_owned(),
+            |source| format!("`{source}`"),
+        );
+        Some(match boundary.line {
+            Some(line) => format!("{element} is not closed before {directive} on line {line}"),
+            None => format!("{element} is not closed before {directive}"),
+        })
+    }
+
     fn has_supported_contexts(
         &mut self,
         masked: &str,
@@ -424,10 +501,14 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 .and_then(|(offset, len)| masked.get(offset..offset + len))
                 .filter(|text| text.len() <= 80 && !text.contains(['\r', '\n']))
                 .filter(|text| !text.contains(MARKER) && !text.contains(inline::MARKER));
-            SkipReason::new(
-                html_error_message(&error.to_string(), snippet),
-                label.and_then(|(offset, _)| location(offset)),
-            )
+            let mut message = html_error_message(&error.to_string(), snippet);
+            if let Some((offset, _)) = label
+                && error.to_string().contains("unexpected end tag")
+                && let Some(hint) = self.unclosed_element_hint(masked, offset, location)
+            {
+                write!(message, ": {hint}").unwrap();
+            }
+            SkipReason::new(message, label.and_then(|(offset, _)| location(offset)))
         })?;
         // Every sentinel must be a whole HTML comment in normal markup. In
         // particular, a sentinel in an attribute, comment, script, or style
@@ -573,14 +654,8 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             let opening = related_opening(boundary.kind);
             if !record_parent(boundary, &mut parents, parent) {
                 let line = boundary.line;
-                let opener = opening.and_then(|index| match self.boundaries.get(index)?.text {
-                    BoundaryText::Line(text)
-                    | BoundaryText::BareCustomDirective(text)
-                    | BoundaryText::Directive { source: text, .. } => {
-                        Some(text.trim()).filter(|text| text.len() <= 80 && !text.contains('\n'))
-                    }
-                    _ => None,
-                });
+                let opener =
+                    opening.and_then(|index| self.boundaries.get(index)?.directive_source());
                 let message = match opener {
                     Some(opener) => format!(
                         "Blade branches cross HTML tag boundaries; `{opener}` and this directive are in different HTML elements"
@@ -898,6 +973,17 @@ fn end_marker(previous: usize) -> String {
 }
 
 impl Boundary<'_, '_> {
+    fn directive_source(&self) -> Option<&str> {
+        match self.text {
+            BoundaryText::Line(text)
+            | BoundaryText::BareCustomDirective(text)
+            | BoundaryText::Directive { source: text, .. } => {
+                Some(text.trim()).filter(|text| text.len() <= 80 && !text.contains('\n'))
+            }
+            _ => None,
+        }
+    }
+
     fn layout_marker<'a>(&self, marker: &'a str) -> Cow<'a, str> {
         match self.layout {
             Layout::Markup | Layout::Phrasing | Layout::Svg => Cow::Borrowed(marker),

@@ -116,7 +116,12 @@ fn skip_diagnostics_locate_the_original_blade_construct() {
         (
             "<div>\n@isset($actions)\n{{ $actions }}\n@else\n<p>{{ $description }}</span></p>\n@endisset\n</div>\n",
             5,
-            "unexpected end tag `</span>`",
+            "unexpected end tag `</span>`: `<p>` opened on line 5 is still open",
+        ),
+        (
+            "<div>\n@if ($ready)\n<div class=\"panel\">\n<form wire:submit=\"save\">\n<div>\n</div>\n@endif\n</div>\n",
+            8,
+            "unexpected end tag `</div>`: `<form>` opened on line 4 is not closed before `@endif` on line 7",
         ),
         (
             "<div>\n<x-slot:title>Title</x-slot>\n@if ($open)\n<section>\n@endif\n</section>\n</div>\n",
