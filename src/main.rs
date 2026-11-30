@@ -225,16 +225,20 @@ fn run(options: Options) -> io::Result<ExitCode> {
     let mut changed = false;
     let mut failed = false;
     for (path, outcome) in files.iter().zip(outcomes) {
-        let display_path = path.strip_prefix(&cwd).unwrap_or(path);
+        let display_path = path
+            .strip_prefix(&cwd)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
         match outcome {
             Ok(FileOutcome::Changed) if matches!(options.mode, Mode::Check) => {
-                println!("{}", display_path.display());
+                println!("{display_path}");
                 changed = true;
             }
             Ok(FileOutcome::Skipped(reason)) => report_skip(path, &reason),
             Ok(_) => {}
             Err(error) => {
-                eprintln!("{}: {error}", display_path.display());
+                eprintln!("{display_path}: {error}");
                 failed = true;
             }
         }
