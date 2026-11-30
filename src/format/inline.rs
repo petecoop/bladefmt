@@ -1288,6 +1288,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 (
                     Fragment::Echo(..)
                     | Fragment::RawPhp(_)
+                    | Fragment::Verbatim(_)
                     | Fragment::Escaped(_)
                     | Fragment::Comment(_),
                     Site::Text

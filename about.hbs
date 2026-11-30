@@ -1,0 +1,24 @@
+# Third-party licenses
+
+bladefmt includes code from the following projects, listed by license.
+
+{{#each overview}}
+- [{{{name}}}](#{{id}}) ({{count}})
+{{/each}}
+
+{{#each licenses}}
+## {{{name}}}
+
+<a id="{{id}}"></a>
+
+Used by:
+
+{{#each used_by}}
+- [{{crate.name}} {{crate.version}}]({{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}})
+{{/each}}
+
+````text
+{{{text}}}
+````
+
+{{/each}}

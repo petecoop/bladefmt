@@ -17,6 +17,7 @@ self-update = ["dep:axoupdater"]
 [package.metadata.dist]
 dist = true
 features = ["self-update"]
+include = ["THIRD_PARTY_LICENSES.md"]
 
 [dependencies]
 ec4rs = "1.2"

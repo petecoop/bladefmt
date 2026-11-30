@@ -2,5 +2,5 @@ allow-branch = ["main"]
 tag-name = "v{{version}}"
 tag-message = "Release {{version}}"
 pre-release-commit-message = "Release {{version}}"
-pre-release-hook = ["cargo", "test", "--locked"]
+pre-release-hook = ["sh", "-c", "cargo test --locked && cargo about generate --features self-update about.hbs -o THIRD_PARTY_LICENSES.md"]
 publish = false

@@ -93,8 +93,9 @@ impl<'a> InlineParser<'a> {
             let (before, fragment) = line.split_at(start);
             let message = if fragment.starts_with("{{--") {
                 "unterminated or unsupported Blade comment"
-            } else if fragment.starts_with("{{")
-                || fragment.starts_with("@{{")
+            } else if fragment.starts_with("{{") {
+                "unterminated or unsupported Blade echo; to show a literal `{{`, write `{{ '{{' }}` or `@verbatim{{@endverbatim`"
+            } else if fragment.starts_with("@{{")
                 || fragment.starts_with("@{!!")
                 || fragment.starts_with("{!!")
             {

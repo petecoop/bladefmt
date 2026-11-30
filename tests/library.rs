@@ -129,9 +129,9 @@ fn skip_diagnostics_locate_the_original_blade_construct() {
             "@endif on line 6 is inside a tag or quoted value that starts on line 3",
         ),
         (
-            "<div>\nType <span>{{</span> to reference\n</div>\n",
+            "<div>\n<p>Tip: Type <span class=\"font-mono\">{{</span> to reference a shared variable</p>\n</div>\n",
             2,
-            "unterminated or unsupported Blade echo",
+            "to show a literal `{{`, write `{{ '{{' }}` or `@verbatim{{@endverbatim`",
         ),
         (
             "<div>\n<span class=@if($active) active @endif>Hi</span>\n</div>\n",

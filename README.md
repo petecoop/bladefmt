@@ -163,4 +163,5 @@ The test suite originates from [shufo/blade-formatter](https://github.com/shufo/
 
 ## License
 
-[MIT License](LICENSE).
+[MIT License](LICENSE). Licenses for bundled dependencies are listed in
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

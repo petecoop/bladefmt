@@ -261,6 +261,8 @@ fixture_cases! {
     escape {
         (escaped_client_echo_after_at),
         (escaped_blade_directive),
+        (inline_verbatim),
+        (literal_echo_opener, r#"{"expectPreserved":"A bare `{{` needs {{ '{{' }} or @verbatim to display literally"}"#),
     }
     escaped_character {
         (special_character_in_replacement_parameter),
