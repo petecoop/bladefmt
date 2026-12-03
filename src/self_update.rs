@@ -38,7 +38,7 @@ pub fn run(_version: Option<String>) -> Result<ExitCode, String> {
 }
 
 fn not_installed_by_installer() -> String {
-    "self-update only works for copies installed with the bladefmt installer script; \
+    "--self-update only works for copies installed with the bladefmt installer script; \
      update this copy with the tool that installed it"
         .to_owned()
 }

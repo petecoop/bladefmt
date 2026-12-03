@@ -53,9 +53,20 @@ fish config). On Windows, the script adds it to your user `PATH` instead. Set
 Update to the latest release, or a specific one, with:
 
 ```sh
-bladefmt self-update
-bladefmt self-update 1.0.0
+bladefmt --self-update
+bladefmt --self-update 1.0.0
 ```
+
+## Laravel Boost
+
+In a Laravel project that uses [Laravel Boost](https://github.com/laravel/boost), add bladefmt instructions for AI agents to `.ai/guidelines/bladefmt.md`:
+
+```sh
+bladefmt --boost
+php artisan boost:update
+```
+
+Run `bladefmt --boost` again after updating bladefmt to refresh the guideline.
 
 ## Configuration
 

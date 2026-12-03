@@ -32,7 +32,7 @@ fn self_update_refuses_copies_not_installed_by_the_installer_script() {
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path())
         .env("LOCALAPPDATA", home.path())
-        .arg("self-update")
+        .arg("--self-update")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -193,4 +193,109 @@ fn invalid_thread_counts_are_rejected() {
             "{stderr}"
         );
     }
+}
+
+fn run_boost(directory: &std::path::Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_bladefmt"))
+        .current_dir(directory)
+        .arg("--boost")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn boost_writes_guideline_only_in_projects_requiring_laravel_boost() {
+    let directory = tempfile::tempdir().unwrap();
+    let guideline = directory.path().join(".ai/guidelines/bladefmt.md");
+
+    let output = run_boost(directory.path());
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("composer.json"));
+
+    fs::write(
+        directory.path().join("composer.json"),
+        r#"{"require": {"laravel/framework": "^12.0"}}"#,
+    )
+    .unwrap();
+    let output = run_boost(directory.path());
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("laravel/boost"));
+    assert!(!guideline.exists());
+
+    fs::write(
+        directory.path().join("composer.json"),
+        r#"{"require": {"laravel/framework": "^12.0"}, "require-dev": {"laravel/boost": "^1.0"}}"#,
+    )
+    .unwrap();
+    let output = run_boost(directory.path());
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("Created"));
+    let contents = fs::read_to_string(&guideline).unwrap();
+    assert!(contents.contains("bladefmt --check"));
+    assert!(contents.contains("bladefmt-ignore-start"));
+
+    let output = run_boost(directory.path());
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("already up to date"));
+
+    fs::write(&guideline, "stale").unwrap();
+    let output = run_boost(directory.path());
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("Updated"));
+    assert_eq!(fs::read_to_string(&guideline).unwrap(), contents);
+}
+
+#[test]
+fn subcommand_help_describes_the_command_without_running_it() {
+    let directory = tempfile::tempdir().unwrap();
+    for (command, usage) in [
+        ("--boost", "Usage: bladefmt --boost"),
+        ("--self-update", "Usage: bladefmt --self-update [VERSION]"),
+    ] {
+        for flag in ["-h", "--help"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
+                .current_dir(directory.path())
+                .args([command, flag])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).starts_with(usage),
+                "{output:?}"
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn command_flags_leave_directories_with_the_same_names_formattable() {
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["boost", "self-update"] {
+        let folder = directory.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("view.blade.php"), "<div   >hello</div>").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
+            .current_dir(directory.path())
+            .args(["--check", name])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{name}/view.blade.php\n")
+        );
+    }
+}
+
+#[test]
+fn command_flags_must_come_first() {
+    let output = Command::new(env!("CARGO_BIN_EXE_bladefmt"))
+        .args(["--check", "--boost"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("--boost must be the first argument"),
+        "{output:?}"
+    );
 }

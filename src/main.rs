@@ -1,3 +1,4 @@
+mod boost;
 mod paths;
 mod self_update;
 
@@ -20,7 +21,8 @@ const WORKER_STACK_BYTES: usize = 12 * 1024 * 1024;
 const HELP: &str = "\
 Usage: bladefmt [--check | --write] [--config PATH] [--threads N] [PATH]...
        bladefmt [--config PATH] --stdin-filepath FILE.blade.php
-       bladefmt self-update [VERSION]
+       bladefmt --self-update [VERSION]
+       bladefmt --boost
        bladefmt version | -v | --version
 
 PATH accepts files, directories, and quoted globs. Prefix an exclusion with
@@ -36,8 +38,25 @@ BLADEFMT_THREADS environment variable to set the thread count; the flag takes
 precedence and 0 means one per CPU. A single file or stdin is formatted on the
 current thread.
 
-Use self-update to install the latest release, or VERSION, when bladefmt was
-installed with the standalone installer.";
+Run 'bladefmt --self-update -h' or 'bladefmt --boost -h' for help on those
+commands.";
+
+const SELF_UPDATE_HELP: &str = "\
+Usage: bladefmt --self-update [VERSION]
+
+Install the latest bladefmt release, or VERSION, in place of this copy. Only
+works when bladefmt was installed with the standalone installer script; update
+other copies with the tool that installed them. Set BLADEFMT_GITHUB_TOKEN to avoid
+GitHub API rate limits.";
+
+const BOOST_HELP: &str = "\
+Usage: bladefmt --boost
+
+Write .ai/guidelines/bladefmt.md with instructions for AI agents on formatting
+Blade files with bladefmt. Run from the root of a Laravel project whose
+composer.json requires laravel/boost, then run 'php artisan boost:update' to
+add the guideline to your agent files. Running it again replaces the file with
+the guideline for this version of bladefmt.";
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -56,21 +75,36 @@ struct Options {
 
 enum Command {
     Format(Options),
-    Help,
+    Help(&'static str),
     SelfUpdate(Option<String>),
+    Boost,
     Version,
 }
 
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.peekable();
-    if args.peek().is_some_and(|arg| arg == "self-update") {
-        args.next();
-        let version = args.next().map(|arg| arg.to_string_lossy().into_owned());
-        if let Some(extra) = args.next() {
-            return Err(format!("unexpected argument {}", extra.to_string_lossy()));
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("--self-update") => {
+            args.next();
+            return Ok(match subcommand_values(args, 1, SELF_UPDATE_HELP)? {
+                None => Command::Help(SELF_UPDATE_HELP),
+                Some(mut values) => Command::SelfUpdate(values.pop()),
+            });
         }
-        return Ok(Command::SelfUpdate(version));
+        Some("--boost") => {
+            args.next();
+            return Ok(match subcommand_values(args, 0, BOOST_HELP)? {
+                None => Command::Help(BOOST_HELP),
+                Some(_) => Command::Boost,
+            });
+        }
+        _ => {}
     }
+    parse_format_args(args).map_err(|error| format!("{error}\n\n{HELP}"))
+}
+
+fn parse_format_args(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut args = args.peekable();
     let mut mode = None;
     let mut targets = Vec::new();
     let mut stdin_path = None;
@@ -85,8 +119,11 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
                 .ok_or_else(|| format!("missing value for {}", arg.to_string_lossy()))
         };
         match arg.to_str() {
-            Some("-h" | "--help") => return Ok(Command::Help),
+            Some("-h" | "--help") => return Ok(Command::Help(HELP)),
             Some("version" | "-v" | "--version") => return Ok(Command::Version),
+            Some(command @ ("--self-update" | "--boost")) => {
+                return Err(format!("{command} must be the first argument"));
+            }
             Some("--check" | "--write") if mode.is_none() => {
                 mode = Some(if arg == "--check" {
                     Mode::Check
@@ -145,6 +182,25 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         allow_empty,
         threads: configured_threads(threads)?,
     }))
+}
+
+/// Returns None when help is requested, otherwise up to `max` positional values.
+fn subcommand_values(
+    args: impl Iterator<Item = OsString>,
+    max: usize,
+    help: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let values: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+    if values
+        .iter()
+        .any(|value| value == "-h" || value == "--help")
+    {
+        return Ok(None);
+    }
+    if let Some(extra) = values.get(max) {
+        return Err(format!("unexpected argument {extra}\n\n{help}"));
+    }
+    Ok(Some(values))
 }
 
 fn parse_thread_count(source: &str, value: &str) -> Result<usize, String> {
@@ -310,8 +366,8 @@ fn main() -> ExitCode {
 fn run_cli() -> ExitCode {
     let result = match parse_args(env::args_os().skip(1)) {
         Ok(Command::Format(options)) => run(options).map_err(|error| error.to_string()),
-        Ok(Command::Help) => {
-            println!("{HELP}");
+        Ok(Command::Help(help)) => {
+            println!("{help}");
             return ExitCode::SUCCESS;
         }
         Ok(Command::Version) => {
@@ -319,7 +375,10 @@ fn run_cli() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(Command::SelfUpdate(version)) => self_update::run(version),
-        Err(error) => Err(format!("{error}\n\n{HELP}")),
+        Ok(Command::Boost) => env::current_dir()
+            .map_err(|error| error.to_string())
+            .and_then(|cwd| boost::run(&cwd)),
+        Err(error) => Err(error),
     };
     match result {
         Ok(code) => code,
