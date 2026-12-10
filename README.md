@@ -3,7 +3,7 @@
 A formatter for Laravel Blade templates that combines other formatting tools: [Oxc](https://oxc.rs/docs/guide/what-is-oxc.html) & [Mago](https://mago.carthage.software/latest/en/) to handle the things they are best at.
 
 **Features**
-- Extremely fast Blade template formatting (over 50x faster than other Blade formatters, using about a tenth of the memory, [see benchmarks](#benchmarks))
+- Extremely fast Blade template formatting (nearly 100x faster than other Blade formatters, using about a tenth of the memory, [see benchmarks](#benchmarks))
 - html, js, css are formatted by Oxfmt
 - PHP is formatted by Mago
 - Livewire & Alpine.js expression formatting
@@ -165,11 +165,11 @@ Checking the formatting of 436 Blade templates (1.9 MB) from [Coolify](https://g
 
 | Tool | Time | Peak memory |
 |:--|--:|--:|
-| bladefmt (14 threads) | 35 ms | 36 MB |
-| bladefmt (1 thread) | 191 ms (×5.5) | 22 MB (×0.6) |
-| [prettier-plugin-laravel-blade](https://www.npmjs.com/package/prettier-plugin-laravel-blade) 1.6.0 | 1.87 s (×54) | 378 MB (×10.5) |
-| [prettier-plugin-blade](https://www.npmjs.com/package/prettier-plugin-blade) 3.3.3 | 2.34 s (×67) | 356 MB (×9.9) |
-| [@shufo/prettier-plugin-blade](https://github.com/shufo/prettier-plugin-blade) 1.16.3 | 6.38 s (×184) | 532 MB (×15) |
+| bladefmt (14 threads) | 19 ms | 35 MB |
+| bladefmt (1 thread) | 79 ms (×4.3) | 20 MB (×0.6) |
+| [prettier-plugin-laravel-blade](https://www.npmjs.com/package/prettier-plugin-laravel-blade) 1.6.0 | 1.77 s (×96) | 316 MB (×9.1) |
+| [prettier-plugin-blade](https://www.npmjs.com/package/prettier-plugin-blade) 3.3.3 | 2.36 s (×128) | 268 MB (×7.7) |
+| [@shufo/prettier-plugin-blade](https://github.com/shufo/prettier-plugin-blade) 1.16.3 | 5.58 s (×302) | 540 MB (×16) |
 
 ## Acknowledgements
 
