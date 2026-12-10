@@ -412,6 +412,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             cached_php[index] = cached;
             remaining_masked = &rest[self.padding[index]..];
         }
+        if padding == self.padding {
+            self.cached_php = cached_php;
+            return None;
+        }
         let mut output = String::with_capacity(html.len());
         let mut remaining = html;
         while let Some((before, marker)) = split_once_marker(remaining) {
@@ -501,8 +505,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         continue;
                     }
                     let owner = ElementKind::classify(element.name.slice(source));
-                    let indent = conservative_indent(root, node.parent, engine);
-                    let attribute_indent = engine.php.indent(1 + element_depth(root, node.parent));
+                    let mut cached_indents: Option<(String, String)> = None;
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
                         let class = name == "class";
@@ -538,10 +541,14 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         let span = attribute.span();
                         let original =
                             || Some(self.preserve(span.slice(source), String::new())?.source);
+                        let (indent, attribute_indent) = cached_indents.get_or_insert_with(|| {
+                            let depth = element_depth(root, node.parent);
+                            (engine.php.indent(3 + depth), engine.php.indent(1 + depth))
+                        });
                         let Some((printed, fragments)) = attribute_node.render(
                             engine,
-                            &indent,
-                            &attribute_indent,
+                            indent,
+                            attribute_indent,
                             &self.cached_php,
                             original,
                         ) else {
@@ -812,7 +819,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             return Some(None);
         }
         let mut spans = Vec::new();
-        let js_allocator = Allocator::default();
+        let mut js_allocator: Option<Allocator> = None;
         for node in &parsed.nodes {
             if let NodeKind::Element(element) = &node.kind {
                 if contains_marker(element.start_tag.slice(html)) {
@@ -849,7 +856,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             let Some(source_type) = script_type(element, html, false) else {
                 continue;
             };
-            let script = Parser::new(&js_allocator, body, source_type).parse();
+            let js_allocator = js_allocator.get_or_insert_with(Allocator::default);
+            let script = Parser::new(js_allocator, body, source_type).parse();
             for (start, end) in script::marker_strings(&script.program) {
                 spans.push((
                     node.span.start as usize + start,
@@ -1027,10 +1035,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     ) -> Option<Cow<'h, str>> {
         if self.attributes.iter().all(|attribute| {
             !attribute.unquoted
-                && attribute
-                    .fragments
-                    .iter()
-                    .all(|fragment| rendered.contains(fragment))
+                && attribute.fragments.iter().all(|&fragment| {
+                    rendered.contains(&fragment)
+                        || memchr::memchr2(b'"', b'\'', self.fragments[fragment].source().as_bytes())
+                            .is_none()
+                })
         }) {
             return Some(Cow::Borrowed(html));
         }

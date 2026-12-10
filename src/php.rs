@@ -15,8 +15,21 @@ use mago_syntax::{
 };
 use mago_syntax_core::input::Input;
 
+use rustc_hash::FxHashMap;
+
+const PHP_CACHE_LIMIT: usize = 2048;
+const PHP_CACHE_MAX_LEN: usize = 512;
+
+struct PhpCache {
+    outer: (PHPVersion, FormatSettings),
+    entries: FxHashMap<(usize, u8, usize), FxHashMap<String, Option<String>>>,
+    flat_entries: FxHashMap<(usize, u8), FxHashMap<String, Option<String>>>,
+    count: usize,
+}
+
 thread_local! {
     static PHP_ARENA: RefCell<LocalArena> = const { RefCell::new(LocalArena::new()) };
+    static PHP_CACHE: RefCell<Option<PhpCache>> = const { RefCell::new(None) };
 }
 
 const UNBOUNDED_PRINT_WIDTH: usize = u16::MAX as usize;
@@ -84,11 +97,6 @@ impl PhpFormatter {
         unbounded
             .arguments(directive, source, "", "\n")
             .filter(|formatted| !formatted.contains(['\r', '\n']))
-    }
-
-    pub fn echo(&self, source: &str) -> Option<String> {
-        let formatted = self.echo_at(source, "", "\n")?;
-        (!formatted.contains(['\r', '\n'])).then_some(formatted)
     }
 
     pub fn echo_at(&self, source: &str, indent: &str, newline: &str) -> Option<String> {
@@ -195,6 +203,9 @@ impl PhpFormatter {
     }
 
     pub(crate) fn is_valid_expression(&self, code: &str) -> bool {
+        if format_simple_expr(code.trim(), &self.settings).is_some() {
+            return true;
+        }
         self.can_parse(&format!("<?php\nreturn ({code});\n"))
     }
 
@@ -237,6 +248,98 @@ impl PhpFormatter {
     }
 
     fn format_indented(&self, source: String, depth: usize) -> Option<String> {
+        if source.len() <= PHP_CACHE_MAX_LEN {
+            let mut base_settings = self.settings;
+            base_settings.print_width = 0;
+            base_settings.end_of_line = EndOfLine::Lf;
+            let outer = (self.version, base_settings);
+            let flat_meta = (self.settings.print_width, self.settings.end_of_line as u8);
+            let meta = (flat_meta.0, flat_meta.1, depth);
+            let hit = PHP_CACHE.with_borrow(|slot| {
+                let cache = slot.as_ref().filter(|cache| cache.outer == outer)?;
+                if let Some(exact) = cache
+                    .entries
+                    .get(&meta)
+                    .and_then(|map| map.get(source.as_str()))
+                {
+                    return Some(exact.clone());
+                }
+                let flat = cache
+                    .flat_entries
+                    .get(&flat_meta)
+                    .and_then(|map| map.get(source.as_str()))?;
+                match flat {
+                    None => Some(None),
+                    Some(body) => {
+                        if depth * self.settings.tab_width + body.len() + 2
+                            <= self.settings.print_width
+                        {
+                            if body.is_empty() || depth == 0 {
+                                Some(Some(body.clone()))
+                            } else {
+                                let mut out = self.indent(depth);
+                                out.push_str(body);
+                                Some(Some(out))
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                }
+            });
+            if let Some(cached) = hit {
+                return cached;
+            }
+            let result = self.format_indented_uncached(source.clone(), depth);
+            let flat_body = match &result {
+                None => Some(None),
+                Some(formatted) => {
+                    let stripped = if depth == 0 {
+                        Some(formatted.as_str())
+                    } else if formatted.is_empty() {
+                        Some("")
+                    } else {
+                        formatted.strip_prefix(&self.indent(depth))
+                    };
+                    stripped
+                        .filter(|body| !body.contains(['\r', '\n', '\t']) && body.is_ascii())
+                        .map(|body| Some(body.to_owned()))
+                }
+            };
+            PHP_CACHE.with_borrow_mut(|slot| {
+                let cache = slot.get_or_insert_with(|| PhpCache {
+                    outer,
+                    entries: FxHashMap::default(),
+                    flat_entries: FxHashMap::default(),
+                    count: 0,
+                });
+                if cache.outer != outer || cache.count >= PHP_CACHE_LIMIT {
+                    cache.outer = outer;
+                    cache.entries.clear();
+                    cache.flat_entries.clear();
+                    cache.count = 0;
+                }
+                if let Some(flat) = flat_body {
+                    cache
+                        .flat_entries
+                        .entry(flat_meta)
+                        .or_default()
+                        .insert(source, flat);
+                } else {
+                    cache
+                        .entries
+                        .entry(meta)
+                        .or_default()
+                        .insert(source, result.clone());
+                }
+                cache.count += 1;
+            });
+            return result;
+        }
+        self.format_indented_uncached(source, depth)
+    }
+
+    fn format_indented_uncached(&self, source: String, depth: usize) -> Option<String> {
         let file = File::ephemeral(Cow::Borrowed(b"blade.php"), Cow::Owned(source.into_bytes()));
         PHP_ARENA.with_borrow_mut(|arena| {
             arena.reset();
@@ -459,7 +562,7 @@ fn format_call_args(args: &str, settings: &FormatSettings, depth: usize) -> Opti
 }
 
 fn format_simple_atom(text: &str, settings: &FormatSettings, depth: usize) -> Option<String> {
-    if text.is_empty() || text.contains(['\r', '\n', '\t', '"', '\\', '/', '#', '?']) {
+    if text.is_empty() || text.contains(['\r', '\n', '\t', '"', '\\', '/', '#']) {
         return None;
     }
     if let Some(rest) = text.strip_prefix('!') {
@@ -478,7 +581,89 @@ fn format_simple_atom(text: &str, settings: &FormatSettings, depth: usize) -> Op
     if !settings.uppercase_literal_keyword && matches!(text, "true" | "false" | "null") {
         return Some(text.to_owned());
     }
+    if text.starts_with('[') && text.ends_with(']') {
+        return format_simple_array(text, settings, depth);
+    }
     format_simple_chain(text, settings, depth)
+}
+
+fn format_simple_array(text: &str, settings: &FormatSettings, depth: usize) -> Option<String> {
+    if depth >= 2 {
+        return None;
+    }
+    let inner = text[1..text.len() - 1].trim();
+    if inner.is_empty() {
+        return Some("[]".to_owned());
+    }
+    if inner.ends_with(',') {
+        return None;
+    }
+    let parts = split_top_level_commas(inner)?;
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    out.push('[');
+    for (index, part) in parts.into_iter().enumerate() {
+        if part.is_empty() {
+            return None;
+        }
+        if index > 0 {
+            out.push_str(", ");
+        }
+        if let Some((key, value)) = split_top_level_arrow(part) {
+            let key = format_simple_atom(key, settings, depth + 1)?;
+            let value = format_simple_atom(value, settings, depth + 1)?;
+            out.push_str(&key);
+            out.push_str(" => ");
+            out.push_str(&value);
+        } else {
+            out.push_str(&format_simple_atom(part, settings, depth + 1)?);
+        }
+    }
+    out.push(']');
+    Some(out)
+}
+
+fn split_top_level_arrow(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut in_quote = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut found = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_quote {
+            if byte == b'\\' {
+                return None;
+            }
+            if byte == b'\'' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => in_quote = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.checked_sub(1)?,
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.checked_sub(1)?,
+            b'=' if paren == 0 && bracket == 0 && bytes.get(i + 1) == Some(&b'>') => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let pos = found?;
+    Some((text[..pos].trim_end(), text[pos + 2..].trim_start()))
 }
 
 fn format_simple_chain(text: &str, settings: &FormatSettings, depth: usize) -> Option<String> {
@@ -504,23 +689,58 @@ fn format_simple_chain(text: &str, settings: &FormatSettings, depth: usize) -> O
             .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
             .count();
         let name = &text[..name_end];
-        if !is_php_ident(name) || is_php_keyword_ident(name) || bytes.get(name_end) != Some(&b'(')
-        {
+        if !is_php_ident(name) || is_php_keyword_ident(name) {
             return None;
         }
-        let close = find_matching_paren(text, name_end)?;
-        let args = format_call_args(&text[name_end + 1..close], settings, depth)?;
-        out.push_str(name);
-        out.push('(');
-        out.push_str(&args);
-        out.push(')');
-        cursor = close + 1;
-        calls += 1;
+        if bytes.get(name_end) == Some(&b'(') {
+            let close = find_matching_paren(text, name_end)?;
+            let args = format_call_args(&text[name_end + 1..close], settings, depth)?;
+            out.push_str(name);
+            out.push('(');
+            out.push_str(&args);
+            out.push(')');
+            cursor = close + 1;
+            calls += 1;
+        } else if bytes[name_end..].starts_with(b"::") {
+            let member_start = name_end + 2;
+            let member_len = bytes[member_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count();
+            let member = &text[member_start..member_start + member_len];
+            if !is_php_ident(member)
+                || (member.eq_ignore_ascii_case("class") && member != "class")
+            {
+                return None;
+            }
+            out.push_str(name);
+            out.push_str("::");
+            out.push_str(member);
+            cursor = member_start + member_len;
+            if bytes.get(cursor) == Some(&b'(') {
+                let close = find_matching_paren(text, cursor)?;
+                let args = format_call_args(&text[cursor + 1..close], settings, depth)?;
+                out.push('(');
+                out.push_str(&args);
+                out.push(')');
+                cursor = close + 1;
+                calls += 1;
+            }
+        } else {
+            return None;
+        }
     }
 
     while cursor < bytes.len() {
-        if bytes[cursor..].starts_with(b"->") {
-            let member_start = cursor + 2;
+        let arrow = if bytes[cursor..].starts_with(b"->") {
+            Some("->")
+        } else if bytes[cursor..].starts_with(b"?->") {
+            Some("?->")
+        } else {
+            None
+        };
+        if let Some(arrow) = arrow {
+            let member_start = cursor + arrow.len();
             let member_len = bytes[member_start..]
                 .iter()
                 .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
@@ -529,7 +749,7 @@ fn format_simple_chain(text: &str, settings: &FormatSettings, depth: usize) -> O
             if !is_php_ident(member) {
                 return None;
             }
-            out.push_str("->");
+            out.push_str(arrow);
             out.push_str(member);
             cursor = member_start + member_len;
             if bytes.get(cursor) == Some(&b'(') {
@@ -638,8 +858,28 @@ fn find_top_level_binary_op(text: &str) -> Option<(usize, &'static str)> {
                 i += 1;
             }
             _ if paren == 0 && bracket == 0 => {
-                if bytes[i..].starts_with(b"->") || bytes[i..].starts_with(b"=>") {
+                if bytes[i..].starts_with(b"?->") {
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"->")
+                    || bytes[i..].starts_with(b"=>")
+                    || bytes[i..].starts_with(b"::")
+                {
                     i += 2;
+                    continue;
+                }
+                if byte == b'.'
+                    && bytes.get(i + 1).is_none_or(|&n| n != b'.' && n != b'=')
+                    && i > 0
+                    && !bytes[i - 1].is_ascii_digit()
+                    && bytes.get(i + 1).is_some_and(|n| !n.is_ascii_digit())
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((i, "."));
+                    i += 1;
                     continue;
                 }
                 if let Some(&op) = OPS.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
@@ -669,18 +909,118 @@ fn find_top_level_binary_op(text: &str) -> Option<(usize, &'static str)> {
     found
 }
 
-fn format_simple_expr(text: &str, settings: &FormatSettings) -> Option<String> {
-    if text.is_empty() || text.contains(['\r', '\n', '\t', '"', '\\', '/', '#']) {
+fn find_top_level_ternary(text: &str) -> Option<(usize, Option<usize>)> {
+    let bytes = text.as_bytes();
+    let mut in_quote = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut q_pos = None;
+    let mut colon_pos = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_quote {
+            if byte == b'\\' {
+                return None;
+            }
+            if byte == b'\'' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => in_quote = true,
+            b'"' | b'{' | b'}' => return None,
+            b'(' => paren += 1,
+            b')' => paren = paren.checked_sub(1)?,
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.checked_sub(1)?,
+            b'?' if paren == 0 && bracket == 0 => {
+                if bytes[i..].starts_with(b"?->") {
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"??") {
+                    i += 2;
+                    continue;
+                }
+                if q_pos.is_some() {
+                    return None;
+                }
+                q_pos = Some(i);
+                if bytes.get(i + 1) == Some(&b':') {
+                    return Some((i, None));
+                }
+            }
+            b':' if paren == 0 && bracket == 0 => {
+                if bytes[i..].starts_with(b"::") {
+                    i += 2;
+                    continue;
+                }
+                if q_pos.is_none() || colon_pos.is_some() {
+                    return None;
+                }
+                colon_pos = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_quote || paren != 0 || bracket != 0 {
         return None;
     }
+    Some((q_pos?, Some(colon_pos?)))
+}
+
+fn format_simple_binary_or_atom(
+    text: &str,
+    settings: &FormatSettings,
+    allow_coalesce: bool,
+) -> Option<String> {
     if let Some((op_pos, op)) = find_top_level_binary_op(text) {
+        if !allow_coalesce && op == "??" {
+            return None;
+        }
         let lhs = text[..op_pos].trim_end();
         let rhs = text[op_pos + op.len()..].trim_start();
         let lhs = format_simple_atom(lhs, settings, 0)?;
         let rhs = format_simple_atom(rhs, settings, 0)?;
+        if op == "." && !settings.space_around_concatenation_binary_operator {
+            return Some(format!("{lhs}.{rhs}"));
+        }
         return Some(format!("{lhs} {op} {rhs}"));
     }
     format_simple_atom(text, settings, 0)
+}
+
+fn format_simple_expr(text: &str, settings: &FormatSettings) -> Option<String> {
+    if text.is_empty() || text.contains(['\r', '\n', '\t', '"', '\\', '/', '#']) {
+        return None;
+    }
+    if memchr::memchr(b'?', text.as_bytes()).is_some()
+        && let Some((q_pos, colon_pos)) = find_top_level_ternary(text)
+    {
+        return match colon_pos {
+            None => {
+                let left = format_simple_binary_or_atom(text[..q_pos].trim_end(), settings, false)?;
+                let right = format_simple_atom(text[q_pos + 2..].trim_start(), settings, 0)?;
+                Some(format!("{left} ?: {right}"))
+            }
+            Some(colon_pos) => {
+                let cond = format_simple_binary_or_atom(text[..q_pos].trim_end(), settings, false)?;
+                let then_expr = format_simple_atom(
+                    text[q_pos + 1..colon_pos].trim(),
+                    settings,
+                    0,
+                )?;
+                let else_expr =
+                    format_simple_atom(text[colon_pos + 1..].trim_start(), settings, 0)?;
+                Some(format!("{cond} ? {then_expr} : {else_expr}"))
+            }
+        };
+    }
+    format_simple_binary_or_atom(text, settings, true)
 }
 
 fn lexer(source: &str) -> Lexer<'_> {
@@ -726,6 +1066,9 @@ pub fn echo_end(source: &str, close: &str) -> Option<usize> {
 }
 
 fn delimiter(source: &str, close: &str) -> Option<usize> {
+    if let Some(fast) = fast_delimiter(source, close) {
+        return fast;
+    }
     let mut delimiters = Vec::new();
     let mut tokens = if close == ")" {
         delimiters.push(TokenKind::RightParenthesis);
@@ -765,6 +1108,116 @@ fn delimiter(source: &str, close: &str) -> Option<usize> {
     None
 }
 
+fn fast_delimiter(source: &str, close: &str) -> Option<Option<usize>> {
+    let bytes = source.as_bytes();
+    let close_bytes = close.as_bytes();
+    let is_paren = close == ")";
+    let mut stack = [0u8; 32];
+    let mut depth = 0usize;
+    let mut i = if is_paren {
+        stack[0] = b')';
+        depth = 1;
+        1
+    } else {
+        0
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'\'' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if i > bytes.len() {
+                return None;
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'$' | b'{' => return None,
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if i > bytes.len() {
+                return None;
+            }
+            continue;
+        }
+        match b {
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => return None,
+            b'#' | b'`' => return None,
+            b'<' if bytes[i..].starts_with(b"<<<") => return None,
+            b'?' if bytes.get(i + 1) == Some(&b'>') => return None,
+            b'(' => {
+                if depth >= stack.len() {
+                    return None;
+                }
+                stack[depth] = b')';
+                depth += 1;
+            }
+            b'[' => {
+                if depth >= stack.len() {
+                    return None;
+                }
+                stack[depth] = b']';
+                depth += 1;
+            }
+            b'{' => {
+                if depth >= stack.len() {
+                    return None;
+                }
+                stack[depth] = b'}';
+                depth += 1;
+            }
+            b')' => {
+                if is_paren && depth == 1 {
+                    return Some(Some(i));
+                }
+                if depth == 0 || stack[depth - 1] != b')' {
+                    return Some(None);
+                }
+                depth -= 1;
+            }
+            b']' => {
+                if depth == 0 || stack[depth - 1] != b']' {
+                    return Some(None);
+                }
+                depth -= 1;
+            }
+            b'}' => {
+                if !is_paren && depth == 0 && bytes[i..].starts_with(close_bytes) {
+                    return Some(Some(i));
+                }
+                if depth == 0 || stack[depth - 1] != b'}' {
+                    return Some(None);
+                }
+                depth -= 1;
+            }
+            b'!' if !is_paren && depth == 0 && bytes[i..].starts_with(close_bytes) => {
+                return Some(Some(i));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn block_end(source: &str, directive: bool) -> Option<usize> {
     let mut lexer = lexer(source);
     while let Some(token) = lexer.advance() {
@@ -798,6 +1251,9 @@ pub fn has_multiple_arguments(source: &str) -> bool {
     else {
         return false;
     };
+    if memchr::memchr(b',', arguments.as_bytes()).is_none() {
+        return false;
+    }
     let mut tokens = lexer(arguments);
     let mut depth = 0;
     while let Some(Ok(token)) = tokens.advance() {

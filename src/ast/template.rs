@@ -1,5 +1,9 @@
 //! Parse Blade boundaries and mixed chunks before assigning formatter layout.
 
+use std::sync::LazyLock;
+
+use memchr::memmem;
+
 use super::{
     DirectiveBlock, DirectiveHeader, DirectiveTransition, Directives, Echo, RelatedDirective,
     comments::{is_html_ignored_directive, mentions_ignore_marker, standalone_comment},
@@ -100,71 +104,115 @@ impl<'a> ParsedTemplate<'a> {
         source: &'a str,
         adjacent_sections_are_declarations: bool,
     ) -> Result<Self, ParseError> {
-        let source_lines = SourceLines::new(source);
+        let mut source_lines: Option<SourceLines<'a>> = None;
+        let base_ptr = source.as_ptr() as usize;
+        let source_end_ptr = base_ptr + source.len();
+        let mut line_cursor_ptr = base_ptr;
+        let mut line_cursor_num = 1usize;
         let mut tree = Directives::default();
         let mut boundaries = Vec::new();
         let mut inline = InlineParser::default();
         let custom_ends = CustomEnds::from_source(source);
+        let has_cr = memchr::memchr(b'\r', source.as_bytes()).is_some();
+        let may_have_html_ignore = may_contain_html_ignore(source);
         let mut pending = vec![source];
         let mut tag = OpenTag::default();
         while let Some(mut unprocessed) = pending.pop() {
-            if unprocessed.is_empty() {
-                continue;
-            }
-            let (line, next_line) = split_line(unprocessed);
-            let content = line.trim();
-            let location = source_lines.line(content);
-            let issue = |message: String| ParseError {
-                message,
-                line: location,
-            };
-            if tree.current().is_some_and(|chain| chain.name == "case")
-                && starts_case_boundary(content)
-            {
-                let related = tree
-                    .close(DirectiveHeader {
-                        source: &content[..0],
-                        boundary: boundaries.len(),
-                    })
-                    .ok_or_else(|| issue("unexpected case boundary".into()))?;
-                boundaries.push(SyntaxBoundary {
-                    line: None,
-                    kind: BoundaryKind::Close(related),
-                    text: BoundaryText::Omitted,
-                    followed_by_case: false,
-                });
-            }
-            if !tag.inside
-                && let Some(parts) = shorthand_parts(content, tree.current(), &custom_ends)
-            {
-                pending.push(next_line);
-                pending.extend(parts.into_iter().rev());
-                continue;
-            }
-            let html_ignore = is_html_ignored_directive(content);
-            if !has_blade_syntax_in_tag(line, tag.inside) && !html_ignore {
-                tag.consume(line);
-                tree.content(BodyPart::Chunk {
-                    source: &unprocessed[..unprocessed.len() - next_line.len()],
+            while !unprocessed.is_empty() {
+                let (line, next_line) = if has_cr {
+                    split_line(unprocessed)
+                } else {
+                    split_line_lf(unprocessed)
+                };
+                let line_ptr = line.as_ptr() as usize;
+                let location = if line_ptr == line_cursor_ptr {
+                    let loc = Some(line_cursor_num);
+                    if !next_line.is_empty() {
+                        line_cursor_ptr = next_line.as_ptr() as usize;
+                        line_cursor_num += 1;
+                    } else {
+                        line_cursor_ptr = source_end_ptr;
+                    }
+                    loc
+                } else if line_ptr > line_cursor_ptr && line_ptr <= source_end_ptr {
+                    let skipped = &source[line_cursor_ptr - base_ptr..line_ptr - base_ptr];
+                    line_cursor_num += count_newlines(skipped);
+                    line_cursor_ptr = if !next_line.is_empty() {
+                        line_cursor_num += 1;
+                        next_line.as_ptr() as usize
+                    } else {
+                        source_end_ptr
+                    };
+                    Some(line_cursor_num - usize::from(!next_line.is_empty()))
+                } else {
+                    source_lines
+                        .get_or_insert_with(|| SourceLines::new(source))
+                        .line(line)
+                };
+                if memchr::memchr3(b'{', b'?', b'@', line.as_bytes()).is_none()
+                    && (!may_have_html_ignore || !is_html_ignored_directive(line))
+                {
+                    tag.consume(line);
+                    tree.content(BodyPart::Chunk {
+                        source: &unprocessed[..unprocessed.len() - next_line.len()],
+                        line: location,
+                        kind: ChunkKind::Opaque,
+                    });
+                    unprocessed = next_line;
+                    continue;
+                }
+                let content = trim_ascii_ws(line);
+                let issue = |message: String| ParseError {
+                    message,
                     line: location,
-                    kind: ChunkKind::Opaque,
-                });
-                pending.push(next_line);
-                continue;
-            }
+                };
+                if tree.current().is_some_and(|chain| chain.name == "case")
+                    && starts_case_boundary(content)
+                {
+                    let related = tree
+                        .close(DirectiveHeader {
+                            source: &content[..0],
+                            boundary: boundaries.len(),
+                        })
+                        .ok_or_else(|| issue("unexpected case boundary".into()))?;
+                    boundaries.push(SyntaxBoundary {
+                        line: None,
+                        kind: BoundaryKind::Close(related),
+                        text: BoundaryText::Omitted,
+                        followed_by_case: false,
+                    });
+                }
+                if !tag.inside
+                    && let Some(parts) = shorthand_parts(content, tree.current(), &custom_ends)
+                {
+                    pending.push(next_line);
+                    pending.extend(parts.into_iter().rev());
+                    break;
+                }
+                let html_ignore = may_have_html_ignore && is_html_ignored_directive(content);
+                if !has_blade_syntax_in_tag(line, tag.inside) && !html_ignore {
+                    tag.consume(line);
+                    tree.content(BodyPart::Chunk {
+                        source: &unprocessed[..unprocessed.len() - next_line.len()],
+                        line: location,
+                        kind: ChunkKind::Opaque,
+                    });
+                    unprocessed = next_line;
+                    continue;
+                }
 
-            if (tag.raw_text == Some("style") || custom_ends.closing(content).is_none())
-                && let Some(rules) = style_rules(line)
-            {
-                tag.consume(line);
-                tree.content(BodyPart::Chunk {
-                    source: &unprocessed[..unprocessed.len() - next_line.len()],
-                    line: location,
-                    kind: ChunkKind::Style(rules),
-                });
-                pending.push(next_line);
-                continue;
-            }
+                if (tag.raw_text == Some("style") || custom_ends.closing(content).is_none())
+                    && let Some(rules) = style_rules(line)
+                {
+                    tag.consume(line);
+                    tree.content(BodyPart::Chunk {
+                        source: &unprocessed[..unprocessed.len() - next_line.len()],
+                        line: location,
+                        kind: ChunkKind::Style(rules),
+                    });
+                    unprocessed = next_line;
+                    continue;
+                }
 
             if !tag.inside
                 && let Some(block) = standalone_verbatim(unprocessed)
@@ -190,7 +238,9 @@ impl<'a> ParsedTemplate<'a> {
                     tag.consume(line);
                     tree.content(BodyPart::Chunk {
                         source: &body[..body.len() - rest.len()],
-                        line: source_lines.line(line.trim()),
+                        line: source_lines
+                            .get_or_insert_with(|| SourceLines::new(source))
+                            .line(trim_ascii_ws(line)),
                         kind: ChunkKind::Opaque,
                     });
                     body = rest;
@@ -202,12 +252,14 @@ impl<'a> ParsedTemplate<'a> {
                     })
                     .ok_or_else(|| issue("unmatched @endverbatim".into()))?;
                 boundaries.push(SyntaxBoundary {
-                    line: source_lines.line(block.closing),
+                    line: source_lines
+                        .get_or_insert_with(|| SourceLines::new(source))
+                        .line(block.closing),
                     kind: BoundaryKind::Close(related),
                     text: BoundaryText::Line(block.closing),
                     followed_by_case: false,
                 });
-                pending.push(block.remaining);
+                unprocessed = block.remaining;
                 continue;
             }
 
@@ -378,7 +430,9 @@ impl<'a> ParsedTemplate<'a> {
                         ));
                         ParseError {
                             message: message.into(),
-                            line: source_lines.line(fragment),
+                            line: source_lines
+                                .get_or_insert_with(|| SourceLines::new(source))
+                                .line(fragment),
                         }
                     })?;
                 tree.content(BodyPart::Chunk {
@@ -386,7 +440,7 @@ impl<'a> ParsedTemplate<'a> {
                     line: location,
                     kind: ChunkKind::Inline(chunk),
                 });
-                pending.push(remaining);
+                unprocessed = remaining;
                 continue;
             };
 
@@ -399,7 +453,7 @@ impl<'a> ParsedTemplate<'a> {
                 text,
                 followed_by_case,
             });
-            pending.push(unprocessed);
+            }
         }
 
         if let Some(chain) = tree.first_unclosed() {
@@ -414,7 +468,8 @@ impl<'a> ParsedTemplate<'a> {
                     .collect::<Vec<_>>()
                     .join(" or ")
             );
-            if let Some(after) = source_lines
+            let lines = source_lines.get_or_insert_with(|| SourceLines::new(source));
+            if let Some(after) = lines
                 .offset(opening)
                 .map(|start| start + opening.len())
                 && let Some(hidden) = hidden_closer(source, after, &chain.ends)
@@ -422,13 +477,13 @@ impl<'a> ParsedTemplate<'a> {
                 message.push_str(&format!(
                     "; @{} on line {} is inside a tag or quoted value that starts on line {}",
                     hidden.name,
-                    source_lines.line_at(hidden.offset),
+                    lines.line_at(hidden.offset),
                     hidden.since
                 ));
             }
             return Err(ParseError {
                 message,
-                line: source_lines.line(opening),
+                line: lines.line(opening),
             });
         }
         Ok(Self {
@@ -519,13 +574,29 @@ pub(crate) fn has_blade_syntax(source: &str) -> bool {
     has_blade_syntax_in_tag(source, false)
 }
 
+fn has_echo_or_php_opener(bytes: &[u8]) -> bool {
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr2(b'{', b'?', &bytes[offset..]) {
+        let index = offset + pos;
+        if bytes[index] == b'{' {
+            if bytes.get(index + 1) == Some(&b'{') || bytes[index..].starts_with(b"{!!") {
+                return true;
+            }
+        } else if index > 0 && bytes[index - 1] == b'<' {
+            return true;
+        }
+        offset = index + 1;
+    }
+    false
+}
+
 /// Like [`has_blade_syntax`] for embedded code, where CSS at-rules are text.
 pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
     let bytes = source.as_bytes();
     if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
         return false;
     }
-    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
+    if has_echo_or_php_opener(bytes) {
         return true;
     }
     let mut tag = OpenTag::default();
@@ -550,7 +621,7 @@ pub(super) fn has_blade_syntax_in_tag(source: &str, inside_tag: bool) -> bool {
     if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
         return false;
     }
-    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
+    if has_echo_or_php_opener(bytes) {
         return true;
     }
     let mut tag = OpenTag {
@@ -610,7 +681,7 @@ pub(super) fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) 
     directive_with_tag(source, index, tag)
 }
 
-fn directive_with_tag(source: &str, index: usize, tag: OpenTag) -> bool {
+pub(super) fn directive_with_tag(source: &str, index: usize, tag: OpenTag) -> bool {
     let tail = &source[index + 1..];
     let in_code = tag.inside || tag.in_script_body() || tag.in_style_body();
     if in_code && starts_css_at_rule(&source[index..]) {
@@ -647,6 +718,25 @@ fn directive_with_tag(source: &str, index: usize, tag: OpenTag) -> bool {
         }
     }
     true
+}
+
+fn split_line_lf(source: &str) -> (&str, &str) {
+    match memchr::memchr(b'\n', source.as_bytes()) {
+        Some(end) => (&source[..end], &source[end + 1..]),
+        None => (source, ""),
+    }
+}
+
+fn may_contain_html_ignore(source: &str) -> bool {
+    static COMMENT: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("<!--"));
+    static IGNORE: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("ignore"));
+    static DISABLE: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("blade-formatter-disable"));
+    let bytes = source.as_bytes();
+    COMMENT.find(bytes).is_some()
+        && (IGNORE.find(bytes).is_some() || DISABLE.find(bytes).is_some())
 }
 
 pub(crate) fn split_line(source: &str) -> (&str, &str) {
@@ -738,6 +828,14 @@ fn adjacent_php(source: &str) -> Option<(Vec<PhpTag<'_>>, &str)> {
 
 fn multiline_directive(source: &str) -> Option<(&str, &str)> {
     let source = source.trim_start_matches([' ', '\t']);
+    let (first_line, rest_after_first) = split_line(source);
+    if let Some(open) = memchr::memchr(b'(', first_line.as_bytes()) {
+        if !line_has_unclosed_paren(&first_line[open..]) {
+            return None;
+        }
+    } else if !rest_after_first.trim_start().starts_with('(') {
+        return None;
+    }
     let (_, expression) = split_directive(source)?;
     let end = condition_end(expression)?;
     let (trailing, remaining) = split_line(&expression[end..]);
@@ -747,6 +845,74 @@ fn multiline_directive(source: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((directive, remaining))
+}
+
+fn line_has_unclosed_paren(line: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for &byte in line.as_bytes() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => quote = Some(byte),
+            b'/' | b'#' => return true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth > 0 || quote.is_some()
+}
+
+#[inline]
+fn trim_ascii_ws(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let trimmed = &text[start..end];
+    if trimmed.as_bytes().first().is_some_and(|b| !b.is_ascii())
+        || trimmed.as_bytes().last().is_some_and(|b| !b.is_ascii())
+    {
+        trimmed.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn count_newlines(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr2(b'\n', b'\r', &bytes[offset..]) {
+        let index = offset + pos;
+        count += 1;
+        offset = if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            index + 2
+        } else {
+            index + 1
+        };
+    }
+    count
 }
 
 fn standalone_echo(source: &str) -> Option<(Echo<'_>, &str)> {
@@ -948,6 +1114,8 @@ impl OpenTag {
     // This cursor only selects candidates. The HTML tree checks the actual
     // attribute spans and rejects a chain that crosses an element or value.
     pub(super) fn consume(&mut self, mut text: &str) {
+        static CLOSE_TAG_FINDER: LazyLock<memmem::Finder<'static>> =
+            LazyLock::new(|| memmem::Finder::new("</"));
         while !text.is_empty() {
             if self.comment {
                 let Some((_, after)) = text.split_once("-->") else {
@@ -960,14 +1128,24 @@ impl OpenTag {
             if !self.inside
                 && let Some(raw) = self.raw_text
             {
-                let Some(end) = text.match_indices("</").find_map(|(offset, _)| {
-                    let tail = &text[offset + 2..];
-                    let (name, rest) = tail.split_at_checked(raw.len())?;
-                    (name.eq_ignore_ascii_case(raw)
-                        && (rest.is_empty()
-                            || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>')))
-                    .then_some(rest)
-                }) else {
+                let bytes = text.as_bytes();
+                let mut offset = 0;
+                let mut found_end = None;
+                while let Some(pos) = CLOSE_TAG_FINDER.find(&bytes[offset..]) {
+                    let start = offset + pos + 2;
+                    if bytes
+                        .get(start..start + raw.len())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(raw.as_bytes()))
+                        && bytes
+                            .get(start + raw.len())
+                            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
+                    {
+                        found_end = Some(&text[start + raw.len()..]);
+                        break;
+                    }
+                    offset = start;
+                }
+                let Some(end) = found_end else {
                     return;
                 };
                 self.raw_text = None;
@@ -975,49 +1153,100 @@ impl OpenTag {
                 text = end;
                 continue;
             }
-            let Some(offset) = self.next_significant_byte(text) else {
-                return;
-            };
-            text = &text[offset..];
-            let character = char::from(text.as_bytes()[0]);
-            let rest = &text[1..];
-            if !self.inside && text.starts_with("<!--") {
-                self.comment = true;
-                text = &text[4..];
+            if !self.inside {
+                let Some(offset) = memchr::memchr(b'<', text.as_bytes()) else {
+                    return;
+                };
+                let after_lt = &text[offset + 1..];
+                let bytes = after_lt.as_bytes();
+                if bytes.starts_with(b"!--") {
+                    self.comment = true;
+                    text = &after_lt[3..];
+                    continue;
+                }
+                if let Some(&first) = bytes.first()
+                    && first.is_ascii_alphabetic()
+                {
+                    self.inside = true;
+                    self.raw_text = match first | 0x20 {
+                        b's' | b't' => {
+                            let name_end = bytes
+                                .iter()
+                                .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+                                .unwrap_or(bytes.len());
+                            let name = &bytes[..name_end];
+                            match name.len() {
+                                5 if name.eq_ignore_ascii_case(b"style") => Some("style"),
+                                5 if name.eq_ignore_ascii_case(b"title") => Some("title"),
+                                6 if name.eq_ignore_ascii_case(b"script") => Some("script"),
+                                8 if name.eq_ignore_ascii_case(b"textarea") => Some("textarea"),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                }
+                text = after_lt;
                 continue;
             }
-            if self.inside {
-                match self.quote {
-                    Some(delimiter) if character == delimiter => self.quote = None,
-                    None if matches!(character, '\'' | '"') => self.quote = Some(character),
-                    None if text.starts_with("/>") => self.raw_text = None,
-                    None if character == '>' => self.inside = false,
-                    _ => {}
-                }
-            } else if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-                self.inside = true;
-                let name = rest
-                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
-                    .next()
-                    .unwrap();
-                self.raw_text = ["script", "style", "textarea", "title"]
-                    .into_iter()
-                    .find(|raw| name.eq_ignore_ascii_case(raw));
+            if let Some(delimiter) = self.quote {
+                let Some(offset) = memchr::memchr(delimiter as u8, text.as_bytes()) else {
+                    return;
+                };
+                self.quote = None;
+                text = &text[offset + 1..];
+                continue;
             }
-            text = rest;
-        }
-    }
-
-    // Every byte the tag cursor reacts to is ASCII, so the offset is a char boundary.
-    fn next_significant_byte(self, text: &str) -> Option<usize> {
-        let bytes = text.as_bytes();
-        match (self.inside, self.quote) {
-            (false, _) => memchr::memchr(b'<', bytes),
-            (true, Some(quote)) => memchr::memchr(quote as u8, bytes),
-            (true, None) if self.raw_text.is_some() => bytes
-                .iter()
-                .position(|byte| matches!(byte, b'\'' | b'"' | b'>' | b'/')),
-            (true, None) => memchr::memchr3(b'\'', b'"', b'>', bytes),
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            if self.raw_text.is_some() {
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\'' => {
+                            self.quote = Some('\'');
+                            i += 1;
+                            break;
+                        }
+                        b'"' => {
+                            self.quote = Some('"');
+                            i += 1;
+                            break;
+                        }
+                        b'/' if bytes.get(i + 1) == Some(&b'>') => {
+                            self.raw_text = None;
+                            i += 1;
+                        }
+                        b'>' => {
+                            self.inside = false;
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            } else {
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\'' => {
+                            self.quote = Some('\'');
+                            i += 1;
+                            break;
+                        }
+                        b'"' => {
+                            self.quote = Some('"');
+                            i += 1;
+                            break;
+                        }
+                        b'>' => {
+                            self.inside = false;
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            text = &text[i..];
         }
     }
 }
@@ -1195,48 +1424,6 @@ pub(super) fn starts_css_at_rule(source: &str) -> bool {
     source
         .strip_prefix('@')
         .is_some_and(|rule| css_at_rule_name_len(rule).is_some())
-}
-
-pub(super) fn directive_at_in_context(source: &str, index: usize, tag: OpenTag) -> bool {
-    if starts_css_at_rule(&source[index..]) {
-        let mut context = tag;
-        context.consume(&source[..index]);
-        if context.in_style_body() || context.in_script_body() {
-            return false;
-        }
-    }
-    directive_at_in_tag(source, index, tag.inside)
-}
-
-pub(super) fn has_blade_syntax_in_context(source: &str, tag: OpenTag) -> bool {
-    let bytes = source.as_bytes();
-    if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
-        return false;
-    }
-    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
-        return true;
-    }
-    let mut context = tag;
-    let mut consumed = 0;
-    let mut offset = 0;
-    while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
-        let index = offset + pos;
-        offset = index + 1;
-        if !is_statement_start(source, index) {
-            continue;
-        }
-        context.consume(&source[consumed..index]);
-        consumed = index;
-        if starts_css_at_rule(&source[index..])
-            && (context.in_style_body() || context.in_script_body())
-        {
-            continue;
-        }
-        if directive_with_tag(source, index, context) {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn mask_blade(source: &str) -> Option<std::borrow::Cow<'_, str>> {

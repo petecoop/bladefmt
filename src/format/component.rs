@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use memchr::memmem;
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
@@ -50,16 +51,42 @@ impl ComponentBindingsState {
             Self::SingleLineMax(max_len) => {
                 let print_width = php.settings.print_width;
                 let tab_width = php.settings.tab_width;
+                let use_tabs = php.settings.use_tabs;
                 formatted.lines().any(|line| {
-                    if memchr::memchr(b':', line.as_bytes()).is_none() {
+                    if !use_tabs && line.len() + 1 <= print_width {
                         return false;
                     }
-                    let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-                    php.depth(indent) * tab_width + max_len + 6 > print_width
+                    if !line_has_component_binding(line) {
+                        return false;
+                    }
+                    let trimmed = line.trim_start_matches([' ', '\t']);
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let bound_len = max_len.min(trimmed.len());
+                    php.depth(indent) * tab_width + bound_len + 6 > print_width
                 })
             }
         }
     }
+}
+
+fn line_has_component_binding(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if memchr::memchr(b'=', bytes).is_none() {
+        return false;
+    }
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b':', &bytes[offset..]) {
+        let colon = offset + pos;
+        let preceded_by_ws = colon == 0 || bytes[colon - 1].is_ascii_whitespace();
+        let followed_by_ident = bytes
+            .get(colon + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'));
+        if preceded_by_ws && followed_by_ident {
+            return true;
+        }
+        offset = colon + 1;
+    }
+    false
 }
 
 pub(super) fn component_bindings_multiline(
@@ -67,10 +94,7 @@ pub(super) fn component_bindings_multiline(
     engine: &Engine,
     state: ComponentBindingsState,
 ) -> Option<String> {
-    if !state.needs_multiline_pass(source, &engine.php)
-        || !source.contains(':')
-        || !has_potential_component(source)
-    {
+    if !state.needs_multiline_pass(source, &engine.php) {
         return None;
     }
     let allocator = Allocator::default();
@@ -161,14 +185,21 @@ fn component_bindings_inner(
                     .echo_at(code, indent, newline)
                     .filter(|formatted| formatted.contains(['\r', '\n']))
             } else {
-                let single = engine.php.echo(code);
-                match &single {
-                    Some(formatted) if !formatted.contains('\t') => {
-                        state.record_single_line(formatted.len().max(code.len()));
+                match engine.php.echo_at(code, "", "\n") {
+                    Some(formatted) if formatted.contains(['\r', '\n']) => {
+                        state.record_may_wrap();
+                        None
                     }
-                    _ => state.record_may_wrap(),
+                    Some(formatted) => {
+                        if formatted.contains('\t') {
+                            state.record_may_wrap();
+                        } else {
+                            state.record_single_line(formatted.len().max(code.len()));
+                        }
+                        Some(formatted)
+                    }
+                    None => None,
                 }
-                single
             };
             let Some(formatted) = formatted else { continue };
             if formatted == code {
@@ -211,7 +242,10 @@ pub(super) struct QuotedBindings<'a> {
 
 impl<'a> QuotedBindings<'a> {
     pub fn project(source: &'a str, engine: &Engine) -> Option<Self> {
-        if source.contains(BINDING_MARKER) || !source.contains(':') {
+        if source.contains(BINDING_MARKER)
+            || !source.contains(':')
+            || !has_potential_component(source)
+        {
             return None;
         }
         static BINDINGS: LazyLock<Regex> =
@@ -328,7 +362,15 @@ impl<'a> QuotedBindings<'a> {
 }
 
 fn has_potential_component(source: &str) -> bool {
-    source.contains("<x-") || source.contains("<livewire:") || source.contains("/>")
+    static X_OPEN: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("<x-"));
+    static LW_OPEN: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("<livewire:"));
+    static SELF_CLOSE: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("/>"));
+    let bytes = source.as_bytes();
+    X_OPEN.find(bytes).is_some()
+        || LW_OPEN.find(bytes).is_some()
+        || SELF_CLOSE.find(bytes).is_some()
 }
 
 fn attribute_boundary(tail: &str) -> bool {
@@ -356,15 +398,64 @@ pub(super) struct SlotTags<'a> {
     names: Vec<(&'a str, bool)>,
 }
 
-static SLOT_TAGS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<(/?)(x-slot(?::[a-z0-9_.-]+)?)[\s/>]").unwrap());
+struct SlotTagMatch<'a> {
+    tag_start: usize,
+    tag_end: usize,
+    name_start: usize,
+    name_end: usize,
+    name: &'a str,
+    is_closing: bool,
+    ends_with_slash: bool,
+}
+
+fn next_slot_tag<'a>(source: &'a str, mut offset: usize) -> Option<SlotTagMatch<'a>> {
+    let bytes = source.as_bytes();
+    while let Some(pos) = memchr::memchr(b'<', &bytes[offset..]) {
+        let tag_start = offset + pos;
+        let mut cursor = tag_start + 1;
+        let is_closing = bytes.get(cursor) == Some(&b'/');
+        if is_closing {
+            cursor += 1;
+        }
+        if bytes
+            .get(cursor..cursor + 6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"x-slot"))
+        {
+            let name_start = cursor;
+            let mut name_end = cursor + 6;
+            if bytes.get(name_end) == Some(&b':') {
+                let after_colon = name_end + 1;
+                let suffix_len = bytes[after_colon..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                    .count();
+                if suffix_len > 0 {
+                    name_end = after_colon + suffix_len;
+                }
+            }
+            if let Some(&delim) = bytes.get(name_end)
+                && (delim.is_ascii_whitespace() || matches!(delim, b'/' | b'>'))
+            {
+                return Some(SlotTagMatch {
+                    tag_start,
+                    tag_end: name_end + 1,
+                    name_start,
+                    name_end,
+                    name: &source[name_start..name_end],
+                    is_closing,
+                    ends_with_slash: delim == b'/',
+                });
+            }
+        }
+        offset = tag_start + 1;
+    }
+    None
+}
 
 impl<'a> SlotTags<'a> {
-    pub fn has_unmatched_named_slot(source: &str) -> bool {
-        if !has_named_slot_tag(source)
-            || (!source.contains("</x-slot>") && !contains_ascii_ignore_case(source, "</x-slot>"))
-        {
-            return false;
+    pub fn project_if_unmatched(source: &'a str) -> Option<Self> {
+        if !has_closing_slot_tag(source) || !has_named_slot_tag(source) {
+            return None;
         }
         let has_opaque_container = source.contains("<!--")
             || source.contains("@verbatim")
@@ -378,25 +469,24 @@ impl<'a> SlotTags<'a> {
             Vec::new()
         };
         let mut stack: Vec<bool> = Vec::new();
-        for capture in SLOT_TAGS.captures_iter(source) {
-            let Some(whole) = capture.get(0) else { continue };
-            let start = whole.start();
-            if opaque_ranges.iter().any(|range| range.contains(&start)) {
-                return false;
+        let mut unmatched = false;
+        let mut projected = String::with_capacity(source.len());
+        let mut names = Vec::new();
+        let mut copied = 0;
+        let mut offset = 0;
+        while let Some(tag) = next_slot_tag(source, offset) {
+            offset = tag.tag_end;
+            if opaque_ranges.iter().any(|range| range.contains(&tag.tag_start)) {
+                return None;
             }
-            let Some(slash) = capture.get(1) else { continue };
-            let Some(name) = capture.get(2) else { continue };
-            let is_closing = !slash.is_empty();
-            let is_named = name.as_str().contains(':');
-            if is_closing {
-                let Some(opened_named) = stack.pop() else {
-                    return false;
-                };
+            let is_named = tag.name.len() > 6;
+            if tag.is_closing {
+                let opened_named = stack.pop()?;
                 if opened_named && !is_named {
-                    return true;
+                    unmatched = true;
                 }
-            } else if !whole.as_str().ends_with('/') {
-                let tail = &source[whole.end()..];
+            } else if !tag.ends_with_slash {
+                let tail = &source[tag.tag_end..];
                 let self_closing = tail
                     .find('>')
                     .is_some_and(|end| tail[..end].trim_end().ends_with('/'));
@@ -404,8 +494,19 @@ impl<'a> SlotTags<'a> {
                     stack.push(is_named);
                 }
             }
+            projected.push_str(&source[copied..tag.name_start]);
+            projected.push_str("x-slot");
+            names.push((tag.name, tag.is_closing));
+            copied = tag.name_end;
         }
-        false
+        if !unmatched {
+            return None;
+        }
+        projected.push_str(&source[copied..]);
+        Some(Self {
+            source: projected,
+            names,
+        })
     }
 
     pub fn project(source: &'a str) -> Option<Self> {
@@ -414,15 +515,34 @@ impl<'a> SlotTags<'a> {
         }
         let mut projected = String::with_capacity(source.len());
         let mut names = Vec::new();
+        let mut stack: Vec<&'a str> = Vec::new();
+        let mut mismatch = false;
         let mut copied = 0;
-        for capture in SLOT_TAGS.captures_iter(source) {
-            let name = capture.get(2)?;
-            projected.push_str(&source[copied..name.start()]);
+        let mut offset = 0;
+        let mut any_named = false;
+        while let Some(tag) = next_slot_tag(source, offset) {
+            offset = tag.tag_end;
+            if tag.is_closing {
+                match stack.pop() {
+                    Some(opened) if opened.eq_ignore_ascii_case(tag.name) => {}
+                    _ => mismatch = true,
+                }
+            } else if !tag.ends_with_slash {
+                let tail = &source[tag.tag_end..];
+                let self_closing = tail
+                    .find('>')
+                    .is_some_and(|end| tail[..end].trim_end().ends_with('/'));
+                if !self_closing {
+                    stack.push(tag.name);
+                }
+            }
+            projected.push_str(&source[copied..tag.name_start]);
             projected.push_str("x-slot");
-            names.push((name.as_str(), !capture.get(1)?.is_empty()));
-            copied = name.end();
+            any_named |= tag.name.len() > 6;
+            names.push((tag.name, tag.is_closing));
+            copied = tag.name_end;
         }
-        if !names.iter().any(|(name, _)| name.contains(':')) {
+        if !any_named || (!mismatch && stack.is_empty()) {
             return None;
         }
         projected.push_str(&source[copied..]);
@@ -434,20 +554,23 @@ impl<'a> SlotTags<'a> {
 
     // Other fallbacks may restore unbalanced markup first, so match tags in order without parsing.
     pub fn restore(&self, source: &str) -> Option<String> {
-        let tags: Vec<_> = SLOT_TAGS.captures_iter(source).collect();
-        if tags.len() != self.names.len() {
-            return None;
-        }
         let mut restored = String::with_capacity(source.len());
         let mut copied = 0;
-        for (capture, &(name, expected_closing)) in tags.iter().zip(&self.names) {
-            let tag = capture.get(2)?;
-            if !capture.get(1)?.is_empty() != expected_closing || tag.as_str() != "x-slot" {
+        let mut offset = 0;
+        let mut matched = 0;
+        while let Some(tag) = next_slot_tag(source, offset) {
+            offset = tag.tag_end;
+            let &(name, expected_closing) = self.names.get(matched)?;
+            if tag.is_closing != expected_closing || tag.name != "x-slot" {
                 return None;
             }
-            restored.push_str(&source[copied..tag.start()]);
+            restored.push_str(&source[copied..tag.name_start]);
             restored.push_str(name);
-            copied = tag.end();
+            copied = tag.name_end;
+            matched += 1;
+        }
+        if matched != self.names.len() {
+            return None;
         }
         restored.push_str(&source[copied..]);
         Some(restored)
@@ -535,12 +658,33 @@ fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
+fn has_closing_slot_tag(source: &str) -> bool {
+    static CLOSE_FINDER: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("</"));
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = CLOSE_FINDER.find(&bytes[offset..]) {
+        let start = offset + pos;
+        if bytes
+            .get(start + 2..start + 9)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(b"x-slot>"))
+        {
+            return true;
+        }
+        offset = start + 2;
+    }
+    false
+}
+
 fn has_named_slot_tag(source: &str) -> bool {
     let bytes = source.as_bytes();
     let mut offset = 0;
     while let Some(pos) = memchr::memchr(b':', &bytes[offset..]) {
         let colon = offset + pos;
-        if colon >= 6 && bytes[colon - 6..colon].eq_ignore_ascii_case(b"x-slot") {
+        if colon >= 6
+            && (bytes[colon - 1] | 0x20) == b't'
+            && bytes[colon - 6..colon].eq_ignore_ascii_case(b"x-slot")
+        {
             return true;
         }
         offset = colon + 1;

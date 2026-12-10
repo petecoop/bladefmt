@@ -1,5 +1,6 @@
 //! Alpine values are JS fragments. Insert their IR before the HTML document is
 //! printed so width, indentation and group IDs belong to the shared session.
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use memchr::memmem;
@@ -20,6 +21,12 @@ use crate::format::{INLINE_MARKER, fragment_index};
 const MARKER: &str = "bladefmt-alpine-value-";
 static MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new(MARKER));
+static INLINE_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(INLINE_MARKER));
+
+pub(crate) fn contains_marker(text: &str) -> bool {
+    text.len() >= MARKER.len() && MARKER_FINDER.find(text.as_bytes()).is_some()
+}
 
 pub(crate) struct Projection<'a> {
     pub source: String,
@@ -61,11 +68,15 @@ impl<'a> Projection<'a> {
                 if value.quote == Quote::None {
                     continue;
                 }
+                if kind != Alpine::For && is_canonical_simple_js_expr(raw) {
+                    continue;
+                }
                 let Some(mut code) = code_of(raw) else {
                     continue;
                 };
                 let mut blade_strings = Vec::new();
-                if code.contains(INLINE_MARKER) {
+                let has_inline_marker = INLINE_MARKER_FINDER.find(code.as_bytes()).is_some();
+                if has_inline_marker {
                     if !all_validated(&code, fragments) {
                         continue;
                     }
@@ -74,7 +85,7 @@ impl<'a> Projection<'a> {
                     else {
                         continue;
                     };
-                    code = wrapped.code;
+                    code = Cow::Owned(wrapped.code);
                     blade_strings = strings_with_blade(&code, kind);
                 }
                 let Some(ir) = format_value(session, &code, js, kind) else {
@@ -83,22 +94,27 @@ impl<'a> Projection<'a> {
                 let mut delimiters_kept = true;
                 // HTML attributes use double delimiters; JS strings use single
                 // quotes, with any remaining double quotes escaped like Oxc Vue.
-                let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
-                    if text.contains(INLINE_MARKER)
-                        && text.starts_with(['\'', '"'])
-                        && !blade_strings.iter().any(|original| original == text)
-                    {
-                        delimiters_kept = false;
-                    }
-                    if !text.contains('"') {
-                        return false;
-                    }
-                    out.push(FormatElement::text(
-                        allocator.alloc_str(&text.replace('"', "&quot;")),
-                        html.indent_width,
-                    ));
-                    true
-                });
+                let ir = if !has_inline_marker && !ir_contains_double_quote(&ir) {
+                    ir
+                } else {
+                    map_text_in_ir(ir, allocator, &mut |text, out| {
+                        if has_inline_marker
+                            && text.starts_with(['\'', '"'])
+                            && INLINE_MARKER_FINDER.find(text.as_bytes()).is_some()
+                            && !blade_strings.iter().any(|original| original == text)
+                        {
+                            delimiters_kept = false;
+                        }
+                        if memchr::memchr(b'"', text.as_bytes()).is_none() {
+                            return false;
+                        }
+                        out.push(FormatElement::text(
+                            allocator.alloc_str(&text.replace('"', "&quot;")),
+                            html.indent_width,
+                        ));
+                        true
+                    })
+                };
                 if !delimiters_kept {
                     continue;
                 }
@@ -175,13 +191,96 @@ impl<'a> Projection<'a> {
 
 /// Attribute text as Alpine code. Other character references stay opaque, as
 /// in Oxc's HTML embedder, since they may change how JS tokens are read.
-pub(crate) fn code_of(raw: &str) -> Option<String> {
-    let code = raw.replace("&quot;", "\"").replace("&apos;", "'");
+pub(crate) fn code_of(raw: &str) -> Option<Cow<'_, str>> {
+    static BOUNDARY_FINDER: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("blade-oxc-boundary"));
+    let code = if memchr::memchr(b'&', raw.as_bytes()).is_some() {
+        let replaced = raw.replace("&quot;", "\"").replace("&apos;", "'");
+        if holds_character_reference(&replaced) {
+            return None;
+        }
+        Cow::Owned(replaced)
+    } else {
+        Cow::Borrowed(raw)
+    };
     (!code.trim().is_empty()
         && !crate::ast::template::has_blade_syntax_in_code(&code)
-        && !holds_character_reference(&code)
-        && !code.contains("blade-oxc-boundary"))
+        && BOUNDARY_FINDER.find(code.as_bytes()).is_none())
     .then_some(code)
+}
+
+pub(crate) fn is_canonical_simple_js_expr(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 64 {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[0].is_ascii_digit() {
+        return raw == "0" || (bytes[0] != b'0' && bytes.iter().all(u8::is_ascii_digit));
+    }
+    let body = raw.strip_prefix('!').unwrap_or(raw);
+    let expr = body.strip_suffix("()").unwrap_or(body);
+    if !is_simple_js_ident_or_member(expr) {
+        return false;
+    }
+    INLINE_MARKER_FINDER.find(bytes).is_none() && !crate::format::layout::contains_anchor(raw)
+}
+
+fn is_simple_js_ident_or_member(text: &str) -> bool {
+    if let Some((left, right)) = text.split_once('.') {
+        !right.contains('.') && is_simple_js_ident(left) && is_simple_js_property(right)
+    } else {
+        is_simple_js_ident(text)
+    }
+}
+
+fn is_simple_js_property(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn is_simple_js_ident(text: &str) -> bool {
+    is_simple_js_property(text)
+        && !matches!(
+            text,
+            "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "debugger"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "finally"
+                | "for"
+                | "function"
+                | "if"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "let"
+                | "new"
+                | "return"
+                | "super"
+                | "switch"
+                | "throw"
+                | "try"
+                | "typeof"
+                | "var"
+                | "void"
+                | "while"
+                | "with"
+                | "yield"
+        )
 }
 
 fn validated(marker: &str, fragments: &[(usize, CodeFragment)]) -> Option<CodeFragment> {
@@ -303,10 +402,41 @@ fn format_value<'a>(
     .map(|formatted| formatted.ir)
 }
 
+fn ir_contains_double_quote(elements: &[FormatElement<'_>]) -> bool {
+    for element in elements {
+        match element {
+            FormatElement::Text { text, .. } | FormatElement::Token { text } => {
+                if memchr::memchr(b'"', text.as_bytes()).is_some() {
+                    return true;
+                }
+            }
+            FormatElement::Interned(interned) => {
+                if ir_contains_double_quote(interned) {
+                    return true;
+                }
+            }
+            FormatElement::BestFitting(best_fitting) => {
+                if best_fitting
+                    .variants()
+                    .iter()
+                    .any(|variant| ir_contains_double_quote(variant))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn has_potential_alpine(source: &str) -> bool {
-    source.contains("x-")
-        || source.contains("X-")
-        || memchr::memchr2(b'@', b':', source.as_bytes()).is_some()
+    static X_LOWER: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("x-"));
+    static X_UPPER: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("X-"));
+    let bytes = source.as_bytes();
+    memchr::memchr2(b'@', b':', bytes).is_some()
+        || X_LOWER.find(bytes).is_some()
+        || X_UPPER.find(bytes).is_some()
 }
 
 fn holds_character_reference(value: &str) -> bool {

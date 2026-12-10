@@ -16,7 +16,7 @@ use oxc_formatter::{
 };
 use oxc_formatter_core::{
     CoreFormatOptions, DispatchRequest, DispatchResponse, Document, FormatDispatcher,
-    FormatOptions, FormatSession, InputKind, SessionServices, map_text_in_ir,
+    FormatElement, FormatOptions, FormatSession, InputKind, SessionServices, map_text_in_ir,
 };
 use oxc_formatter_css::{CssEmbeddedIn, CssFormatOptions, CssVariant};
 use oxc_formatter_htmlish::{
@@ -202,33 +202,66 @@ impl Engine {
         if alpine.is_some() || context.layout.is_some() {
             let document = formatted.document();
             let elements = document.elements();
-            let mut ir = ArenaVec::with_capacity_in(elements.len(), &&allocator);
-            ir.extend(elements.iter().cloned());
             let mut found = context
                 .layout
                 .map_or_else(Vec::new, |layout| vec![false; layout.node_count()]);
             let mut invalid = false;
-            let ir = map_text_in_ir(ir, &allocator, &mut |text, out| {
-                if let Some(alpine) = &alpine
-                    && alpine.try_insert_text(text, &allocator, &options, out)
-                {
-                    return true;
-                }
-                if let Some(layout) = context.layout
-                    && layout.try_insert_text(
-                        text,
-                        &allocator,
-                        options.indent_width,
-                        &mut found,
-                        &mut invalid,
-                        out,
-                    )
-                {
-                    return true;
-                }
-                false
-            });
-            if context.layout.is_some() && (invalid || found.into_iter().any(|seen| !seen)) {
+            let has_alpine = alpine.is_some();
+            let has_layout = context.layout.is_some();
+            let ir = if let Some(rewritten) = rewrite_elements_direct(
+                elements,
+                &allocator,
+                has_alpine,
+                has_layout,
+                &mut |text, out| {
+                    if let Some(alpine) = &alpine
+                        && alpine.try_insert_text(text, &allocator, &options, out)
+                    {
+                        return true;
+                    }
+                    if let Some(layout) = context.layout
+                        && layout.try_insert_text(
+                            text,
+                            &allocator,
+                            options.indent_width,
+                            &mut found,
+                            &mut invalid,
+                            out,
+                        )
+                    {
+                        return true;
+                    }
+                    false
+                },
+            ) {
+                rewritten
+            } else {
+                found.fill(false);
+                invalid = false;
+                let mut ir = ArenaVec::with_capacity_in(elements.len(), &&allocator);
+                ir.extend(elements.iter().cloned());
+                map_text_in_ir(ir, &allocator, &mut |text, out| {
+                    if let Some(alpine) = &alpine
+                        && alpine.try_insert_text(text, &allocator, &options, out)
+                    {
+                        return true;
+                    }
+                    if let Some(layout) = context.layout
+                        && layout.try_insert_text(
+                            text,
+                            &allocator,
+                            options.indent_width,
+                            &mut found,
+                            &mut invalid,
+                            out,
+                        )
+                    {
+                        return true;
+                    }
+                    false
+                })
+            };
+            if has_layout && (invalid || found.into_iter().any(|seen| !seen)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "could not place Blade nodes in the HTML layout",
@@ -409,6 +442,89 @@ impl Engine {
             DispatchResponse::Formatted,
         )
     }
+}
+
+fn rewrite_elements_direct<'a, F>(
+    elements: &[FormatElement<'a>],
+    allocator: &'a Allocator,
+    has_alpine: bool,
+    has_layout: bool,
+    map_text: &mut F,
+) -> Option<ArenaVec<'a, FormatElement<'a>>>
+where
+    F: FnMut(&'a str, &mut ArenaVec<'a, FormatElement<'a>>) -> bool,
+{
+    let min_len = if has_layout {
+        crate::format::layout::ANCHOR.len()
+    } else {
+        22
+    };
+    let mut out = ArenaVec::with_capacity_in(elements.len(), &allocator);
+    for element in elements {
+        match element {
+            FormatElement::Text { text, .. } | FormatElement::Token { text } => {
+                let s = text.as_str();
+                if s.len() < min_len || !map_text(s, &mut out) {
+                    out.push(element.clone());
+                }
+            }
+            FormatElement::Interned(interned) => {
+                if subtree_has_marker(interned, has_alpine, has_layout, min_len) {
+                    return None;
+                }
+                out.push(element.clone());
+            }
+            FormatElement::BestFitting(best_fitting) => {
+                if best_fitting
+                    .variants()
+                    .iter()
+                    .any(|variant| subtree_has_marker(variant, has_alpine, has_layout, min_len))
+                {
+                    return None;
+                }
+                out.push(element.clone());
+            }
+            _ => out.push(element.clone()),
+        }
+    }
+    Some(out)
+}
+
+fn subtree_has_marker(
+    elements: &[FormatElement<'_>],
+    has_alpine: bool,
+    has_layout: bool,
+    min_len: usize,
+) -> bool {
+    for element in elements {
+        match element {
+            FormatElement::Text { text, .. } | FormatElement::Token { text } => {
+                let s = text.as_str();
+                if s.len() >= min_len
+                    && ((has_alpine && crate::alpine::contains_marker(s))
+                        || (has_layout && crate::format::layout::contains_anchor(s)))
+                {
+                    return true;
+                }
+            }
+            FormatElement::Interned(interned) => {
+                if subtree_has_marker(interned, has_alpine, has_layout, min_len) {
+                    return true;
+                }
+            }
+            FormatElement::BestFitting(best_fitting) => {
+                if best_fitting
+                    .variants()
+                    .iter()
+                    .any(|variant| subtree_has_marker(variant, has_alpine, has_layout, min_len))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Default, Deserialize)]

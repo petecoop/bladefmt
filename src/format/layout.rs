@@ -14,6 +14,10 @@ pub(crate) const ANCHOR: &str = "bFmtAst_";
 static ANCHOR_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new(ANCHOR));
 
+pub(crate) fn contains_anchor(text: &str) -> bool {
+    text.len() >= ANCHOR.len() && ANCHOR_FINDER.find(text.as_bytes()).is_some()
+}
+
 #[derive(Default)]
 pub(crate) struct Layout {
     nodes: Vec<(Range<usize>, String)>,

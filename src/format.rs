@@ -88,8 +88,7 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     if let Some(kind) = blade_only::detect(source, engine) {
         return blade_only::format(source, kind, engine);
     }
-    if SlotTags::has_unmatched_named_slot(source)
-        && let Some(projected) = SlotTags::project(source)
+    if let Some(projected) = SlotTags::project_if_unmatched(source)
         && let FormatResult::Formatted(formatted) = format_template(&projected.source, engine)?
         && let Some(restored) = projected.restore(&formatted)
     {
@@ -393,8 +392,10 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     locations.push((masked.len(), *line));
                     match kind {
                         ChunkKind::Opaque => {
-                            writeln!(masked, "{original}").unwrap();
-                            writeln!(self.html, "{original}").unwrap();
+                            masked.push_str(original);
+                            masked.push('\n');
+                            self.html.push_str(original);
+                            self.html.push('\n');
                         }
                         ChunkKind::Inline(chunk) => {
                             let start = self.html.len();
@@ -662,8 +663,13 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 for attribute in &element.attributes {
                     let name = attribute.name.slice(parsed.source);
                     let kind = owner.attribute(name);
-                    if matches!(kind, AttributeKind::Alpine(_))
-                        && attribute.value.is_some_and(|value| value.quote != Quote::None)
+                    if let AttributeKind::Alpine(alpine_kind) = kind
+                        && let Some(value) = attribute.value
+                        && value.quote != Quote::None
+                        && (alpine_kind == crate::ast::Alpine::For
+                            || !crate::alpine::is_canonical_simple_js_expr(
+                                value.span.slice(parsed.source),
+                            ))
                     {
                         self.has_alpine = true;
                     }
@@ -797,10 +803,21 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             return Ok(());
         }
         let html_allocator = Allocator::default();
-        let mut parsed_html = HtmlParser::new(&html_allocator, &self.html, Dialect::Xhtml)
-            .parse()
-            .ok();
-        let Some(root) = parsed_html.as_ref() else {
+        let can_reuse_parsed =
+            self.boundaries.is_empty() && self.style_rules == 0 && self.html == parsed.source;
+        let parsed_html_owned = if can_reuse_parsed {
+            None
+        } else {
+            HtmlParser::new(&html_allocator, &self.html, Dialect::Xhtml)
+                .parse()
+                .ok()
+        };
+        let mut parsed_html: Option<&Root<'_>> = if can_reuse_parsed {
+            Some(parsed.root)
+        } else {
+            parsed_html_owned.as_ref()
+        };
+        let Some(root) = parsed_html else {
             return Err(issue(None));
         };
         let Some(protected) = self.inline.protect_literals_with_root(&self.html, root) else {
@@ -812,7 +829,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         }
         if self.inline.has_directives() {
             let sep_allocator = Allocator::default();
-            let separated = if let Some(root) = parsed_html.as_ref() {
+            let separated = if let Some(root) = parsed_html {
                 self.inline
                     .separate_attribute_names_with_root(&self.html, root)
             } else {
@@ -833,7 +850,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         }
         if self.has_component_bindings {
             let bind_allocator = Allocator::default();
-            let (bound, state) = if let Some(root) = parsed_html.as_ref() {
+            let (bound, state) = if let Some(root) = parsed_html {
                 component_bindings_single_line(&self.html, root, engine)
             } else {
                 HtmlParser::new(&bind_allocator, &self.html, Dialect::Xhtml)
@@ -851,7 +868,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         }
         if self.inline.has_echoes() {
             let layout_allocator = Allocator::default();
-            self.ast_layout = if let Some(root) = parsed_html.as_ref() {
+            self.ast_layout = if let Some(root) = parsed_html {
                 self.inline.ast_layout_with_root(&self.html, root, engine)
             } else {
                 HtmlParser::new(&layout_allocator, &self.html, Dialect::Xhtml)
@@ -876,8 +893,18 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         let html = self
             .inline
             .restore_quotes(html, engine, newline, rendered)?;
-        let lines: Vec<_> = html.split_terminator(newline).collect();
-        let mut lines = lines.as_slice();
+        if self.boundaries.is_empty() {
+            if BOUNDARY_MARKER_FINDER.find(html.as_bytes()).is_some() {
+                return None;
+            }
+            if self.script_sources.is_empty() {
+                return self.inline.restore(&html, engine, newline, rendered);
+            }
+            let mut blade = html.into_owned();
+            restore_script_sources(&mut blade, &self.script_sources)?;
+            return self.inline.restore(&blade, engine, newline, rendered);
+        }
+        let mut rest = html.as_ref();
         let mut blade = String::with_capacity(html.len());
         let mut wrappers = Vec::new();
 
@@ -888,12 +915,12 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     let marker = end_marker(previous);
                     let marker = boundary.layout_marker(&marker);
                     let (body_indent, _) =
-                        copy_to_marker(&mut lines, &marker, None, true, newline, &mut blade)?;
+                        copy_to_marker(&mut rest, &marker, None, true, newline, &mut blade)?;
                     let (indent, expected_body_indent) = wrappers.pop()?;
                     if body_indent != expected_body_indent
                         || !boundary
                             .layout
-                            .closes(take_line(&mut lines)?.strip_prefix(indent)?)
+                            .closes(take_line(&mut rest, newline)?.strip_prefix(indent)?)
                     {
                         return None;
                     }
@@ -907,7 +934,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 BoundaryKind::Open | BoundaryKind::OpenCase { .. } | BoundaryKind::Switch(_)
             );
             let (marker_indent, wrapper_indent) = copy_to_marker(
-                &mut lines,
+                &mut rest,
                 &boundary.layout_marker(&boundary.marker),
                 opens.then_some(open_wrapper),
                 matches!(boundary.kind, BoundaryKind::Close(_)),
@@ -930,7 +957,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     if marker_indent != body_indent
                         || !boundary
                             .layout
-                            .closes(take_line(&mut lines)?.strip_prefix(indent)?)
+                            .closes(take_line(&mut rest, newline)?.strip_prefix(indent)?)
                     {
                         return None;
                     }
@@ -1091,21 +1118,17 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             }
             blade.push_str(last_separator);
         }
-        for line in lines {
-            append_html_line(&mut blade, line, newline)?;
-        }
-        if !html.ends_with(newline) && blade.ends_with(['\r', '\n']) {
+        if !rest.is_empty() {
+            if BOUNDARY_MARKER_FINDER.find(rest.as_bytes()).is_some() {
+                return None;
+            }
+            blade.push_str(rest);
+        } else if !html.ends_with(newline) && blade.ends_with(['\r', '\n']) {
             let ending = if blade.ends_with("\r\n") { 2 } else { 1 };
             blade.truncate(blade.len() - ending);
         }
-        for (index, name) in self.script_sources.iter().enumerate() {
-            let marker = format!("{SCRIPT_SOURCE_MARKER}{index}=\"");
-            let mut matches = blade.match_indices(&marker);
-            let (start, _) = matches.next()?;
-            if matches.next().is_some() {
-                return None;
-            }
-            blade.replace_range(start..start + marker.len() - 2, name);
+        if !self.script_sources.is_empty() {
+            restore_script_sources(&mut blade, &self.script_sources)?;
         }
         self.inline.restore(&blade, engine, newline, rendered)
     }
@@ -1240,53 +1263,108 @@ fn normal_markup_context(root: &Root<'_>, ancestor: NodeId, allow_paragraph: boo
     markup_context(root, ancestor, allow_paragraph, true)
 }
 
-fn take_line<'a>(lines: &mut &[&'a str]) -> Option<&'a str> {
-    let (line, rest) = lines.split_first()?;
-    *lines = rest;
-    Some(line)
+fn restore_script_sources(blade: &mut String, script_sources: &[String]) -> Option<()> {
+    for (index, name) in script_sources.iter().enumerate() {
+        let marker = format!("{SCRIPT_SOURCE_MARKER}{index}=\"");
+        let mut matches = blade.match_indices(&marker);
+        let (start, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        blade.replace_range(start..start + marker.len() - 2, name);
+    }
+    Some(())
+}
+
+fn find_newline(text: &str, newline: &str) -> Option<usize> {
+    if newline.len() == 1 {
+        memchr::memchr(newline.as_bytes()[0], text.as_bytes())
+    } else {
+        text.find(newline)
+    }
+}
+
+fn rfind_newline(text: &str, newline: &str) -> Option<usize> {
+    if newline.len() == 1 {
+        memchr::memrchr(newline.as_bytes()[0], text.as_bytes())
+    } else {
+        text.rfind(newline)
+    }
+}
+
+fn take_line<'a>(rest: &mut &'a str, newline: &str) -> Option<&'a str> {
+    if rest.is_empty() {
+        return None;
+    }
+    match find_newline(rest, newline) {
+        Some(pos) => {
+            let line = &rest[..pos];
+            *rest = &rest[pos + newline.len()..];
+            Some(line)
+        }
+        None => Some(std::mem::take(rest)),
+    }
 }
 
 fn copy_to_marker<'a>(
-    lines: &mut &[&'a str],
+    rest: &mut &'a str,
     marker: &str,
     wrapper_open: Option<&str>,
     trim_trailing_blank: bool,
     newline: &str,
     output: &mut String,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    let index = lines
-        .iter()
-        .position(|line| line.trim_start_matches([' ', '\t']) == marker)?;
-    let before = index.checked_sub(usize::from(wrapper_open.is_some()))?;
-    let prefix = &lines[..before];
-    let length = if trim_trailing_blank {
-        prefix
-            .iter()
-            .rposition(|line| !line.trim().is_empty())
-            .map_or(0, |index| index + 1)
-    } else {
-        prefix.len()
+    let bytes = rest.as_bytes();
+    let needle = marker.as_bytes();
+    let mut search_from = 0;
+    let (line_start, marker_indent, next_rest) = loop {
+        let rel = memmem::find(&bytes[search_from..], needle)?;
+        let pos = search_from + rel;
+        let line_start = rfind_newline(&rest[..pos], newline).map_or(0, |nl| nl + newline.len());
+        let after = pos + marker.len();
+        let line_ends = after == rest.len() || rest[after..].starts_with(newline);
+        if line_ends
+            && bytes[line_start..pos]
+                .iter()
+                .all(|&b| b == b' ' || b == b'\t')
+        {
+            let next_rest = if after == rest.len() {
+                ""
+            } else {
+                &rest[after + newline.len()..]
+            };
+            break (line_start, &rest[line_start..pos], next_rest);
+        }
+        search_from = pos + 1;
     };
-    for line in &prefix[..length] {
-        append_html_line(output, line, newline)?;
+    let (prefix_end, wrapper_indent) = if let Some(open) = wrapper_open {
+        let prev_end = line_start.checked_sub(newline.len())?;
+        let prev_start =
+            rfind_newline(&rest[..prev_end], newline).map_or(0, |nl| nl + newline.len());
+        let prev_line = &rest[prev_start..prev_end];
+        (prev_start, Some(prev_line.strip_suffix(open)?))
+    } else {
+        (line_start, None)
+    };
+    let mut prefix = &rest[..prefix_end];
+    if trim_trailing_blank {
+        while !prefix.is_empty() {
+            let without_nl = &prefix[..prefix.len() - newline.len()];
+            let last_start =
+                rfind_newline(without_nl, newline).map_or(0, |nl| nl + newline.len());
+            if without_nl[last_start..].trim().is_empty() {
+                prefix = &prefix[..last_start];
+            } else {
+                break;
+            }
+        }
     }
-    let indent = lines[index].strip_suffix(marker)?;
-    let wrapper_indent = if let Some(open) = wrapper_open {
-        Some(lines[before].strip_suffix(open)?)
-    } else {
-        None
-    };
-    *lines = &lines[index + 1..];
-    Some((indent, wrapper_indent))
-}
-
-fn append_html_line(output: &mut String, line: &str, newline: &str) -> Option<()> {
-    if line.len() >= MARKER.len() && BOUNDARY_MARKER_FINDER.find(line.as_bytes()).is_some() {
+    if prefix.len() >= MARKER.len() && BOUNDARY_MARKER_FINDER.find(prefix.as_bytes()).is_some() {
         return None;
     }
-    output.push_str(line);
-    output.push_str(newline);
-    Some(())
+    output.push_str(prefix);
+    *rest = next_rest;
+    Some((marker_indent, wrapper_indent))
 }
 
 fn is_deeper_indent(child: &str, parent: &str) -> bool {

@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Component, Path};
 use std::sync::LazyLock;
 
+use memchr::memmem;
 use regex::Regex;
 
 use super::{FormatResult, SkipReason, format_template, split_line};
@@ -90,11 +91,14 @@ pub(crate) enum TextTemplate {
     Markdown,
 }
 
+static MAIL_MESSAGE_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new("mail::message"));
+
 pub(super) fn detect(source: &str, engine: &Engine) -> Option<TextTemplate> {
     engine.text_template.or_else(|| {
-        MARKDOWN_MAIL_LAYOUT
-            .is_match(source)
-            .then_some(TextTemplate::Markdown)
+        (MAIL_MESSAGE_FINDER.find(source.as_bytes()).is_some()
+            && MARKDOWN_MAIL_LAYOUT.is_match(source))
+        .then_some(TextTemplate::Markdown)
     })
 }
 

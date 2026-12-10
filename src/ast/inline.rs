@@ -5,7 +5,7 @@ use super::{
     comments::mentions_ignore_marker,
     grammar::{Directive, directive_head},
     template::{
-        OpenTag, directive_at_in_context, has_blade_syntax_in_context, split_line, verbatim_end,
+        OpenTag, directive_with_tag, is_statement_start, split_line, verbatim_end,
     },
 };
 use crate::php::{block_end, is_script_setup};
@@ -63,25 +63,8 @@ impl<'a> InlineParser<'a> {
         self.failure = None;
         loop {
             let (line, next_line) = split_line(source);
-            let Some(start) = ["@{{", "@{!!", "{{", "{!!", "<?", "@"]
-                .into_iter()
-                .filter_map(|opening| {
-                    line.match_indices(opening)
-                        .find(|(index, _)| {
-                            opening != "@"
-                                || (!escapes_client_echo(&line[*index..])
-                                    && directive_at_in_context(line, *index, *tag))
-                                || (line[*index..].starts_with("@@") && {
-                                    let mut context = *tag;
-                                    context.consume(&line[..*index]);
-                                    context.in_script_body()
-                                })
-                        })
-                        .map(|(index, _)| index)
-                })
-                .min()
-            else {
-                if has_blade_syntax_in_context(line, *tag) || parts.is_empty() {
+            let Some(start) = find_inline_opener(line, *tag) else {
+                if parts.is_empty() {
                     return None;
                 }
                 if !line.is_empty() {
@@ -107,7 +90,7 @@ impl<'a> InlineParser<'a> {
             };
             self.failure = Some((&source[start..], message));
             let literal_at = before.ends_with('@') && escapes_client_echo(&line[start - 1..]);
-            if has_blade_syntax_in_context(before, *tag) || (before.ends_with('@') && !literal_at) {
+            if before.ends_with('@') && !literal_at {
                 return None;
             }
             if !before.is_empty() {
@@ -182,6 +165,52 @@ impl<'a> InlineParser<'a> {
             source = &source[start + len..];
         }
     }
+}
+
+fn find_inline_opener(line: &str, initial_tag: OpenTag) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut context = initial_tag;
+    let mut consumed = 0;
+    let mut cursor = 0;
+    while let Some(pos) = memchr::memchr3(b'@', b'{', b'?', &bytes[cursor..]) {
+        let index = cursor + pos;
+        cursor = index + 1;
+        match bytes[index] {
+            b'@' => {
+                let tail = &line[index..];
+                if tail.starts_with("@{{") || tail.starts_with("@{!!") {
+                    return Some(index);
+                }
+                if escapes_client_echo(tail) {
+                    continue;
+                }
+                let starts_double_at = tail.starts_with("@@");
+                let starts_stmt = is_statement_start(line, index);
+                if starts_double_at || starts_stmt {
+                    context.consume(&line[consumed..index]);
+                    consumed = index;
+                    if (starts_double_at && context.in_script_body())
+                        || (starts_stmt && directive_with_tag(line, index, context))
+                    {
+                        return Some(index);
+                    }
+                }
+            }
+            b'{' => {
+                let tail = &bytes[index..];
+                if tail.starts_with(b"{{") || tail.starts_with(b"{!!") {
+                    return Some(index);
+                }
+            }
+            b'?' => {
+                if index > 0 && bytes[index - 1] == b'<' {
+                    return Some(index - 1);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    None
 }
 
 // Laravel reads `@@{{ x }}` as a literal `@` before the client echo `@{{ x }}`.
