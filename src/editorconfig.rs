@@ -3,6 +3,8 @@ use std::{io, path::Path};
 use ec4rs::property::{self, FinalNewline, IndentSize, MaxLineLen, TabWidth};
 use oxc_formatter_core::{CoreFormatOptions, IndentStyle, LineEnding};
 
+use crate::config_cache::ConfigCache;
+
 pub(crate) struct LayoutSettings {
     pub core: CoreFormatOptions,
     pub final_newline: bool,
@@ -21,13 +23,14 @@ impl Default for LayoutSettings {
 }
 
 impl LayoutSettings {
-    pub fn for_path(path: &Path) -> io::Result<Self> {
-        let properties = ec4rs::properties_of(path).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(".editorconfig: {error}"),
-            )
-        })?;
+    pub fn for_path_cached(path: &Path, cache: &ConfigCache) -> io::Result<Option<Self>> {
+        let Some(properties) = cache.editorconfig_properties(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::from_properties(&properties)))
+    }
+
+    fn from_properties(properties: &ec4rs::Properties) -> Self {
         let mut settings = Self::default();
         let core = &mut settings.core;
 
@@ -68,6 +71,6 @@ impl LayoutSettings {
         if let Ok(FinalNewline::Value(enabled)) = properties.get() {
             settings.final_newline = enabled;
         }
-        Ok(settings)
+        settings
     }
 }

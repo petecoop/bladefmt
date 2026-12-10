@@ -46,7 +46,10 @@ pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>
 
     let excludes = excludes.build().map_err(invalid_input)?;
     let prettier_ignore = cwd.join(".prettierignore");
-    let mut ignores = vec![excludes];
+    let mut ignores = Vec::new();
+    if !excludes.is_empty() {
+        ignores.push(excludes);
+    }
     if prettier_ignore.try_exists()? {
         let (matcher, error) = Gitignore::new(prettier_ignore);
         if let Some(error) = error {

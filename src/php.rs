@@ -1,14 +1,23 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 
-use mago_allocator::LocalArena;
-use mago_database::file::FileId;
+use mago_allocator::{LocalArena, vec_in};
+use mago_database::file::{File, FileId};
 use mago_formatter::{
     Formatter,
+    document::Document,
     settings::{EndOfLine, FormatSettings},
 };
 use mago_php_version::PHPVersion;
-use mago_syntax::{lexer::Lexer, settings::LexerSettings, token::TokenKind};
+use mago_syntax::{
+    lexer::Lexer, parser::parse_file_with_settings, settings::LexerSettings,
+    settings::ParserSettings, token::TokenKind,
+};
 use mago_syntax_core::input::Input;
+
+thread_local! {
+    static PHP_ARENA: RefCell<LocalArena> = const { RefCell::new(LocalArena::new()) };
+}
 
 const UNBOUNDED_PRINT_WIDTH: usize = u16::MAX as usize;
 
@@ -31,6 +40,10 @@ impl PhpFormatter {
             "for" => Some("for"),
             _ => None,
         };
+        let depth = self.depth(indent);
+        if let Some(fast) = self.fast_arguments(directive, control, source, depth) {
+            return Some(fast);
+        }
         // A Blade directive can take a comma-separated argument list even
         // when the directive name has no PHP equivalent.
         let placeholder;
@@ -41,7 +54,6 @@ impl PhpFormatter {
             placeholder = "_".repeat(directive.len() + 1);
             (format!("{placeholder}{source};"), placeholder.as_str())
         };
-        let depth = self.depth(indent);
         let formatted = self.block(&wrapped, depth, newline)?;
         let contents = formatted
             .strip_prefix(&self.indent(depth))?
@@ -86,6 +98,9 @@ impl PhpFormatter {
         }
         let expression = source.strip_suffix(';').unwrap_or(source);
         let depth = self.depth(indent);
+        if let Some(fast) = self.fast_echo(expression, depth) {
+            return Some(fast);
+        }
         let indent = self.indent(depth);
         // A parenthesized expression statement gives Mago the Blade expression
         // without adding an artificial echo indentation or consuming line width.
@@ -112,6 +127,47 @@ impl PhpFormatter {
         )
     }
 
+    fn fast_echo(&self, expression: &str, depth: usize) -> Option<String> {
+        if depth * self.settings.tab_width + expression.len() + 6 > self.settings.print_width {
+            return None;
+        }
+        is_simple_php_expr(expression, &self.settings).then(|| expression.to_owned())
+    }
+
+    fn fast_arguments(
+        &self,
+        directive: &str,
+        control: Option<&str>,
+        source: &str,
+        depth: usize,
+    ) -> Option<String> {
+        let inner = source.strip_prefix('(')?.strip_suffix(')')?.trim();
+        let overhead = directive.len() + 4;
+        if depth * self.settings.tab_width + inner.len() + overhead > self.settings.print_width {
+            return None;
+        }
+        match control {
+            None => is_simple_php_expr(inner, &self.settings).then(|| format!("({inner})")),
+            Some("foreach") => {
+                let (iter, binding) = inner.split_once(" as ")?;
+                let iter = iter.trim_end();
+                let binding = binding.trim_start();
+                if !is_simple_var_or_prop(iter) {
+                    return None;
+                }
+                if let Some((key, value)) = binding.split_once("=>") {
+                    let key = key.trim_end();
+                    let value = value.trim_start();
+                    (is_simple_var(key) && is_simple_var(value))
+                        .then(|| format!("({iter} as {key} => {value})"))
+                } else {
+                    is_simple_var(binding).then(|| format!("({iter} as {binding})"))
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn depth(&self, indent: &str) -> usize {
         if self.settings.use_tabs {
             indent.len()
@@ -135,23 +191,32 @@ impl PhpFormatter {
         self.statements(source, depth, newline).or_else(|| {
             // The closing tag ends the last statement, so `@php $x = 1 @endphp` is valid.
             let code = source.trim_end();
-            self.format(&format!("<?php\n{code}\n?>"))?;
-            self.statements(&format!("{code}\n;"), depth, newline)
+            self.can_parse(&format!("<?php\n{code}\n?>"))
+                .then(|| self.statements(&format!("{code}\n;"), depth, newline))?
+        })
+    }
+
+    pub(crate) fn is_valid_expression(&self, code: &str) -> bool {
+        self.can_parse(&format!("<?php\nreturn ({code});\n"))
+    }
+
+    fn can_parse(&self, source: &str) -> bool {
+        let file = File::ephemeral(
+            Cow::Borrowed(b"blade.php"),
+            Cow::Owned(source.as_bytes().to_vec()),
+        );
+        PHP_ARENA.with_borrow_mut(|arena| {
+            arena.reset();
+            let program = parse_file_with_settings(&*arena, &file, ParserSettings::default());
+            program.errors.is_empty()
         })
     }
 
     fn statements(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
-        // Let the PHP printer apply the surrounding indentation so it can
-        // distinguish code lines from newlines within multiline strings.
-        let mut wrapped = String::from("<?php\n");
-        for _ in 0..depth {
-            wrapped.push_str("{\n");
-        }
+        let mut wrapped = String::with_capacity(source.len() + 7);
+        wrapped.push_str("<?php\n");
         wrapped.push_str(source);
         wrapped.push('\n');
-        for _ in 0..depth {
-            wrapped.push_str("}\n");
-        }
 
         let mut formatter = self.clone();
         formatter.settings.end_of_line = match newline {
@@ -159,44 +224,82 @@ impl PhpFormatter {
             "\r\n" => EndOfLine::Crlf,
             _ => EndOfLine::Lf,
         };
-        let mut formatted = formatter.format(&wrapped)?;
+        let mut formatted = formatter.format_indented(wrapped, depth)?;
         if formatted.lines().any(|line| {
             let line = line.trim_start_matches([' ', '\t']);
             line.starts_with(')') && line.trim_start_matches(')').starts_with("//")
         }) {
-            formatted = formatter.format(&format!("<?php\n{formatted}"))?;
+            let mut rerun = String::with_capacity(formatted.len() + 7);
+            rerun.push_str("<?php\n");
+            rerun.push_str(&formatted);
+            rerun.push('\n');
+            formatted = formatter.format_indented(rerun, depth)?;
         }
-        if depth == 0 {
-            return Some(formatted);
-        }
-        let mut lines: Vec<_> = formatted.split(newline).collect();
-        let end = lines.len().checked_sub(depth)?;
-        if end < depth || lines[end..].iter().any(|line| line.trim() != "}") {
-            return None;
-        }
-        lines.truncate(end);
-        if lines[..depth].iter().any(|line| line.trim() != "{") {
-            return None;
-        }
-        Some(lines[depth..].join(newline))
+        Some(formatted)
     }
 
-    fn format(&self, source: &str) -> Option<String> {
-        let arena = LocalArena::new();
-        let formatter = Formatter::new(&arena, self.version, self.settings);
-        let formatted = formatter
-            .format_code(
-                Cow::Borrowed(b"blade.php"),
-                Cow::Owned(source.as_bytes().to_vec()),
-            )
-            .ok()?;
-        let php = std::str::from_utf8(formatted).ok()?.strip_prefix("<?php")?;
-        Some(
-            php.trim_start_matches(['\n', '\r', ' '])
-                .trim_end()
-                .to_owned(),
-        )
+    fn format_indented(&self, source: String, depth: usize) -> Option<String> {
+        let file = File::ephemeral(Cow::Borrowed(b"blade.php"), Cow::Owned(source.into_bytes()));
+        PHP_ARENA.with_borrow_mut(|arena| {
+            arena.reset();
+            let program = parse_file_with_settings(&*arena, &file, ParserSettings::default());
+            if !program.errors.is_empty() {
+                return None;
+            }
+            let formatter = Formatter::new(&*arena, self.version, self.settings);
+            let mut document = formatter.build(&file, program);
+            for _ in 0..depth {
+                document = Document::Indent(vec_in![&*arena; document]);
+            }
+            let formatted = formatter.print(document, Some(file.size as usize));
+            let php = std::str::from_utf8(formatted).ok()?.strip_prefix("<?php")?;
+            let body = if depth == 0 {
+                php.trim_start_matches(['\n', '\r', ' '])
+            } else {
+                php.trim_start_matches(['\n', '\r'])
+            };
+            Some(body.trim_end().to_owned())
+        })
     }
+}
+
+fn is_php_ident(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|&byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_simple_var(text: &str) -> bool {
+    text.strip_prefix('$').is_some_and(is_php_ident)
+}
+
+fn is_simple_var_or_prop(text: &str) -> bool {
+    let mut parts = text.split("->");
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    is_simple_var(first) && parts.all(is_php_ident)
+}
+
+fn is_simple_single_quoted_string(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2
+        && bytes[0] == b'\''
+        && bytes[bytes.len() - 1] == b'\''
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&byte| (0x20..=0x7E).contains(&byte) && !matches!(byte, b'\'' | b'"' | b'\\'))
+}
+
+fn is_simple_php_expr(text: &str, settings: &FormatSettings) -> bool {
+    is_simple_var_or_prop(text)
+        || (!settings.space_after_logical_not_unary_prefix_operator
+            && text.strip_prefix('!').is_some_and(is_simple_var_or_prop))
+        || (settings.single_quote && is_simple_single_quoted_string(text))
 }
 
 fn lexer(source: &str) -> Lexer<'_> {

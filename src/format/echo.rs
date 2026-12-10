@@ -18,10 +18,10 @@ impl Echo<'_> {
                 .is_ok()
     }
 
-    pub(crate) fn preview_width(&self, php: &PhpFormatter, indent: &str) -> usize {
+    pub(crate) fn preview_width(&self, php: &PhpFormatter, indent: &str) -> (usize, Option<String>) {
         let (open, close) = self.kind.delimiters();
         if self.expression.is_empty() {
-            return open.len() + close.len();
+            return (open.len() + close.len(), None);
         }
         let formatted = (!self.kind.is_client())
             .then(|| php.echo_at(self.expression, indent, "\n"))
@@ -30,10 +30,20 @@ impl Echo<'_> {
             .as_deref()
             .unwrap_or_else(|| self.expression.trim());
         let (first, rest) = split_line(code);
-        open.len() + first.len() + if rest.is_empty() { close.len() + 2 } else { 1 }
+        let width = open.len() + first.len() + if rest.is_empty() { close.len() + 2 } else { 1 };
+        let cached = formatted.filter(|output| {
+            self.kind != EchoKind::EscapedRaw && !output.contains(['\r', '\n', '\t'])
+        });
+        (width, cached)
     }
 
-    pub fn format(&self, engine: &Engine, indent: &str, newline: &str) -> Option<String> {
+    pub(crate) fn format_with_cached(
+        &self,
+        engine: &Engine,
+        indent: &str,
+        newline: &str,
+        cached: Option<&str>,
+    ) -> Option<String> {
         let code = self.expression;
         let (open, close) = self.kind.delimiters();
         if code.is_empty() {
@@ -49,6 +59,16 @@ impl Echo<'_> {
             ));
         }
         let php = &engine.php;
+        if let Some(formatted) = cached
+            && php.depth(indent) * php.settings.tab_width + formatted.len() + 6
+                <= php.settings.print_width
+        {
+            return Some(if formatted.is_empty() {
+                format!("{open} {close}")
+            } else {
+                format!("{open} {formatted} {close}")
+            });
+        }
         match php.echo_at(code, indent, newline) {
             Some(formatted) if formatted.is_empty() => Some(format!("{open} {close}")),
             Some(formatted) if formatted.starts_with(newline) => {
@@ -58,5 +78,9 @@ impl Echo<'_> {
             None if code.contains(['\r', '\n']) => None,
             None => Some(format!("{open}{code}{close}")),
         }
+    }
+
+    pub fn format(&self, engine: &Engine, indent: &str, newline: &str) -> Option<String> {
+        self.format_with_cached(engine, indent, newline, None)
     }
 }

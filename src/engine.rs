@@ -1,6 +1,6 @@
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use mago_formatter::{
     presets::FormatterPreset,
@@ -16,7 +16,7 @@ use oxc_formatter::{
 };
 use oxc_formatter_core::{
     CoreFormatOptions, DispatchRequest, DispatchResponse, Document, FormatDispatcher,
-    FormatOptions, FormatSession, InputKind, SessionServices,
+    FormatOptions, FormatSession, InputKind, SessionServices, map_text_in_ir,
 };
 use oxc_formatter_css::{CssEmbeddedIn, CssFormatOptions, CssVariant};
 use oxc_formatter_htmlish::{
@@ -27,7 +27,9 @@ use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_span::SourceType;
 use serde::Deserialize;
 
-use crate::config_cache::{ConfigCache, MAGO_CONFIGS, OXFMT_CONFIGS};
+use crate::config_cache::{
+    ConfigCache, DEFAULT_TAILWIND_SORTER, MAGO_CONFIGS, OXFMT_CONFIGS,
+};
 use crate::editorconfig::LayoutSettings;
 use crate::php::PhpFormatter;
 use crate::tailwind;
@@ -50,11 +52,20 @@ pub struct Engine {
 pub(crate) struct MarkupContext<'a> {
     pub(crate) layout: Option<&'a crate::format::layout::Layout>,
     pub(crate) alpine_fragments: &'a [(usize, crate::format::script::CodeFragment)],
+    pub(crate) skip_alpine: bool,
 }
+
+static DEFAULT_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+    OxfmtConfig::default().into_engine(
+        LayoutSettings::default(),
+        &MagoConfig::default(),
+        Arc::clone(&DEFAULT_TAILWIND_SORTER),
+    )
+});
 
 impl Engine {
     pub(super) fn with_defaults() -> Self {
-        OxfmtConfig::default().into_engine(LayoutSettings::default(), MagoConfig::default(), None)
+        DEFAULT_ENGINE.clone()
     }
 
     pub fn load(path: &Path, explicit: Option<&Path>) -> io::Result<Self> {
@@ -67,27 +78,38 @@ impl Engine {
         cache: &ConfigCache,
     ) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
-        let layout = LayoutSettings::for_path(&path)?;
+        let layout = LayoutSettings::for_path_cached(&path, cache)?;
         let config_path = match explicit {
             Some(path) => Some(std::path::absolute(path)?),
             None => cache.nearest(&path, OXFMT_CONFIGS)?,
         };
-        let mago = match cache.nearest(&path, MAGO_CONFIGS)? {
-            Some(path) => read_config(cache, &path, |source| {
-                toml::from_str(source)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            })?,
-            None => MagoConfig::default(),
+        let mago_path = cache.nearest(&path, MAGO_CONFIGS)?;
+        let tailwind = cache.tailwind_sorter(&path)?;
+        let mut engine = if layout.is_none()
+            && config_path.is_none()
+            && mago_path.is_none()
+            && Arc::ptr_eq(&tailwind, &DEFAULT_TAILWIND_SORTER)
+        {
+            DEFAULT_ENGINE.clone()
+        } else {
+            let layout = layout.unwrap_or_default();
+            let mago = match mago_path {
+                Some(path) => Some(cache.mago_config(&path, |source| {
+                    toml::from_str(source)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+                })?),
+                None => None,
+            };
+            let oxfmt = match config_path {
+                Some(config_path) => {
+                    let parsed = cache.oxfmt_config(&config_path, ParsedOxfmtConfig::from_json)?;
+                    parsed.resolve(&path, &config_path)?
+                }
+                None => OxfmtConfig::default(),
+            };
+            let default_mago = MagoConfig::default();
+            oxfmt.into_engine(layout, mago.as_deref().unwrap_or(&default_mago), tailwind)
         };
-
-        let oxfmt = match config_path {
-            Some(config_path) => read_config(cache, &config_path, |source| {
-                OxfmtConfig::from_json(source, &path, &config_path)
-            })?,
-            None => OxfmtConfig::default(),
-        };
-        let tailwind = cache.tailwind(&path)?;
-        let mut engine = oxfmt.into_engine(layout, mago, tailwind);
         engine.text_template = crate::format::text_template_for_path(&path);
         Ok(engine)
     }
@@ -144,8 +166,7 @@ impl Engine {
             variant,
             ..self.html.clone()
         };
-        let alpine = self
-            .embedded
+        let alpine = (self.embedded && !context.skip_alpine)
             .then(|| {
                 crate::alpine::Projection::new(
                     &session,
@@ -165,20 +186,38 @@ impl Engine {
             )?;
         if alpine.is_some() || context.layout.is_some() {
             let document = formatted.document();
-            let mut ir = ArenaVec::new_in(&&allocator);
-            ir.extend(document.elements().iter().cloned());
-            if let Some(alpine) = alpine {
-                ir = alpine.insert(ir, &allocator, &options);
-            }
-            if let Some(layout) = context.layout {
-                ir = layout
-                    .insert(ir, &allocator, options.indent_width)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "could not place Blade nodes in the HTML layout",
-                        )
-                    })?;
+            let elements = document.elements();
+            let mut ir = ArenaVec::with_capacity_in(elements.len(), &&allocator);
+            ir.extend(elements.iter().cloned());
+            let mut found = context
+                .layout
+                .map_or_else(Vec::new, |layout| vec![false; layout.node_count()]);
+            let mut invalid = false;
+            let ir = map_text_in_ir(ir, &allocator, &mut |text, out| {
+                if let Some(alpine) = &alpine
+                    && alpine.try_insert_text(text, &allocator, &options, out)
+                {
+                    return true;
+                }
+                if let Some(layout) = context.layout
+                    && layout.try_insert_text(
+                        text,
+                        &allocator,
+                        options.indent_width,
+                        &mut found,
+                        &mut invalid,
+                        out,
+                    )
+                {
+                    return true;
+                }
+                false
+            });
+            if context.layout.is_some() && (invalid || found.into_iter().any(|seen| !seen)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "could not place Blade nodes in the HTML layout",
+                ));
             }
             return Document::new(ir, document.sorted_tailwind_classes().to_vec())
                 .print(source.len(), options.as_print_options())
@@ -357,20 +396,9 @@ impl Engine {
     }
 }
 
-fn read_config<T>(
-    cache: &ConfigCache,
-    path: &Path,
-    parse: impl FnOnce(&str) -> io::Result<T>,
-) -> io::Result<T> {
-    cache
-        .read(path)
-        .and_then(|source| parse(source.trim_start_matches('\u{feff}')))
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
-struct MagoConfig {
+pub(crate) struct MagoConfig {
     php_version: Option<PHPVersion>,
     formatter: MagoFormatterConfig,
 }
@@ -392,7 +420,61 @@ struct ConfigOverride {
     options: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Default, Deserialize)]
+pub(crate) struct ParsedOxfmtConfig {
+    base: OxfmtConfig,
+    base_options: serde_json::Map<String, serde_json::Value>,
+    overrides: Vec<ConfigOverride>,
+}
+
+impl ParsedOxfmtConfig {
+    fn from_json(source: &str) -> io::Result<Self> {
+        let mut source = source.to_owned();
+        json_strip_comments::strip(&mut source)?;
+        let mut options: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&source)?;
+        let overrides = match options.remove("overrides") {
+            Some(overrides) => {
+                serde_json::from_value::<Option<Vec<ConfigOverride>>>(overrides)?
+                    .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let base = serde_json::from_value(serde_json::Value::Object(options.clone()))?;
+        Ok(Self {
+            base,
+            base_options: options,
+            overrides,
+        })
+    }
+
+    fn resolve(&self, path: &Path, config_path: &Path) -> io::Result<OxfmtConfig> {
+        if self.overrides.is_empty() {
+            return Ok(self.base.clone());
+        }
+        let relative = path
+            .strip_prefix(config_path.parent().unwrap_or(Path::new("")))
+            .unwrap_or(path)
+            .to_string_lossy();
+        let mut matched = false;
+        let mut options = None;
+        for entry in &self.overrides {
+            if entry.files.is_match(&relative) && !entry.exclude_files.is_match(&relative) {
+                matched = true;
+                options
+                    .get_or_insert_with(|| self.base_options.clone())
+                    .extend(entry.options.clone());
+            }
+        }
+        if !matched {
+            return Ok(self.base.clone());
+        }
+        Ok(serde_json::from_value(serde_json::Value::Object(
+            options.unwrap(),
+        ))?)
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct OxfmtConfig {
     single_attribute_per_line: bool,
@@ -408,7 +490,7 @@ struct OxfmtConfig {
     object_wrap: Option<ObjectWrap>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum EmbeddedFormatting {
     Auto,
@@ -423,7 +505,7 @@ enum TrailingComma {
     None,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum ArrowParens {
     Always,
@@ -446,32 +528,11 @@ enum ObjectWrap {
 }
 
 impl OxfmtConfig {
-    fn from_json(source: &str, path: &Path, config_path: &Path) -> io::Result<Self> {
-        let mut source = source.to_owned();
-        json_strip_comments::strip(&mut source)?;
-        let mut options: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&source)?;
-        if let Some(overrides) = options.remove("overrides") {
-            let relative = path
-                .strip_prefix(config_path.parent().unwrap_or(Path::new("")))
-                .unwrap_or(path)
-                .to_string_lossy();
-            for entry in serde_json::from_value::<Option<Vec<ConfigOverride>>>(overrides)?
-                .unwrap_or_default()
-            {
-                if entry.files.is_match(&relative) && !entry.exclude_files.is_match(&relative) {
-                    options.extend(entry.options);
-                }
-            }
-        }
-        Ok(serde_json::from_value(serde_json::Value::Object(options))?)
-    }
-
     fn into_engine(
         self,
         layout: LayoutSettings,
-        mago: MagoConfig,
-        tailwind: Option<tailwind::Config>,
+        mago: &MagoConfig,
+        tailwind: Arc<tailwind::Sorter>,
     ) -> Engine {
         let core = layout.core;
         let mut html = HtmlishFormatOptions {
@@ -561,7 +622,7 @@ impl OxfmtConfig {
             array_table_style_alignment: false,
             ..Default::default()
         };
-        let mut php_settings = mago.formatter.settings.merge_with(
+        let mut php_settings = mago.formatter.settings.clone().merge_with(
             mago.formatter
                 .preset
                 .map_or(php_defaults, FormatterPreset::settings),
@@ -585,7 +646,7 @@ impl OxfmtConfig {
                 Some(EmbeddedFormatting::Off)
             ),
             final_newline: layout.final_newline,
-            tailwind: Arc::new(tailwind::Sorter::new(tailwind)),
+            tailwind,
             php,
             text_template: None,
         }

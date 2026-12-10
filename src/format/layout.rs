@@ -7,7 +7,7 @@
 use std::{fmt::Write as _, ops::Range};
 
 use oxc_allocator::{Allocator, ArenaVec};
-use oxc_formatter_core::{FormatElement, IndentWidth, LineMode, map_text_in_ir};
+use oxc_formatter_core::{FormatElement, IndentWidth, LineMode};
 
 pub(crate) const ANCHOR: &str = "bFmtAst_";
 
@@ -21,6 +21,10 @@ impl Layout {
     pub(crate) fn add(&mut self, span: Range<usize>, output: String, fragments: Vec<usize>) {
         self.nodes.push((span, output));
         self.fragments.extend(fragments);
+    }
+
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     pub(crate) fn source(&self, source: &str) -> Option<String> {
@@ -40,46 +44,44 @@ impl Layout {
         Some(output)
     }
 
-    pub(crate) fn insert<'a>(
+    pub(crate) fn try_insert_text<'a>(
         &self,
-        ir: ArenaVec<'a, FormatElement<'a>>,
+        text: &str,
         allocator: &'a Allocator,
         indent_width: IndentWidth,
-    ) -> Option<ArenaVec<'a, FormatElement<'a>>> {
-        let mut found = vec![false; self.nodes.len()];
-        let mut invalid = false;
-        let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
-            if !text.contains(ANCHOR) {
+        found: &mut [bool],
+        invalid: &mut bool,
+        out: &mut ArenaVec<'a, FormatElement<'a>>,
+    ) -> bool {
+        if text.len() < ANCHOR.len() || !text.contains(ANCHOR) {
+            return false;
+        }
+        let mut remaining = text;
+        let mut rendered = String::new();
+        while let Some((before, marker)) = remaining.split_once(ANCHOR) {
+            let Some((index, next)) = marker.split_once('_') else {
+                *invalid = true;
+                return false;
+            };
+            let Some(index) = index.parse::<usize>().ok().filter(|&i| i < found.len()) else {
+                *invalid = true;
+                return false;
+            };
+            if std::mem::replace(&mut found[index], true) {
+                *invalid = true;
                 return false;
             }
-            let mut remaining = text;
-            let mut rendered = String::new();
-            while let Some((before, marker)) = remaining.split_once(ANCHOR) {
-                let Some((index, next)) = marker.split_once('_') else {
-                    invalid = true;
-                    return false;
-                };
-                let Some(index) = index.parse::<usize>().ok().filter(|&i| i < found.len()) else {
-                    invalid = true;
-                    return false;
-                };
-                if std::mem::replace(&mut found[index], true) {
-                    invalid = true;
-                    return false;
-                }
-                rendered.push_str(before);
-                rendered.push_str(&self.nodes[index].1);
-                remaining = next;
+            rendered.push_str(before);
+            rendered.push_str(&self.nodes[index].1);
+            remaining = next;
+        }
+        rendered.push_str(remaining);
+        for (index, line) in rendered.split('\n').enumerate() {
+            if index > 0 {
+                out.push(FormatElement::Line(LineMode::Hard));
             }
-            rendered.push_str(remaining);
-            for (index, line) in rendered.split('\n').enumerate() {
-                if index > 0 {
-                    out.push(FormatElement::Line(LineMode::Hard));
-                }
-                out.push(FormatElement::text(allocator.alloc_str(line), indent_width));
-            }
-            true
-        });
-        (!invalid && found.into_iter().all(|seen| seen)).then_some(ir)
+            out.push(FormatElement::text(allocator.alloc_str(line), indent_width));
+        }
+        true
     }
 }

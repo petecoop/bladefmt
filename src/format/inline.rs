@@ -29,6 +29,7 @@ pub(crate) const MARKER: &str = "bFmt_";
 pub(super) struct InlineProjection<'parsed, 'a> {
     fragments: &'parsed [Fragment<'a>],
     padding: Vec<usize>,
+    cached_php: Vec<Option<String>>,
     arguments_on_one_line: Vec<bool>,
     strings: Vec<Preserved>,
     attributes: Vec<Preserved>,
@@ -111,6 +112,7 @@ impl QuotedAttribute<'_> {
         engine: &Engine,
         indent: &str,
         attribute_indent: &str,
+        cached_php: &[Option<String>],
         original: impl FnOnce() -> Option<String>,
     ) -> Option<(String, Vec<usize>)> {
         if self.quote == Quote::None {
@@ -123,7 +125,8 @@ impl QuotedAttribute<'_> {
                 match part {
                     AttributePart::Text(text) => value.push_str(text),
                     AttributePart::Echo { fragment, node, .. } => {
-                        let single = || single_line_echo(node, engine, indent);
+                        let cached = cached_php.get(*fragment).and_then(Option::as_deref);
+                        let single = || single_line_echo(node, engine, indent, cached);
                         let echo = if multiline {
                             let prefix = self.name.len() + 2 + value.chars().count();
                             multiline_echo(node, engine, attribute_indent, prefix).or_else(single)
@@ -157,11 +160,16 @@ impl QuotedAttribute<'_> {
     }
 }
 
-fn single_line_echo(echo: &Echo<'_>, engine: &Engine, indent: &str) -> Option<String> {
+fn single_line_echo(
+    echo: &Echo<'_>,
+    engine: &Engine,
+    indent: &str,
+    cached: Option<&str>,
+) -> Option<String> {
     if echo.kind.is_client() || echo.source.contains(['\r', '\n']) {
         return None;
     }
-    let output = echo.format(engine, indent, "\n")?;
+    let output = echo.format_with_cached(engine, indent, "\n", cached)?;
     (!output.contains(['\r', '\n'])).then_some(output)
 }
 
@@ -207,15 +215,15 @@ fn preview_padding(
     php: &PhpFormatter,
     indent: &str,
     arguments_on_one_line: bool,
-) -> usize {
-    let width = match fragment {
+) -> (usize, Option<String>) {
+    let (width, cached) = match fragment {
         Fragment::Echo(echo) => echo.preview_width(php, indent),
         Fragment::Directive(directive) => {
             let name = &directive.keyword;
             let arguments = directive.arguments;
             let prefix = directive.prefix();
             if arguments.is_empty() {
-                prefix.len()
+                (prefix.len(), None)
             } else {
                 let preview = if arguments_on_one_line {
                     php.arguments_on_one_line(name, arguments)
@@ -228,13 +236,15 @@ fn preview_padding(
                 } else {
                     prefix.len()
                 };
-                prefix_width + first_line.len()
+                let width = prefix_width + first_line.len();
+                let cached = preview.filter(|output| !output.contains(['\r', '\n', '\t']));
+                (width, cached)
             }
         }
-        _ => return 0,
+        _ => return (0, None),
     };
     let marker_len = MARKER.len() + marker_kind(fragment).len() + index.to_string().len() + 1;
-    width.saturating_sub(marker_len)
+    (width.saturating_sub(marker_len), cached)
 }
 
 fn conservative_indent(root: &Root<'_>, parent: Option<NodeId>, engine: &Engine) -> String {
@@ -273,17 +283,11 @@ pub(super) enum Site {
 }
 
 impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
-    pub(super) fn new(fragments: &'parsed [Fragment<'a>], php: Option<&PhpFormatter>) -> Self {
-        let padding = fragments
-            .iter()
-            .enumerate()
-            .map(|(index, fragment)| {
-                php.map_or(0, |php| preview_padding(fragment, index, php, "", false))
-            })
-            .collect();
+    pub(super) fn new(fragments: &'parsed [Fragment<'a>]) -> Self {
         Self {
             fragments,
-            padding,
+            padding: vec![0; fragments.len()],
+            cached_php: vec![None; fragments.len()],
             arguments_on_one_line: vec![false; fragments.len()],
             strings: Vec::new(),
             attributes: Vec::new(),
@@ -292,39 +296,76 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         }
     }
 
-    pub(super) fn measure_at_depth(&mut self, html: &str, php: &PhpFormatter) -> Option<String> {
-        if !html.contains(MARKER) {
+    pub(super) fn measure_at_depth(
+        &mut self,
+        html: &str,
+        masked_source: &str,
+        masked_root: &Root<'_>,
+        boundary_deltas: &[(usize, isize)],
+        php: &PhpFormatter,
+    ) -> Option<String> {
+        if self.is_empty() || !html.contains(MARKER) {
             return None;
         }
-        let allocator = Allocator::default();
-        let root = HtmlParser::new(&allocator, html, Dialect::Xhtml)
-            .parse()
-            .ok()?;
-        let elements: Vec<_> = root
+        let mut elements: Vec<_> = masked_root
             .nodes
             .iter()
             .filter(|node| matches!(node.kind, NodeKind::Element(_)))
             .map(|node| node.span.start as usize..node.span.end as usize)
             .collect();
+        elements.sort_unstable_by_key(|span| span.start);
+        let mut element_cursor = 0;
+        let mut delta_cursor = 0;
+        let mut blade_depth: isize = 0;
+        let mut active_ends: Vec<usize> = Vec::new();
         let mut padding = self.padding.clone();
-        let mut output = String::with_capacity(html.len());
-        let mut remaining = html;
-        while let Some((before, marker)) = remaining.split_once(MARKER) {
-            let start = html.len() - remaining.len() + before.len();
+        let mut cached_php = vec![None; self.fragments.len()];
+        let mut remaining_masked = masked_source;
+        while let Some((before, marker)) = remaining_masked.split_once(MARKER) {
+            let start = masked_source.len() - remaining_masked.len() + before.len();
             let (index, rest) = fragment_index(marker)?;
             let fragment = self.fragments.get(index)?;
             let filler = rest.get(..self.padding[index])?;
             if !filler.bytes().all(|byte| byte == b'_') {
                 return None;
             }
-            let depth = elements.iter().filter(|span| span.contains(&start)).count();
-            padding[index] = preview_padding(
+            while let Some(span) = elements.get(element_cursor) {
+                if span.start > start {
+                    break;
+                }
+                if span.end > start {
+                    active_ends.push(span.end);
+                }
+                element_cursor += 1;
+            }
+            active_ends.retain(|&end| end > start);
+            while let Some(&(offset, delta)) = boundary_deltas.get(delta_cursor) {
+                if offset >= start {
+                    break;
+                }
+                blade_depth += delta;
+                delta_cursor += 1;
+            }
+            let depth = active_ends.len().saturating_add_signed(blade_depth);
+            let (pad, cached) = preview_padding(
                 fragment,
                 index,
                 php,
                 &php.indent(depth),
                 self.arguments_on_one_line[index],
             );
+            padding[index] = pad;
+            cached_php[index] = cached;
+            remaining_masked = &rest[self.padding[index]..];
+        }
+        let mut output = String::with_capacity(html.len());
+        let mut remaining = html;
+        while let Some((before, marker)) = remaining.split_once(MARKER) {
+            let (index, rest) = fragment_index(marker)?;
+            let filler = rest.get(..self.padding[index])?;
+            if !filler.bytes().all(|byte| byte == b'_') {
+                return None;
+            }
             output.push_str(before);
             output.push_str(MARKER);
             output.push_str(&marker[..marker.len() - rest.len()]);
@@ -333,6 +374,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         }
         output.push_str(remaining);
         self.padding = padding;
+        self.cached_php = cached_php;
         Some(output)
     }
 
@@ -360,10 +402,23 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         self.fragments.is_empty()
     }
 
+    pub fn has_echoes(&self) -> bool {
+        self.fragments
+            .iter()
+            .any(|fragment| matches!(fragment, Fragment::Echo(_)))
+    }
+
+    pub fn has_directives(&self) -> bool {
+        self.fragments
+            .iter()
+            .any(|fragment| matches!(fragment, Fragment::Directive(_)))
+    }
+
     /// Lift supported echoes out of the projection before it reaches Oxc's
     /// printer. The old restoration path still handles mixed or multiline values.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ast_layout(&self, source: &str, engine: &Engine) -> Option<Layout> {
-        if self.is_empty()
+        if !self.has_echoes()
             || ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
                 .iter()
                 .any(|marker| source.contains(marker))
@@ -374,6 +429,22 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let root = HtmlParser::new(&allocator, source, Dialect::Xhtml)
             .parse()
             .ok()?;
+        self.ast_layout_with_root(source, &root, engine)
+    }
+
+    pub fn ast_layout_with_root(
+        &self,
+        source: &str,
+        root: &Root<'_>,
+        engine: &Engine,
+    ) -> Option<Layout> {
+        if !self.has_echoes()
+            || ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
+                .iter()
+                .any(|marker| source.contains(marker))
+        {
+            return None;
+        }
         let mut layout = Layout::default();
         for node in &root.nodes {
             match &node.kind {
@@ -384,8 +455,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         continue;
                     }
                     let owner = ElementKind::classify(element.name.slice(source));
-                    let indent = conservative_indent(&root, node.parent, engine);
-                    let attribute_indent = engine.php.indent(1 + element_depth(&root, node.parent));
+                    let indent = conservative_indent(root, node.parent, engine);
+                    let attribute_indent = engine.php.indent(1 + element_depth(root, node.parent));
                     for attribute in &element.attributes {
                         let name = attribute.name.slice(source);
                         let class = name == "class";
@@ -421,9 +492,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         let span = attribute.span();
                         let original =
                             || Some(self.preserve(span.slice(source), String::new())?.source);
-                        let Some((printed, fragments)) =
-                            attribute_node.render(engine, &indent, &attribute_indent, original)
-                        else {
+                        let Some((printed, fragments)) = attribute_node.render(
+                            engine,
+                            &indent,
+                            &attribute_indent,
+                            &self.cached_php,
+                            original,
+                        ) else {
                             continue;
                         };
                         layout.add(span.start as usize..span.end as usize, printed, fragments);
@@ -432,13 +507,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 NodeKind::Text(_) => {
                     let text = node.span.slice(source);
                     let Some(parent) = node.parent else { continue };
-                    if !text.contains(MARKER) || !normal_markup_context(&root, parent, true) {
+                    if !text.contains(MARKER) || !normal_markup_context(root, parent, true) {
                         continue;
                     }
                     let Some(parts) = self.echo_parts(text) else {
                         continue;
                     };
-                    let indent = conservative_indent(&root, node.parent, engine);
+                    let indent = conservative_indent(root, node.parent, engine);
                     let mut offset = node.span.start as usize;
                     for part in parts {
                         match part {
@@ -448,7 +523,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 node,
                                 width,
                             } => {
-                                if let Some(printed) = single_line_echo(&node, engine, &indent) {
+                                let cached =
+                                    self.cached_php.get(fragment).and_then(Option::as_deref);
+                                if let Some(printed) =
+                                    single_line_echo(&node, engine, &indent, cached)
+                                {
                                     layout.add(offset..offset + width, printed, vec![fragment]);
                                 }
                                 offset += width;
@@ -488,14 +567,14 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         Some(parts)
     }
 
-    pub fn separate_attribute_names(&self, source: &str) -> Option<String> {
-        if self.is_empty() {
+    pub fn separate_attribute_names_with_root(
+        &self,
+        source: &str,
+        parsed: &Root<'_>,
+    ) -> Option<String> {
+        if !self.has_directives() {
             return None;
         }
-        let allocator = Allocator::default();
-        let parsed = HtmlParser::new(&allocator, source, Dialect::Xhtml)
-            .parse()
-            .ok()?;
         let mut output = String::new();
         let mut copied = 0;
         for node in &parsed.nodes {
@@ -663,17 +742,30 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
 
     // Keep source attributes for the ambiguous-quote fallback, and hide each
     // JS literal whose delimiter and escapes depend on unknown echo output.
-    pub fn protect_literals(&mut self, html: &str) -> Option<String> {
+    pub fn check_protected_markers(&self, html: &str) -> bool {
         const PREFIX: &str = "__bFs";
-        let original = self.preserve(html, String::new())?;
-        if original.source.contains(PREFIX) || original.source.contains("__bladefmt_attribute_") {
+        !html.contains(PREFIX)
+            && !html.contains("__bladefmt_attribute_")
+            && !self.fragments.iter().any(|fragment| {
+                let source = fragment.source();
+                source.contains(PREFIX) || source.contains("__bladefmt_attribute_")
+            })
+    }
+
+    pub fn protect_literals_with_root(
+        &mut self,
+        html: &str,
+        parsed: &Root<'_>,
+    ) -> Option<Option<String>> {
+        const PREFIX: &str = "__bFs";
+        if !self.check_protected_markers(html) {
             return None;
         }
-        let allocator = Allocator::default();
-        let parsed = HtmlParser::new(&allocator, html, Dialect::Xhtml)
-            .parse()
-            .ok()?;
+        if self.is_empty() {
+            return Some(None);
+        }
         let mut spans = Vec::new();
+        let js_allocator = Allocator::default();
         for node in &parsed.nodes {
             if let NodeKind::Element(element) = &node.kind {
                 for attribute in &element.attributes {
@@ -707,13 +799,20 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             let Some(source_type) = script_type(element, html, false) else {
                 continue;
             };
-            let script = Parser::new(&allocator, body, source_type).parse();
+            let script = Parser::new(&js_allocator, body, source_type).parse();
             for (start, end) in script::marker_strings(&script.program) {
                 spans.push((
                     node.span.start as usize + start,
                     node.span.start as usize + end,
                 ));
             }
+        }
+        let has_escapes = self
+            .fragments
+            .iter()
+            .any(|fragment| matches!(fragment, Fragment::ScriptEscape(_)));
+        if spans.is_empty() && !has_escapes {
+            return Some(None);
         }
         spans.sort_unstable();
         let mut protected = String::new();
@@ -739,8 +838,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             self.strings.push(literal);
             copied = end;
         }
+        if copied == 0 {
+            return self.expose_script_escapes(html.to_owned()).map(Some);
+        }
         protected.push_str(&html[copied..]);
-        self.expose_script_escapes(protected)
+        self.expose_script_escapes(protected).map(Some)
     }
 
     fn expose_script_escapes(&mut self, html: String) -> Option<String> {
@@ -979,7 +1081,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             }
             html = remaining;
             match fragment {
-                Fragment::Echo(echo) => blade.push_str(&echo.format(engine, indent, newline)?),
+                Fragment::Echo(echo) => {
+                    let cached = self.cached_php.get(index).and_then(Option::as_deref);
+                    blade.push_str(&echo.format_with_cached(engine, indent, newline, cached)?);
+                }
                 Fragment::RawPhp(value)
                 | Fragment::ScriptPhp(value)
                 | Fragment::Verbatim(value)
@@ -990,11 +1095,22 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     let name = &directive.keyword;
                     let arguments = directive.arguments;
                     let prefix = directive.prefix();
+                    let cached = self.cached_php.get(index).and_then(Option::as_deref);
                     let formatted = if arguments.is_empty() {
                         String::new()
                     } else if self.arguments_on_one_line[index] {
-                        php.arguments_on_one_line(name, arguments)
+                        cached
+                            .map(str::to_owned)
+                            .or_else(|| php.arguments_on_one_line(name, arguments))
                             .unwrap_or_else(|| arguments.to_owned())
+                    } else if let Some(cached) = cached
+                        && php.depth(indent) * php.settings.tab_width
+                            + cached.len()
+                            + name.len()
+                            + 4
+                            <= php.settings.print_width
+                    {
+                        cached.to_owned()
                     } else if let Some(formatted) = php.arguments(name, arguments, indent, newline)
                     {
                         formatted

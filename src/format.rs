@@ -5,7 +5,10 @@ use std::io;
 use oxc_allocator::Allocator;
 use oxc_formatter_core::spec::{parse_front_matter, split_bom};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, HtmlishVariant, parse_for_format};
-use oxc_htmlish_parser::ast::{Content, Namespace, NodeId, NodeKind, Root};
+use oxc_htmlish_parser::{
+    Dialect, Parser as HtmlParser,
+    ast::{Content, Namespace, NodeId, NodeKind, Quote, Root},
+};
 
 use crate::ast::{
     AttributeKind, DirectiveEvent, ElementKind, RelatedDirective,
@@ -17,7 +20,6 @@ use crate::ast::{
     },
 };
 use crate::engine::{Engine, MarkupContext};
-use crate::php::PhpFormatter;
 
 mod blade_only;
 mod comments;
@@ -33,7 +35,10 @@ mod raw_markup;
 pub(crate) mod script;
 pub(crate) use crate::ast::template::{has_blade_syntax, split_line};
 pub(crate) use blade_only::{TextTemplate, text_template_for_path};
-use component::{component_bindings, is_variable_name};
+use component::{
+    ComponentBindingsState, SlotTags, component_bindings_multiline, component_bindings_single_line,
+    is_variable_name,
+};
 use embedded::{Language, Layout};
 use inline::InlineProjection;
 pub(crate) use inline::{MARKER as INLINE_MARKER, fragment_index};
@@ -80,6 +85,13 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     }
     if let Some(kind) = blade_only::detect(source, engine) {
         return blade_only::format(source, kind, engine);
+    }
+    if SlotTags::has_unmatched_named_slot(source)
+        && let Some(projected) = SlotTags::project(source)
+        && let FormatResult::Formatted(formatted) = format_template(&projected.source, engine)?
+        && let Some(restored) = projected.restore(&formatted)
+    {
+        return Ok(FormatResult::Formatted(restored));
     }
     match format_template(source, engine)? {
         FormatResult::Skipped(reason) => fallback::format(source, engine, reason),
@@ -169,21 +181,24 @@ fn format_projection(
     let alpine_fragments = projection.inline.alpine_fragments();
     let context = MarkupContext {
         alpine_fragments,
+        skip_alpine: !projection.has_alpine,
         ..MarkupContext::default()
     };
-    if let Some(ast) = projection.inline.ast_layout(&projection.html, engine)
+    if let Some(ast) = &projection.ast_layout
         && let Some(html) = ast.source(&projection.html)
         && let Ok(formatted) = engine.format_markup(
             &html,
             variant,
             MarkupContext {
-                layout: Some(&ast),
+                layout: Some(ast),
                 ..context
             },
         )
         && let Some(formatted) = crate::alpine::unwrap_blade_blocks(&formatted, alpine_fragments)
     {
-        let formatted = component_bindings(&formatted, engine, true).unwrap_or(formatted);
+        let formatted =
+            component_bindings_multiline(&formatted, engine, projection.component_bindings_state)
+                .unwrap_or(formatted);
         if let Some(restored) = projection.restore(&formatted, engine, &ast.fragments) {
             return Ok(FormatResult::Formatted(restored));
         }
@@ -207,7 +222,9 @@ fn format_projection(
         }
         Err(error) => return Err(error),
     };
-    let formatted = component_bindings(&formatted, engine, true).unwrap_or(formatted);
+    let formatted =
+        component_bindings_multiline(&formatted, engine, projection.component_bindings_state)
+            .unwrap_or(formatted);
     match projection.restore(&formatted, engine, &[]) {
         Some(restored) => Ok(FormatResult::Formatted(restored)),
         None => Ok(FormatResult::Skipped(SkipReason::new(
@@ -254,6 +271,10 @@ struct TemplateProjection<'parsed, 'a> {
     inline: InlineProjection<'parsed, 'a>,
     style_rules: usize,
     has_self_closing_html: bool,
+    has_alpine: bool,
+    has_component_bindings: bool,
+    component_bindings_state: ComponentBindingsState,
+    ast_layout: Option<layout::Layout>,
     script_sources: Vec<String>,
 }
 
@@ -320,19 +341,17 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     blank_after: boundary.followed_by_case,
                 })
                 .collect(),
-            inline: InlineProjection::new(&parsed.fragments, Some(&engine.php)),
+            inline: InlineProjection::new(&parsed.fragments),
             style_rules: 0,
             has_self_closing_html: false,
+            has_alpine: false,
+            has_component_bindings: false,
+            component_bindings_state: ComponentBindingsState::None,
+            ast_layout: None,
             script_sources: Vec::new(),
         };
         let (masked, masked_locations) = projection.lower(parsed);
-        projection.has_supported_contexts(&masked, &masked_locations, &engine.php)?;
-        if let Some(html) = projection.inline.separate_attribute_names(&projection.html) {
-            projection.html = html;
-        }
-        if let Some(html) = component_bindings(&projection.html, engine, false) {
-            projection.html = html;
-        }
+        projection.has_supported_contexts(&masked, &masked_locations, engine)?;
         Ok(projection)
     }
 
@@ -466,8 +485,9 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         &mut self,
         masked: &str,
         locations: &[(usize, Option<usize>)],
-        php: &PhpFormatter,
+        engine: &Engine,
     ) -> Result<(), SkipReason> {
+        let php = &engine.php;
         let issue = |line| {
             SkipReason::new(
                 "Blade syntax is in an unsupported HTML, attribute, script, or style context",
@@ -517,6 +537,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         let mut style_rules = 0;
         let mut embedded_bodies = Vec::new();
         let mut replacements = Vec::new();
+        let mut boundary_deltas = Vec::new();
         for node in &parsed.root.nodes {
             if let NodeKind::Element(element) = &node.kind
                 && element.namespace == Namespace::Html
@@ -528,15 +549,18 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             if let NodeKind::Text(_) = node.kind
                 && let Some(parent) = node.parent
                 && let NodeKind::Element(element) = &parsed.root[parent].kind
+                && matches!(element.key, "script" | "style")
                 && matches!(element.namespace, Namespace::Html | Namespace::Svg)
             {
                 let text = node.span.slice(parsed.source);
-                if element.key == "style" {
-                    style_rules += text.matches(STYLE_RULE_MARKER).count();
-                }
-                if text.matches(MARKER).count() > text.matches(STYLE_RULE_MARKER).count()
-                    && matches!(element.key, "script" | "style")
-                {
+                let style_rule_count = if element.key == "style" {
+                    let count = text.matches(STYLE_RULE_MARKER).count();
+                    style_rules += count;
+                    count
+                } else {
+                    0
+                };
+                if text.matches(MARKER).count() > style_rule_count {
                     let language = if element.key == "script" {
                         inline::script_type(element, parsed.source, true).map(Language::Script)
                     } else {
@@ -607,28 +631,40 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     embedded_bodies.push((parent, body));
                 }
             }
-            if let NodeKind::Element(element) = &node.kind
-                && let owner = ElementKind::classify(element.name.slice(parsed.source))
-                && owner.is_component()
-            {
-                let ambiguous_binding = element.attributes.iter().find(|attribute| {
+            if let NodeKind::Element(element) = &node.kind {
+                let tag = element.name.slice(parsed.source);
+                let owner = ElementKind::classify(tag);
+                let dotted_fallback = element.self_closing && tag.contains('.');
+                for attribute in &element.attributes {
                     let name = attribute.name.slice(parsed.source);
-                    if owner.attribute(name) != AttributeKind::BladeBinding {
-                        return false;
+                    let kind = owner.attribute(name);
+                    if matches!(kind, AttributeKind::Alpine(_))
+                        && attribute.value.is_some_and(|value| value.quote != Quote::None)
+                    {
+                        self.has_alpine = true;
                     }
-                    if let Some(variable) = name.strip_prefix(":$") {
-                        return attribute.value.is_some() || !is_variable_name(variable);
+                    if kind == AttributeKind::BladeBinding && owner.is_component() {
+                        if let Some(variable) = name.strip_prefix(":$") {
+                            if attribute.value.is_some() || !is_variable_name(variable) {
+                                return Err(SkipReason::new(
+                                    format!("ambiguous component binding `{name}`"),
+                                    location(attribute.name.start as usize),
+                                ));
+                            }
+                        } else if attribute.value.is_none() {
+                            return Err(SkipReason::new(
+                                format!("ambiguous component binding `{name}`"),
+                                location(attribute.name.start as usize),
+                            ));
+                        } else {
+                            self.has_component_bindings = true;
+                        }
+                    } else if dotted_fallback
+                        && kind == AttributeKind::UnknownBinding
+                        && attribute.value.is_some()
+                    {
+                        self.has_component_bindings = true;
                     }
-                    attribute.value.is_none()
-                });
-                if let Some(attribute) = ambiguous_binding {
-                    return Err(SkipReason::new(
-                        format!(
-                            "ambiguous component binding `{}`",
-                            attribute.name.slice(parsed.source)
-                        ),
-                        location(attribute.name.start as usize),
-                    ));
                 }
             }
             if !matches!(node.kind, NodeKind::Comment(_)) {
@@ -677,6 +713,15 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                     boundary.layout = layout;
                     replacements.push((markup, boundary.project()));
                 }
+                match boundary.kind {
+                    BoundaryKind::Open | BoundaryKind::OpenCase { .. } => {
+                        boundary_deltas.push((node.span.start as usize, 1));
+                    }
+                    BoundaryKind::Close(_) => {
+                        boundary_deltas.push((node.span.start as usize, -1));
+                    }
+                    _ => {}
+                }
             }
         }
         let Some(validated) = self
@@ -710,13 +755,85 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             html.push_str(remaining);
             self.html = html;
         }
-        if let Some(html) = self.inline.measure_at_depth(&self.html, php) {
+        if let Some(html) = self.inline.measure_at_depth(
+            &self.html,
+            parsed.source,
+            parsed.root,
+            &boundary_deltas,
+            php,
+        ) {
             self.html = html;
         }
-        let Some(html) = self.inline.protect_literals(&self.html) else {
+        if self.inline.is_empty() && !self.has_component_bindings {
+            if !self.inline.check_protected_markers(&self.html) {
+                return Err(issue(None));
+            }
+            return Ok(());
+        }
+        let html_allocator = Allocator::default();
+        let mut parsed_html = HtmlParser::new(&html_allocator, &self.html, Dialect::Xhtml)
+            .parse()
+            .ok();
+        let Some(root) = parsed_html.as_ref() else {
             return Err(issue(None));
         };
-        self.html = html;
+        let Some(protected) = self.inline.protect_literals_with_root(&self.html, root) else {
+            return Err(issue(None));
+        };
+        if let Some(html) = protected {
+            self.html = html;
+            parsed_html = None;
+        }
+        if self.inline.has_directives() {
+            let sep_allocator = Allocator::default();
+            let separated = if let Some(root) = parsed_html.as_ref() {
+                self.inline
+                    .separate_attribute_names_with_root(&self.html, root)
+            } else {
+                HtmlParser::new(&sep_allocator, &self.html, Dialect::Xhtml)
+                    .parse()
+                    .ok()
+                    .and_then(|root| {
+                        self.inline
+                            .separate_attribute_names_with_root(&self.html, &root)
+                    })
+            };
+            if let Some(html) = separated {
+                self.html = html;
+                self.has_alpine = true;
+                self.has_component_bindings = true;
+                parsed_html = None;
+            }
+        }
+        if self.has_component_bindings {
+            let bind_allocator = Allocator::default();
+            let (bound, state) = if let Some(root) = parsed_html.as_ref() {
+                component_bindings_single_line(&self.html, root, engine)
+            } else {
+                HtmlParser::new(&bind_allocator, &self.html, Dialect::Xhtml)
+                    .parse()
+                    .ok()
+                    .map_or((None, ComponentBindingsState::MayWrap), |root| {
+                        component_bindings_single_line(&self.html, &root, engine)
+                    })
+            };
+            self.component_bindings_state = state;
+            if let Some(html) = bound {
+                self.html = html;
+                parsed_html = None;
+            }
+        }
+        if self.inline.has_echoes() {
+            let layout_allocator = Allocator::default();
+            self.ast_layout = if let Some(root) = parsed_html.as_ref() {
+                self.inline.ast_layout_with_root(&self.html, root, engine)
+            } else {
+                HtmlParser::new(&layout_allocator, &self.html, Dialect::Xhtml)
+                    .parse()
+                    .ok()
+                    .and_then(|root| self.inline.ast_layout_with_root(&self.html, &root, engine))
+            };
+        }
         Ok(())
     }
 
@@ -1138,7 +1255,7 @@ fn copy_to_marker<'a>(
 }
 
 fn append_html_line(output: &mut String, line: &str, newline: &str) -> Option<()> {
-    if line.contains(MARKER) {
+    if line.len() >= MARKER.len() && line.contains(MARKER) {
         return None;
     }
     output.push_str(line);

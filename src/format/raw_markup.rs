@@ -25,7 +25,7 @@ struct Body<'a> {
 
 impl<'a> Projection<'a> {
     pub fn from_source(source: &'a str) -> Option<Self> {
-        if source.contains(MARKER) {
+        if source.contains(MARKER) || !has_raw_container_tag(source) {
             return None;
         }
         let allocator = Allocator::default();
@@ -117,6 +117,35 @@ impl<'a> Projection<'a> {
         original.push_str(source);
         Some(original)
     }
+}
+
+fn has_raw_container_tag(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b'<', &bytes[offset..]) {
+        let tail = &bytes[offset + pos + 1..];
+        let matched = [
+            b"textarea".as_slice(),
+            b"pre".as_slice(),
+            b"listing".as_slice(),
+            b"xmp".as_slice(),
+            b"script".as_slice(),
+            b"style".as_slice(),
+        ]
+        .iter()
+        .any(|tag| {
+            tail.get(..tag.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
+                && tail
+                    .get(tag.len())
+                    .is_some_and(|next| next.is_ascii_whitespace() || matches!(next, b'>' | b'/'))
+        });
+        if matched {
+            return true;
+        }
+        offset += pos + 1;
+    }
+    false
 }
 
 // Every block that opens in the body also closes there, so hiding it cannot

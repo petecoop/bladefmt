@@ -20,11 +20,17 @@ pub(super) struct CustomEnds<'a> {
 
 impl<'a> CustomEnds<'a> {
     pub(super) fn from_source(source: &'a str) -> Self {
+        if !has_custom_end_candidate(source) {
+            return Self {
+                source,
+                closers: HashMap::new(),
+            };
+        }
         let mut cursor = 0;
         let mut tag = OpenTag::default();
         let mut candidates: HashMap<String, Vec<usize>> = HashMap::new();
         let mut closers = HashMap::new();
-        while let Some(next) = source[cursor..].find(['@', '{', '<']) {
+        while let Some(next) = memchr::memchr3(b'@', b'{', b'<', source[cursor..].as_bytes()) {
             let offset = cursor + next;
             tag.consume(&source[cursor..offset]);
             let tail = &source[offset..];
@@ -117,7 +123,56 @@ impl<'a> CustomEnds<'a> {
     }
 
     pub(super) fn closing(&self, opener: &str) -> Option<&str> {
+        if self.closers.is_empty() {
+            return None;
+        }
         let offset = (opener.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
         self.closers.get(&offset).map(String::as_str)
     }
+}
+
+fn has_custom_end_candidate(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
+        let at = offset + pos;
+        offset = at + 1;
+        let Some(rest) = bytes.get(at + 1..at + 4) else {
+            break;
+        };
+        if !rest.eq_ignore_ascii_case(b"end") {
+            continue;
+        }
+        let tail = &source[at + 4..];
+        let mut end = tail
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        if let Some(suffix) = tail[end..].strip_prefix("::") {
+            let len = suffix
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            if len != 0 {
+                end += 2 + len;
+            }
+        }
+        if end == 0 {
+            continue;
+        }
+        let family = &tail[..end];
+        if family.len() <= 32 {
+            let mut buf = [0u8; 32];
+            for (dst, &src) in buf.iter_mut().zip(family.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let lower = std::str::from_utf8(&buf[..family.len()]).unwrap();
+            if is_custom_name(lower) {
+                return true;
+            }
+        } else if is_custom_name(&family.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    false
 }

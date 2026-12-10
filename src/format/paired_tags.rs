@@ -43,7 +43,7 @@ impl Projection<'_> {
 }
 
 pub(super) fn project(source: &str) -> Option<Projection<'_>> {
-    if source.contains(MARKER) {
+    if source.contains(MARKER) || !contains_ascii_ignore_case(source, "@endif") {
         return None;
     }
     let lines: Vec<_> = source.split_inclusive('\n').collect();
@@ -96,7 +96,10 @@ pub(super) fn project(source: &str) -> Option<Projection<'_>> {
 }
 
 pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
-    if source.contains(MARKER) {
+    if source.contains(MARKER)
+        || (!contains_ascii_ignore_case(source, "@for")
+            && !contains_ascii_ignore_case(source, "@while"))
+    {
         return None;
     }
     let parsed = ParsedTemplate::parse(source, false).ok()?;
@@ -196,6 +199,28 @@ pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
     }
     projection.source.push_str(&source[copied..]);
     Some(projection)
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr2(lower, upper, &haystack[offset..]) {
+        let start = offset + pos;
+        if haystack
+            .get(start..start + needle.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }
 
 fn append_lines(output: &mut String, lines: &[&str]) {

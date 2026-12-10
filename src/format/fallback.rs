@@ -4,7 +4,7 @@ use std::io;
 use std::rc::Rc;
 
 use oxc_allocator::Allocator;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     FormatResult, SkipReason, component, format_template, html_repair, paired_tags, raw_markup,
@@ -91,6 +91,7 @@ pub(super) fn format(
         arena: &arena,
         original: source,
         projections: RefCell::default(),
+        tried: RefCell::default(),
         furthest: RefCell::new(reason),
     };
     // Try each original fallback before combining them. A structural repair
@@ -118,6 +119,7 @@ struct Search<'a> {
     original: &'a str,
     furthest: RefCell<SkipReason>,
     projections: RefCell<FxHashMap<(usize, &'a str), CachedProjection<'a>>>,
+    tried: RefCell<FxHashSet<&'a str>>,
 }
 
 impl<'a> Search<'a> {
@@ -160,6 +162,9 @@ impl<'a> Search<'a> {
         restore: &dyn Fn(String) -> Option<String>,
     ) -> io::Result<Option<String>> {
         if count == 0 {
+            if !self.tried.borrow_mut().insert(source) {
+                return Ok(None);
+            }
             return match format_template(source, self.engine)? {
                 FormatResult::Formatted(formatted) => Ok(restore(formatted)),
                 FormatResult::Skipped(reason) => {

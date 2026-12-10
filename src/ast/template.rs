@@ -449,11 +449,17 @@ pub(crate) struct SourceLines<'a> {
 
 impl<'a> SourceLines<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
+        let bytes = source.as_bytes();
         let mut starts = vec![0];
-        for (index, byte) in source.bytes().enumerate() {
-            if byte == b'\n' || (byte == b'\r' && source.as_bytes().get(index + 1) != Some(&b'\n'))
-            {
+        let mut offset = 0;
+        while let Some(pos) = memchr::memchr2(b'\n', b'\r', &bytes[offset..]) {
+            let index = offset + pos;
+            if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+                starts.push(index + 2);
+                offset = index + 2;
+            } else {
                 starts.push(index + 1);
+                offset = index + 1;
             }
         }
         Self { source, starts }
@@ -515,48 +521,97 @@ pub(crate) fn has_blade_syntax(source: &str) -> bool {
 
 /// Like [`has_blade_syntax`] for embedded code, where CSS at-rules are text.
 pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
-    source.contains("{{")
-        || source.contains("{!!")
-        || source.contains("<?")
-        || source
-            .match_indices('@')
-            .any(|(index, _)| !starts_css_at_rule(&source[index..]) && directive_at(source, index))
+    let bytes = source.as_bytes();
+    if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
+        return false;
+    }
+    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
+        return true;
+    }
+    let mut tag = OpenTag::default();
+    let mut consumed = 0;
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
+        let index = offset + pos;
+        offset = index + 1;
+        if !starts_css_at_rule(&source[index..]) && is_statement_start(source, index) {
+            tag.consume(&source[consumed..index]);
+            consumed = index;
+            if directive_with_tag(source, index, tag) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn has_blade_syntax_in_tag(source: &str, inside_tag: bool) -> bool {
-    source.contains("{{")
-        || source.contains("{!!")
-        || source.contains("<?")
-        || source
-            .match_indices('@')
-            .any(|(index, _)| directive_at_in_tag(source, index, inside_tag))
-}
-
-// Laravel's statement matcher requires a non-word character before `@`.
-fn directive_at(source: &str, index: usize) -> bool {
-    directive_at_in_tag(source, index, false)
+    let bytes = source.as_bytes();
+    if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
+        return false;
+    }
+    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
+        return true;
+    }
+    let mut tag = OpenTag {
+        inside: inside_tag,
+        ..OpenTag::default()
+    };
+    let mut consumed = 0;
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
+        let index = offset + pos;
+        offset = index + 1;
+        if is_statement_start(source, index) {
+            tag.consume(&source[consumed..index]);
+            consumed = index;
+            if directive_with_tag(source, index, tag) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn is_statement_start(source: &str, index: usize) -> bool {
+    if !source
+        .as_bytes()
+        .get(index + 1)
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'@'))
+    {
+        return false;
+    }
+    let Some(&prev) = source.as_bytes().get(index.wrapping_sub(1)) else {
+        return true;
+    };
+    if prev.is_ascii() {
+        return !(prev.is_ascii_alphanumeric() || prev == b'_');
+    }
     static WORD_END: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\w$").unwrap());
-    !WORD_END.is_match(&source[..index])
-        && source
-            .as_bytes()
-            .get(index + 1)
-            .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'@'))
+    let last_char = source[..index].chars().next_back().unwrap();
+    let start = index - last_char.len_utf8();
+    !WORD_END.is_match(&source[start..index])
+}
+
+fn directive_at(source: &str, index: usize) -> bool {
+    directive_at_in_tag(source, index, false)
 }
 
 pub(super) fn directive_at_in_tag(source: &str, index: usize, inside_tag: bool) -> bool {
     if !is_statement_start(source, index) {
         return false;
     }
-    let tail = &source[index + 1..];
     let mut tag = OpenTag {
         inside: inside_tag,
         ..OpenTag::default()
     };
     tag.consume(&source[..index]);
+    directive_with_tag(source, index, tag)
+}
+
+fn directive_with_tag(source: &str, index: usize, tag: OpenTag) -> bool {
+    let tail = &source[index + 1..];
     let in_code = tag.inside || tag.in_script_body() || tag.in_style_body();
     if in_code && starts_css_at_rule(&source[index..]) {
         return false;
@@ -752,6 +807,9 @@ fn shorthand_parts<'a>(
     active: Option<&DirectiveBlock<'_, BodyPart<'_>>>,
     custom_ends: &CustomEnds,
 ) -> Option<Vec<&'a str>> {
+    if memchr::memchr(b'@', line.as_bytes()).is_none() {
+        return None;
+    }
     if line.starts_with("<?")
         || inline_section_text(line).is_some()
         || closing_directive_with_text(line, active).is_some()
@@ -764,7 +822,7 @@ fn shorthand_parts<'a>(
     }
     let mut cursor = 0;
     let leading = leading_directive(line);
-    while let Some(offset) = line[cursor..].find(['@', '{', '<']) {
+    while let Some(offset) = memchr::memchr3(b'@', b'{', b'<', line[cursor..].as_bytes()) {
         let offset = cursor + offset;
         let token = &line[offset..];
         if let Some(comment) = token.strip_prefix("{{--") {
@@ -965,6 +1023,13 @@ impl OpenTag {
 }
 
 fn inline_section_text(line: &str) -> Option<(&str, &str)> {
+    if !line
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"@section"))
+    {
+        return None;
+    }
     let directive = directive_head(line)?;
     let name = &directive.keyword;
     let arguments = directive.arguments;
@@ -984,6 +1049,18 @@ fn inline_section_text(line: &str) -> Option<(&str, &str)> {
 }
 
 fn leading_directive(line: &str) -> Option<(Directive<'_>, &str)> {
+    let (name, rest_args) = split_directive(line)?;
+    if !rest_args.starts_with('(')
+        || !(name.eq_ignore_ascii_case("class")
+            || name.eq_ignore_ascii_case("style")
+            || name.eq_ignore_ascii_case("checked")
+            || name.eq_ignore_ascii_case("selected")
+            || name.eq_ignore_ascii_case("disabled")
+            || name.eq_ignore_ascii_case("readonly")
+            || name.eq_ignore_ascii_case("required"))
+    {
+        return None;
+    }
     let leading = directive_head(line)?;
     if !is_attribute_directive(&leading.keyword) || leading.arguments.is_empty() {
         return None;
@@ -1048,13 +1125,13 @@ fn opaque_inline_directive(source: &str) -> bool {
     let Some((name, body)) = split_directive(source) else {
         return false;
     };
+    if body.starts_with('(') || body.contains(['<', '>']) {
+        return false;
+    }
     let name = name.to_ascii_lowercase();
     let Some((ends, false)) = block_opener(&name, body) else {
         return false;
     };
-    if body.starts_with('(') || body.contains(['<', '>']) {
-        return false;
-    }
     let Some((text, close)) = body.rsplit_once('@') else {
         return false;
     };
@@ -1132,12 +1209,34 @@ pub(super) fn directive_at_in_context(source: &str, index: usize, tag: OpenTag) 
 }
 
 pub(super) fn has_blade_syntax_in_context(source: &str, tag: OpenTag) -> bool {
-    source.contains("{{")
-        || source.contains("{!!")
-        || source.contains("<?")
-        || source
-            .match_indices('@')
-            .any(|(index, _)| directive_at_in_context(source, index, tag))
+    let bytes = source.as_bytes();
+    if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
+        return false;
+    }
+    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
+        return true;
+    }
+    let mut context = tag;
+    let mut consumed = 0;
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
+        let index = offset + pos;
+        offset = index + 1;
+        if !is_statement_start(source, index) {
+            continue;
+        }
+        context.consume(&source[consumed..index]);
+        consumed = index;
+        if starts_css_at_rule(&source[index..])
+            && (context.in_style_body() || context.in_script_body())
+        {
+            continue;
+        }
+        if directive_with_tag(source, index, context) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn mask_blade(source: &str) -> Option<std::borrow::Cow<'_, str>> {

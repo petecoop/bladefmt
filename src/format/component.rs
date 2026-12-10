@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
-    ast::{NodeKind, Quote},
+    ast::{NodeKind, Quote, Root},
 };
 use oxc_parser::Parser as JsParser;
 use oxc_span::SourceType;
@@ -22,11 +22,82 @@ pub(super) fn is_variable_name(name: &str) -> bool {
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric() || !byte.is_ascii())
 }
 
-pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool) -> Option<String> {
+#[derive(Clone, Copy, Default)]
+pub(super) enum ComponentBindingsState {
+    #[default]
+    None,
+    SingleLineMax(usize),
+    MayWrap,
+}
+
+impl ComponentBindingsState {
+    fn record_single_line(&mut self, len: usize) {
+        match self {
+            Self::None => *self = Self::SingleLineMax(len),
+            Self::SingleLineMax(max) => *max = (*max).max(len),
+            Self::MayWrap => {}
+        }
+    }
+
+    fn record_may_wrap(&mut self) {
+        *self = Self::MayWrap;
+    }
+
+    pub(super) fn needs_multiline_pass(self, formatted: &str, php: &PhpFormatter) -> bool {
+        match self {
+            Self::None => false,
+            Self::MayWrap => true,
+            Self::SingleLineMax(max_len) => {
+                let print_width = php.settings.print_width;
+                let tab_width = php.settings.tab_width;
+                formatted.lines().any(|line| {
+                    if memchr::memchr(b':', line.as_bytes()).is_none() {
+                        return false;
+                    }
+                    let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+                    php.depth(indent) * tab_width + max_len + 6 > print_width
+                })
+            }
+        }
+    }
+}
+
+pub(super) fn component_bindings_multiline(
+    source: &str,
+    engine: &Engine,
+    state: ComponentBindingsState,
+) -> Option<String> {
+    if !state.needs_multiline_pass(source, &engine.php)
+        || !source.contains(':')
+        || !has_potential_component(source)
+    {
+        return None;
+    }
     let allocator = Allocator::default();
     let root = Parser::new(&allocator, source, Dialect::Xhtml)
         .parse()
         .ok()?;
+    component_bindings_inner(source, &root, engine, true, matches!(state, ComponentBindingsState::SingleLineMax(_))).0
+}
+
+pub(super) fn component_bindings_single_line(
+    source: &str,
+    root: &Root<'_>,
+    engine: &Engine,
+) -> (Option<String>, ComponentBindingsState) {
+    if !source.contains(':') {
+        return (None, ComponentBindingsState::None);
+    }
+    component_bindings_inner(source, root, engine, false, false)
+}
+
+fn component_bindings_inner(
+    source: &str,
+    root: &Root<'_>,
+    engine: &Engine,
+    multiline: bool,
+    all_single_line: bool,
+) -> (Option<String>, ComponentBindingsState) {
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else if source.contains('\r') {
@@ -36,6 +107,7 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
     };
     let mut adjusted = String::new();
     let mut copied = 0;
+    let mut state = ComponentBindingsState::None;
     for node in &root.nodes {
         let NodeKind::Element(element) = &node.kind else {
             continue;
@@ -73,14 +145,30 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
             }
             let formatted = if multiline {
                 let before = &source[..attribute.name.start as usize];
-                let line = before.rsplit(['\r', '\n']).next()?;
+                let Some(line) = before.rsplit(['\r', '\n']).next() else {
+                    return (None, state);
+                };
                 let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+                if all_single_line
+                    && !code.contains(['\r', '\n', '\t'])
+                    && engine.php.depth(indent) * engine.php.settings.tab_width + code.len() + 6
+                        <= engine.php.settings.print_width
+                {
+                    continue;
+                }
                 engine
                     .php
                     .echo_at(code, indent, newline)
                     .filter(|formatted| formatted.contains(['\r', '\n']))
             } else {
-                engine.php.echo(code)
+                let single = engine.php.echo(code);
+                match &single {
+                    Some(formatted) if !formatted.contains('\t') => {
+                        state.record_single_line(formatted.len().max(code.len()));
+                    }
+                    _ => state.record_may_wrap(),
+                }
+                single
             };
             let Some(formatted) = formatted else { continue };
             if formatted == code {
@@ -93,6 +181,7 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
             } else if !formatted.contains('\'') {
                 '\''
             } else {
+                state.record_may_wrap();
                 continue;
             };
             if value.quote == Quote::None {
@@ -107,10 +196,10 @@ pub(super) fn component_bindings(source: &str, engine: &Engine, multiline: bool)
         }
     }
     if copied == 0 {
-        return None;
+        return (None, state);
     }
     adjusted.push_str(&source[copied..]);
-    Some(adjusted)
+    (Some(adjusted), state)
 }
 
 const BINDING_MARKER: &str = "bQ_";
@@ -238,16 +327,17 @@ impl<'a> QuotedBindings<'a> {
     }
 }
 
+fn has_potential_component(source: &str) -> bool {
+    source.contains("<x-") || source.contains("<livewire:") || source.contains("/>")
+}
+
 fn attribute_boundary(tail: &str) -> bool {
     tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '>') || tail.starts_with("/>")
 }
 
 fn is_binding_expression(code: &str, php: &PhpFormatter) -> bool {
     let expression = format!("({code})");
-    condition_end(&expression) == Some(expression.len())
-        && php
-            .block(&format!("return {expression};"), 0, "\n")
-            .is_some()
+    condition_end(&expression) == Some(expression.len()) && php.is_valid_expression(code)
 }
 
 fn binding_marker(index: usize, value: &str) -> String {
@@ -270,7 +360,53 @@ static SLOT_TAGS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<(/?)(x-slot(?::[a-z0-9_.-]+)?)[\s/>]").unwrap());
 
 impl<'a> SlotTags<'a> {
+    pub fn has_unmatched_named_slot(source: &str) -> bool {
+        if !has_named_slot_tag(source)
+            || (!source.contains("</x-slot>") && !contains_ascii_ignore_case(source, "</x-slot>"))
+        {
+            return false;
+        }
+        // Only fast-path when no raw/comment/verbatim container could hide a slot tag.
+        if source.contains("<!--")
+            || source.contains("@verbatim")
+            || contains_ascii_ignore_case(source, "<pre")
+            || contains_ascii_ignore_case(source, "<textarea")
+            || contains_ascii_ignore_case(source, "<script")
+            || contains_ascii_ignore_case(source, "<style")
+        {
+            return false;
+        }
+        let mut stack: Vec<bool> = Vec::new();
+        for capture in SLOT_TAGS.captures_iter(source) {
+            let Some(whole) = capture.get(0) else { continue };
+            let Some(slash) = capture.get(1) else { continue };
+            let Some(name) = capture.get(2) else { continue };
+            let is_closing = !slash.is_empty();
+            let is_named = name.as_str().contains(':');
+            if is_closing {
+                let Some(opened_named) = stack.pop() else {
+                    return false;
+                };
+                if opened_named && !is_named {
+                    return true;
+                }
+            } else if !whole.as_str().ends_with('/') {
+                let tail = &source[whole.end()..];
+                let self_closing = tail
+                    .find('>')
+                    .is_some_and(|end| tail[..end].trim_end().ends_with('/'));
+                if !self_closing {
+                    stack.push(is_named);
+                }
+            }
+        }
+        false
+    }
+
     pub fn project(source: &'a str) -> Option<Self> {
+        if !has_named_slot_tag(source) {
+            return None;
+        }
         let mut projected = String::with_capacity(source.len());
         let mut names = Vec::new();
         let mut copied = 0;
@@ -311,4 +447,39 @@ impl<'a> SlotTags<'a> {
         restored.push_str(&source[copied..]);
         Some(restored)
     }
+}
+
+fn has_named_slot_tag(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr(b':', &bytes[offset..]) {
+        let colon = offset + pos;
+        if colon >= 6 && bytes[colon - 6..colon].eq_ignore_ascii_case(b"x-slot") {
+            return true;
+        }
+        offset = colon + 1;
+    }
+    false
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let upper = first.to_ascii_uppercase();
+    let lower = first.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr2(lower, upper, &haystack[offset..]) {
+        let start = offset + pos;
+        if haystack
+            .get(start..start + needle.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
+        {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
 }

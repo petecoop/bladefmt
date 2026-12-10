@@ -29,7 +29,7 @@ impl<'a> Projection<'a> {
         js: &JsFormatOptions,
         fragments: &[(usize, CodeFragment)],
     ) -> Option<Self> {
-        if source.contains(MARKER) {
+        if source.contains(MARKER) || !has_potential_alpine(source) {
             return None;
         }
         let allocator = session.allocator();
@@ -128,34 +128,39 @@ impl<'a> Projection<'a> {
         })
     }
 
-    pub fn insert(
+    pub fn try_insert_text(
         &self,
-        ir: ArenaVec<'a, FormatElement<'a>>,
+        text: &'a str,
         allocator: &'a Allocator,
         html: &HtmlishFormatOptions,
-    ) -> ArenaVec<'a, FormatElement<'a>> {
-        map_text_in_ir(ir, allocator, &mut |text, out| {
-            if let Some((_, _, child)) = self.values.iter().find(|(marker, _, _)| marker == text) {
-                out.push(FormatElement::Tag(Tag::StartGroup(Group::new())));
-                out.extend(child.iter().cloned());
-                out.push(FormatElement::Tag(Tag::EndGroup));
-                return true;
-            }
-            // An ignored attribute or element is emitted as one text run.
-            // Restore its raw value without formatting it.
-            if !text.contains(MARKER) {
-                return false;
-            }
-            let mut restored = text.to_owned();
-            for (marker, code, _) in self.values.iter().rev() {
-                restored = restored.replace(marker, code);
-            }
-            out.push(FormatElement::text(
-                allocator.alloc_str(&restored),
-                html.indent_width,
-            ));
-            true
-        })
+        out: &mut ArenaVec<'a, FormatElement<'a>>,
+    ) -> bool {
+        if text.len() < MARKER.len() {
+            return false;
+        }
+        if let Some(rest) = text.strip_prefix(MARKER)
+            && let Ok(index) = rest.parse::<usize>()
+            && let Some((_, _, child)) = self.values.get(index)
+        {
+            out.push(FormatElement::Tag(Tag::StartGroup(Group::new())));
+            out.extend(child.iter().cloned());
+            out.push(FormatElement::Tag(Tag::EndGroup));
+            return true;
+        }
+        // An ignored attribute or element is emitted as one text run.
+        // Restore its raw value without formatting it.
+        if !text.contains(MARKER) {
+            return false;
+        }
+        let mut restored = text.to_owned();
+        for (marker, code, _) in self.values.iter().rev() {
+            restored = restored.replace(marker, code);
+        }
+        out.push(FormatElement::text(
+            allocator.alloc_str(&restored),
+            html.indent_width,
+        ));
+        true
     }
 }
 
@@ -287,6 +292,12 @@ fn format_value<'a>(
     })
     .ok()
     .map(|formatted| formatted.ir)
+}
+
+fn has_potential_alpine(source: &str) -> bool {
+    source.contains("x-")
+        || source.contains("X-")
+        || memchr::memchr2(b'@', b':', source.as_bytes()).is_some()
 }
 
 fn holds_character_reference(value: &str) -> bool {

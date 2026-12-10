@@ -280,6 +280,7 @@ fn run(options: Options) -> io::Result<ExitCode> {
     let outcomes = format_files(&files, config, options.mode, workers)?;
     let mut changed = false;
     let mut failed = false;
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
     for (path, outcome) in files.iter().zip(outcomes) {
         let display_path = path
             .strip_prefix(&cwd)
@@ -288,7 +289,7 @@ fn run(options: Options) -> io::Result<ExitCode> {
             .replace('\\', "/");
         match outcome {
             Ok(FileOutcome::Changed) if matches!(options.mode, Mode::Check) => {
-                println!("{display_path}");
+                writeln!(stdout, "{display_path}")?;
                 changed = true;
             }
             Ok(FileOutcome::Skipped(reason)) => report_skip(path, &reason),
@@ -299,6 +300,7 @@ fn run(options: Options) -> io::Result<ExitCode> {
             }
         }
     }
+    stdout.flush()?;
     eprintln!(
         "Finished in {}ms on {file_count} {} using {workers} {}.",
         started.elapsed().as_millis(),
@@ -330,7 +332,7 @@ fn format_files(
         .stack_size(WORKER_STACK_BYTES)
         .build()
         .map_err(io::Error::other)?;
-    Ok(pool.install(|| files.par_iter().map(format).collect()))
+    Ok(pool.install(|| files.par_iter().with_max_len(1).map(format).collect()))
 }
 
 fn format_file(

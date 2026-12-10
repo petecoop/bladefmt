@@ -48,7 +48,7 @@ fn independent_protected_body(source: &str) -> bool {
     // A branch or a tag spanning an edge would otherwise disappear from
     // the host boundary check when this region is replaced with a comment.
     if let Some((chunks, fragments)) = markup_chunks(source) {
-        let inline = InlineProjection::new(&fragments, None);
+        let inline = InlineProjection::new(&fragments);
         let mut masked = String::new();
         for chunk in chunks {
             inline.write_chunk(&chunk, &mut masked);
@@ -61,7 +61,7 @@ fn independent_protected_body(source: &str) -> bool {
     let Ok(parsed) = ParsedTemplate::parse(source, false) else {
         return false;
     };
-    let inline = InlineProjection::new(&parsed.fragments, None);
+    let inline = InlineProjection::new(&parsed.fragments);
     let mut masked = String::new();
     for event in parsed.tree.events() {
         let DirectiveEvent::Content(BodyPart::Chunk { source, kind, .. }) = event else {
