@@ -9,10 +9,10 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use bladefmt::{ConfigCache, FormatResult, Formatter, SkipReason};
-use rayon::prelude::*;
 
 const THREADS_ENV: &str = "BLADEFMT_THREADS";
 // Matches the stack size Mago uses.
@@ -265,26 +265,67 @@ fn run(options: Options) -> io::Result<ExitCode> {
     }
 
     let cwd = env::current_dir()?;
-    let files: Vec<PathBuf> = paths::discover(&cwd, &options.targets)?
-        .into_iter()
-        .collect();
-    if files.is_empty() && !options.allow_empty {
+    let requested_threads = options
+        .threads
+        .or_else(|| std::thread::available_parallelism().ok())
+        .map_or(1, NonZeroUsize::get);
+    let single_explicit_file = options.targets.len() == 1
+        && !options.targets[0]
+            .to_str()
+            .is_some_and(|t| t.starts_with('!') || t.contains(['*', '?', '[', '{']))
+        && cwd.join(&options.targets[0]).is_file();
+
+    let mut outcomes = if requested_threads == 1 || single_explicit_file {
+        let files = paths::discover(&cwd, &options.targets)?;
+        let cache = ConfigCache::default();
+        files
+            .into_iter()
+            .map(|path| {
+                let outcome = format_file(&path, config, &cache, options.mode);
+                (path, outcome)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(requested_threads)
+            .stack_size(WORKER_STACK_BYTES)
+            .build()
+            .map_err(io::Error::other)?;
+        let cache = ConfigCache::default();
+        let results = Mutex::new(Vec::new());
+        let mode = options.mode;
+        let discover_result = pool.scope(|scope| {
+            paths::discover_with(&cwd, &options.targets, |path| {
+                let cache = &cache;
+                let results = &results;
+                scope.spawn(move |_| {
+                    let outcome = format_file(&path, config, cache, mode);
+                    results.lock().unwrap().push((path, outcome));
+                });
+            })
+        });
+        discover_result?;
+        let mut results = results.into_inner().unwrap();
+        results.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        results
+    };
+
+    if outcomes.is_empty() && !options.allow_empty {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "No .blade.php files matched the given paths.",
         ));
     }
 
-    let file_count = files.len();
+    let file_count = outcomes.len();
     let workers = worker_count(options.threads, file_count);
-    let outcomes = format_files(&files, config, options.mode, workers)?;
     let mut changed = false;
     let mut failed = false;
     let mut stdout = io::BufWriter::new(io::stdout().lock());
-    for (path, outcome) in files.iter().zip(outcomes) {
+    for (path, outcome) in outcomes.drain(..) {
         let display_path = path
             .strip_prefix(&cwd)
-            .unwrap_or(path)
+            .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
         match outcome {
@@ -292,7 +333,7 @@ fn run(options: Options) -> io::Result<ExitCode> {
                 writeln!(stdout, "{display_path}")?;
                 changed = true;
             }
-            Ok(FileOutcome::Skipped(reason)) => report_skip(path, &reason),
+            Ok(FileOutcome::Skipped(reason)) => report_skip(&path, &reason),
             Ok(_) => {}
             Err(error) => {
                 eprintln!("{display_path}: {error}");
@@ -314,25 +355,6 @@ fn run(options: Options) -> io::Result<ExitCode> {
     } else {
         0
     }))
-}
-
-fn format_files(
-    files: &[PathBuf],
-    config: Option<&Path>,
-    mode: Mode,
-    workers: usize,
-) -> io::Result<Vec<io::Result<FileOutcome>>> {
-    let cache = ConfigCache::default();
-    let format = |path: &PathBuf| format_file(path, config, &cache, mode);
-    if workers == 1 {
-        return Ok(files.iter().map(format).collect());
-    }
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .stack_size(WORKER_STACK_BYTES)
-        .build()
-        .map_err(io::Error::other)?;
-    Ok(pool.install(|| files.par_iter().with_max_len(1).map(format).collect()))
 }
 
 fn format_file(

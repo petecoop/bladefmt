@@ -4,12 +4,15 @@
 //! locates a node in the document IR. The printer receives the rendered Blade
 //! node with its actual width, and no anchor appears in the printed source.
 
-use std::{fmt::Write as _, ops::Range};
+use std::{fmt::Write as _, ops::Range, sync::LazyLock};
 
+use memchr::memmem;
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_formatter_core::{FormatElement, IndentWidth, LineMode};
 
 pub(crate) const ANCHOR: &str = "bFmtAst_";
+static ANCHOR_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(ANCHOR));
 
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -28,7 +31,7 @@ impl Layout {
     }
 
     pub(crate) fn source(&self, source: &str) -> Option<String> {
-        if self.nodes.is_empty() || source.contains(ANCHOR) {
+        if self.nodes.is_empty() || ANCHOR_FINDER.find(source.as_bytes()).is_some() {
             return None;
         }
         let mut output = String::with_capacity(source.len());
@@ -53,12 +56,14 @@ impl Layout {
         invalid: &mut bool,
         out: &mut ArenaVec<'a, FormatElement<'a>>,
     ) -> bool {
-        if text.len() < ANCHOR.len() || !text.contains(ANCHOR) {
+        if text.len() < ANCHOR.len() || ANCHOR_FINDER.find(text.as_bytes()).is_none() {
             return false;
         }
         let mut remaining = text;
         let mut rendered = String::new();
-        while let Some((before, marker)) = remaining.split_once(ANCHOR) {
+        while let Some(pos) = ANCHOR_FINDER.find(remaining.as_bytes()) {
+            let before = &remaining[..pos];
+            let marker = &remaining[pos + ANCHOR.len()..];
             let Some((index, next)) = marker.split_once('_') else {
                 *invalid = true;
                 return false;

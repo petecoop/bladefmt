@@ -366,19 +366,24 @@ impl<'a> SlotTags<'a> {
         {
             return false;
         }
-        // Only fast-path when no raw/comment/verbatim container could hide a slot tag.
-        if source.contains("<!--")
+        let has_opaque_container = source.contains("<!--")
             || source.contains("@verbatim")
             || contains_ascii_ignore_case(source, "<pre")
             || contains_ascii_ignore_case(source, "<textarea")
             || contains_ascii_ignore_case(source, "<script")
-            || contains_ascii_ignore_case(source, "<style")
-        {
-            return false;
-        }
+            || contains_ascii_ignore_case(source, "<style");
+        let opaque_ranges = if has_opaque_container {
+            opaque_container_ranges(source)
+        } else {
+            Vec::new()
+        };
         let mut stack: Vec<bool> = Vec::new();
         for capture in SLOT_TAGS.captures_iter(source) {
             let Some(whole) = capture.get(0) else { continue };
+            let start = whole.start();
+            if opaque_ranges.iter().any(|range| range.contains(&start)) {
+                return false;
+            }
             let Some(slash) = capture.get(1) else { continue };
             let Some(name) = capture.get(2) else { continue };
             let is_closing = !slash.is_empty();
@@ -447,6 +452,87 @@ impl<'a> SlotTags<'a> {
         restored.push_str(&source[copied..]);
         Some(restored)
     }
+}
+
+fn opaque_container_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = source.as_bytes();
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some(pos) = memchr::memchr2(b'<', b'@', &bytes[cursor..]) {
+        let start = cursor + pos;
+        let tail = &source[start..];
+        if tail.starts_with("<!--") {
+            let end = tail[4..]
+                .find("-->")
+                .map_or(source.len(), |i| start + 4 + i + 3);
+            ranges.push(start..end);
+            cursor = end;
+            continue;
+        }
+        if tail
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"@verbatim"))
+            && tail
+                .as_bytes()
+                .get(9)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        {
+            let end = tail[9..]
+                .find("@endverbatim")
+                .map_or(source.len(), |i| start + 9 + i + 12);
+            ranges.push(start..end);
+            cursor = end;
+            continue;
+        }
+        if let Some(tag) = ["script", "style", "pre", "textarea"].into_iter().find(|t| {
+            tail.as_bytes()
+                .get(1..1 + t.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(t.as_bytes()))
+                && tail
+                    .as_bytes()
+                    .get(1 + t.len())
+                    .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        }) {
+            if let Some(gt) = tail.find('>') {
+                if !tail[..gt].trim_end().ends_with('/') {
+                    let body_start = start + gt + 1;
+                    let close_needle = format!("</{tag}");
+                    let end = find_ascii_ignore_case(&source[body_start..], &close_needle)
+                        .and_then(|i| {
+                            let close_pos = body_start + i;
+                            source[close_pos..].find('>').map(|g| close_pos + g + 1)
+                        })
+                        .unwrap_or(source.len());
+                    ranges.push(start..end);
+                    cursor = end;
+                    continue;
+                }
+            }
+        }
+        cursor = start + 1;
+    }
+    ranges
+}
+
+fn find_ascii_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    let &first = needle.first()?;
+    let lower = first.to_ascii_lowercase();
+    let upper = first.to_ascii_uppercase();
+    let mut offset = 0;
+    while let Some(pos) = memchr::memchr2(lower, upper, &haystack[offset..]) {
+        let start = offset + pos;
+        if haystack
+            .get(start..start + needle.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
+        {
+            return Some(start);
+        }
+        offset = start + 1;
+    }
+    None
 }
 
 fn has_named_slot_tag(source: &str) -> bool {

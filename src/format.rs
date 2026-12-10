@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io;
+use std::sync::LazyLock;
 
+use memchr::memmem;
 use oxc_allocator::Allocator;
 use oxc_formatter_core::spec::{parse_front_matter, split_bom};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, HtmlishVariant, parse_for_format};
@@ -99,13 +101,23 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     }
 }
 
+fn has_component_tag(text: &str) -> bool {
+    static X_OPEN: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("<x-"));
+    static X_CLOSE: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("</x-"));
+    static LW_OPEN: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("<livewire:"));
+    static LW_CLOSE: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new("</livewire:"));
+    let bytes = text.as_bytes();
+    X_OPEN.find(bytes).is_some()
+        || X_CLOSE.find(bytes).is_some()
+        || LW_OPEN.find(bytes).is_some()
+        || LW_CLOSE.find(bytes).is_some()
+}
+
 fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
-    let has_component = |text: &str| {
-        ["<x-", "</x-", "<livewire:", "</livewire:"]
-            .iter()
-            .any(|prefix| text.contains(prefix))
-    };
-    if !has_blade_syntax(source) && !has_component(source) {
+    if !has_blade_syntax(source) && !has_component_tag(source) {
         return engine.format_html(source).map(FormatResult::Formatted);
     }
 
@@ -117,7 +129,7 @@ fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
             FormatResult::Formatted(format!("{preamble}{body}"))
         }
     };
-    let component = has_component(source);
+    let component = has_component_tag(source);
     if !preamble.is_empty() && !has_blade_syntax(source) && !component {
         return engine.format_html(source).map(with_preamble);
     }
@@ -256,6 +268,13 @@ const MARKER: &str = "blade-oxc-boundary";
 const STYLE_RULE_MARKER: &str = "<!--blade-oxc-boundary-css-";
 const SCRIPT_SOURCE_MARKER: &str = "data-bladefmt-src-";
 
+static BOUNDARY_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(MARKER));
+static INLINE_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(inline::MARKER));
+static SCRIPT_SOURCE_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(SCRIPT_SOURCE_MARKER));
+
 struct Boundary<'parsed, 'a> {
     line: Option<usize>,
     kind: BoundaryKind,
@@ -285,10 +304,15 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         component: bool,
     ) -> Result<Self, SkipReason> {
         let source = parsed.source;
-        if let Some(offset) = [MARKER, inline::MARKER, SCRIPT_SOURCE_MARKER]
-            .iter()
-            .filter_map(|marker| source.find(marker))
-            .min()
+        let source_bytes = source.as_bytes();
+        if let Some(offset) = [
+            BOUNDARY_MARKER_FINDER.find(source_bytes),
+            INLINE_MARKER_FINDER.find(source_bytes),
+            SCRIPT_SOURCE_MARKER_FINDER.find(source_bytes),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
         {
             return Err(SkipReason::new(
                 "source contains a reserved formatter marker",
@@ -671,7 +695,9 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 continue;
             }
             let comment = node.span.slice(parsed.source);
-            if !comment.contains(MARKER) {
+            if comment.len() < MARKER.len()
+                || BOUNDARY_MARKER_FINDER.find(comment.as_bytes()).is_none()
+            {
                 continue;
             }
             let Some(boundary) = self.boundaries.get_mut(parents.len()) else {
@@ -1255,7 +1281,7 @@ fn copy_to_marker<'a>(
 }
 
 fn append_html_line(output: &mut String, line: &str, newline: &str) -> Option<()> {
-    if line.len() >= MARKER.len() && line.contains(MARKER) {
+    if line.len() >= MARKER.len() && BOUNDARY_MARKER_FINDER.find(line.as_bytes()).is_some() {
         return None;
     }
     output.push_str(line);

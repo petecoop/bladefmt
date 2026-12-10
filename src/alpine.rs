@@ -1,5 +1,8 @@
 //! Alpine values are JS fragments. Insert their IR before the HTML document is
 //! printed so width, indentation and group IDs belong to the shared session.
+use std::sync::LazyLock;
+
+use memchr::memmem;
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
@@ -15,6 +18,8 @@ use crate::format::script::{self, BlockRole, CodeFragment};
 use crate::format::{INLINE_MARKER, fragment_index};
 
 const MARKER: &str = "bladefmt-alpine-value-";
+static MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(MARKER));
 
 pub(crate) struct Projection<'a> {
     pub source: String,
@@ -29,7 +34,7 @@ impl<'a> Projection<'a> {
         js: &JsFormatOptions,
         fragments: &[(usize, CodeFragment)],
     ) -> Option<Self> {
-        if source.contains(MARKER) || !has_potential_alpine(source) {
+        if MARKER_FINDER.find(source.as_bytes()).is_some() || !has_potential_alpine(source) {
             return None;
         }
         let allocator = session.allocator();
@@ -110,18 +115,22 @@ impl<'a> Projection<'a> {
             return None;
         }
         // Spans index Oxc's normalized source. Restore its envelope below.
-        let mut projected = source.to_owned();
-        for (start, end, marker) in replacements.into_iter().rev() {
-            projected.replace_range(start..end, &marker);
-        }
-        // parse_for_format blanks front matter and strips the BOM. Keep those
-        // outside the span edits rather than losing them in the projection.
-        if let Some(front_matter) = parsed.front_matter {
-            projected.replace_range(..front_matter.raw.len(), front_matter.raw);
-        }
+        let mut projected = String::with_capacity(source.len() + usize::from(has_bom) * 3);
         if has_bom {
-            projected.insert(0, '\u{feff}');
+            projected.push('\u{feff}');
         }
+        let mut copied = if let Some(front_matter) = parsed.front_matter {
+            projected.push_str(front_matter.raw);
+            front_matter.raw.len()
+        } else {
+            0
+        };
+        for (start, end, marker) in replacements {
+            projected.push_str(&source[copied..start]);
+            projected.push_str(&marker);
+            copied = end;
+        }
+        projected.push_str(&source[copied..]);
         Some(Self {
             source: projected,
             values,
@@ -149,7 +158,7 @@ impl<'a> Projection<'a> {
         }
         // An ignored attribute or element is emitted as one text run.
         // Restore its raw value without formatting it.
-        if !text.contains(MARKER) {
+        if MARKER_FINDER.find(text.as_bytes()).is_none() {
             return false;
         }
         let mut restored = text.to_owned();

@@ -9,6 +9,7 @@ use oxc_config::{
     GitignoreChecker, GlobSet, all_paths_have_vcs_boundary, configure_walk_builder,
     validate_glob_pattern,
 };
+use rustc_hash::FxHashSet;
 
 pub fn is_blade(path: &Path) -> bool {
     path.file_name()
@@ -16,6 +17,18 @@ pub fn is_blade(path: &Path) -> bool {
 }
 
 pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    discover_with(cwd, targets, |path| {
+        files.insert(path);
+    })?;
+    Ok(files)
+}
+
+pub fn discover_with(
+    cwd: &Path,
+    targets: &[PathBuf],
+    mut on_file: impl FnMut(PathBuf),
+) -> io::Result<()> {
     let mut explicit = BTreeSet::new();
     let mut patterns = Vec::new();
     let mut excludes = GitignoreBuilder::new(cwd);
@@ -61,7 +74,7 @@ pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>
     if explicit.is_empty() && patterns.is_empty() {
         explicit.insert(cwd.to_owned());
     }
-    let mut files = BTreeSet::new();
+    let mut seen = FxHashSet::default();
     let mut directories = Vec::new();
     for mut path in explicit {
         let metadata = match path.metadata() {
@@ -83,8 +96,8 @@ pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>
         }
         if metadata.is_dir() {
             directories.push(path);
-        } else if metadata.is_file() && is_blade(&path) {
-            files.insert(path);
+        } else if metadata.is_file() && is_blade(&path) && seen.insert(path.clone()) {
+            on_file(path);
         }
     }
 
@@ -105,7 +118,7 @@ pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>
     directories.retain(|directory| roots.contains(directory));
 
     let Some(first) = roots.first() else {
-        return Ok(files);
+        return Ok(());
     };
     let mut walk = WalkBuilder::new(first);
     for root in &roots[1..] {
@@ -138,16 +151,17 @@ pub fn discover(cwd: &Path, targets: &[PathBuf]) -> io::Result<BTreeSet<PathBuf>
         let in_directory = directories
             .iter()
             .any(|directory| path.starts_with(directory));
-        if in_directory
+        if (in_directory
             || path.strip_prefix(cwd).is_ok_and(|relative| {
                 globs.is_match(&relative.to_string_lossy())
                     || globs.is_match(&path.to_string_lossy())
-            })
+            }))
+            && seen.insert(path.clone())
         {
-            files.insert(path);
+            on_file(path);
         }
     }
-    Ok(files)
+    Ok(())
 }
 
 fn ignored_with_parents(matcher: &Gitignore, path: &Path, is_dir: bool) -> bool {

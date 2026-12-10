@@ -27,9 +27,7 @@ use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_span::SourceType;
 use serde::Deserialize;
 
-use crate::config_cache::{
-    ConfigCache, DEFAULT_TAILWIND_SORTER, MAGO_CONFIGS, OXFMT_CONFIGS,
-};
+use crate::config_cache::{ConfigCache, DEFAULT_TAILWIND_SORTER};
 use crate::editorconfig::LayoutSettings;
 use crate::php::PhpFormatter;
 use crate::tailwind;
@@ -77,24 +75,37 @@ impl Engine {
         explicit: Option<&Path>,
         cache: &ConfigCache,
     ) -> io::Result<Self> {
-        let path = std::path::absolute(path)?;
-        let layout = LayoutSettings::for_path_cached(&path, cache)?;
-        let config_path = match explicit {
-            Some(path) => Some(std::path::absolute(path)?),
-            None => cache.nearest(&path, OXFMT_CONFIGS)?,
+        let abs_buf;
+        let path = if path.is_absolute() {
+            path
+        } else {
+            abs_buf = std::path::absolute(path)?;
+            abs_buf.as_path()
         };
-        let mago_path = cache.nearest(&path, MAGO_CONFIGS)?;
-        let tailwind = cache.tailwind_sorter(&path)?;
-        let mut engine = if layout.is_none()
+        let dir_configs = cache.directory_configs(path)?;
+        let explicit_buf;
+        let config_path = match explicit {
+            Some(explicit_path) if explicit_path.is_absolute() => Some(explicit_path),
+            Some(explicit_path) => {
+                explicit_buf = std::path::absolute(explicit_path)?;
+                Some(explicit_buf.as_path())
+            }
+            None => dir_configs.oxfmt.as_deref(),
+        };
+        let mut engine = if !dir_configs.has_editorconfig
             && config_path.is_none()
-            && mago_path.is_none()
-            && Arc::ptr_eq(&tailwind, &DEFAULT_TAILWIND_SORTER)
+            && dir_configs.mago.is_none()
+            && Arc::ptr_eq(&dir_configs.tailwind, &DEFAULT_TAILWIND_SORTER)
         {
             DEFAULT_ENGINE.clone()
         } else {
-            let layout = layout.unwrap_or_default();
-            let mago = match mago_path {
-                Some(path) => Some(cache.mago_config(&path, |source| {
+            let layout = if dir_configs.has_editorconfig {
+                LayoutSettings::for_path_cached(path, cache)?.unwrap_or_default()
+            } else {
+                LayoutSettings::default()
+            };
+            let mago = match dir_configs.mago.as_deref() {
+                Some(mago_path) => Some(cache.mago_config(mago_path, |source| {
                     toml::from_str(source)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
                 })?),
@@ -102,15 +113,19 @@ impl Engine {
             };
             let oxfmt = match config_path {
                 Some(config_path) => {
-                    let parsed = cache.oxfmt_config(&config_path, ParsedOxfmtConfig::from_json)?;
-                    parsed.resolve(&path, &config_path)?
+                    let parsed = cache.oxfmt_config(config_path, ParsedOxfmtConfig::from_json)?;
+                    parsed.resolve(path, config_path)?
                 }
                 None => OxfmtConfig::default(),
             };
             let default_mago = MagoConfig::default();
-            oxfmt.into_engine(layout, mago.as_deref().unwrap_or(&default_mago), tailwind)
+            oxfmt.into_engine(
+                layout,
+                mago.as_deref().unwrap_or(&default_mago),
+                Arc::clone(&dir_configs.tailwind),
+            )
         };
-        engine.text_template = crate::format::text_template_for_path(&path);
+        engine.text_template = crate::format::text_template_for_path(path);
         Ok(engine)
     }
 

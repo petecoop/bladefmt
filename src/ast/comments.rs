@@ -1,4 +1,7 @@
 use std::ops::Range;
+use std::sync::LazyLock;
+
+use memchr::memmem;
 
 use super::template::{BoundaryText, split_line};
 
@@ -18,6 +21,11 @@ const IGNORE_REGIONS: [(&str, &str); 3] = [
 const IGNORE_FILE: &str = "bladefmt-ignore-file";
 
 pub(crate) fn has_ignore_file_marker(source: &str) -> bool {
+    static FINDER: LazyLock<memmem::Finder<'static>> =
+        LazyLock::new(|| memmem::Finder::new(IGNORE_FILE));
+    if FINDER.find(source.as_bytes()).is_none() {
+        return false;
+    }
     [("{{--", "--}}"), ("<!--", "-->")]
         .iter()
         .any(|(open, close)| {

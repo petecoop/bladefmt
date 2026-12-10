@@ -1,5 +1,8 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
+use memchr::memmem;
 use oxc_allocator::Allocator;
 use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
@@ -25,6 +28,33 @@ use crate::engine::Engine;
 use crate::php::PhpFormatter;
 
 pub(crate) const MARKER: &str = "bFmt_";
+static MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(MARKER));
+static IGNORE_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new("-ignore"));
+static ATTR_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new("__bladefmt_attribute_"));
+static STRING_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new("__bFs"));
+
+#[inline]
+fn contains_marker(text: &str) -> bool {
+    text.len() >= MARKER.len() && MARKER_FINDER.find(text.as_bytes()).is_some()
+}
+
+#[inline]
+fn split_once_marker(text: &str) -> Option<(&str, &str)> {
+    let pos = MARKER_FINDER.find(text.as_bytes())?;
+    Some((&text[..pos], &text[pos + MARKER.len()..]))
+}
+
+#[inline]
+fn has_ignore_marker(source: &str) -> bool {
+    IGNORE_FINDER.find(source.as_bytes()).is_some()
+        && ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
+            .iter()
+            .any(|marker| source.contains(marker))
+}
 
 pub(super) struct InlineProjection<'parsed, 'a> {
     fragments: &'parsed [Fragment<'a>],
@@ -118,7 +148,7 @@ impl QuotedAttribute<'_> {
         if self.quote == Quote::None {
             return None;
         }
-        let value = |multiline: bool| {
+        let render_single = || {
             let mut value = String::new();
             let mut fragments = Vec::new();
             for part in &self.parts {
@@ -126,14 +156,26 @@ impl QuotedAttribute<'_> {
                     AttributePart::Text(text) => value.push_str(text),
                     AttributePart::Echo { fragment, node, .. } => {
                         let cached = cached_php.get(*fragment).and_then(Option::as_deref);
-                        let single = || single_line_echo(node, engine, indent, cached);
-                        let echo = if multiline {
-                            let prefix = self.name.len() + 2 + value.chars().count();
-                            multiline_echo(node, engine, attribute_indent, prefix).or_else(single)
-                        } else {
-                            single()
-                        };
-                        value.push_str(&echo?);
+                        let echo = single_line_echo(node, engine, indent, cached)?;
+                        value.push_str(&echo);
+                        fragments.push(*fragment);
+                    }
+                }
+            }
+            Some((value, fragments))
+        };
+        let render_multiline = || {
+            let mut value = String::new();
+            let mut fragments = Vec::new();
+            for part in &self.parts {
+                match part {
+                    AttributePart::Text(text) => value.push_str(text),
+                    AttributePart::Echo { fragment, node, .. } => {
+                        let cached = cached_php.get(*fragment).and_then(Option::as_deref);
+                        let prefix = self.name.len() + 2 + value.chars().count();
+                        let echo = multiline_echo(node, engine, attribute_indent, prefix, cached)
+                            .or_else(|| single_line_echo(node, engine, indent, cached))?;
+                        value.push_str(&echo);
                         fragments.push(*fragment);
                     }
                 }
@@ -146,9 +188,9 @@ impl QuotedAttribute<'_> {
             let width = indent + self.name.len() + value.chars().count() + 3;
             width <= php.settings.print_width
         };
-        let (value, fragments) = value(false)
+        let (value, fragments) = render_single()
             .filter(|(value, _)| fits_on_broken_tag_line(value))
-            .or_else(|| value(true))?;
+            .or_else(render_multiline)?;
         // Match the ordinary HTML printer's quote preference when both
         // delimiters are safe. Escaping PHP quotes would change its source.
         let quote = match (value.contains('"'), value.contains('\'')) {
@@ -173,7 +215,13 @@ fn single_line_echo(
     (!output.contains(['\r', '\n'])).then_some(output)
 }
 
-fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize) -> Option<String> {
+fn multiline_echo(
+    echo: &Echo<'_>,
+    engine: &Engine,
+    indent: &str,
+    prefix: usize,
+    cached: Option<&str>,
+) -> Option<String> {
     if echo.kind.is_client() || echo.source.contains('\r') {
         return None;
     }
@@ -182,9 +230,15 @@ fn multiline_echo(echo: &Echo<'_>, engine: &Engine, indent: &str, prefix: usize)
     let levels = (prefix + open.len() + 1).div_ceil(php.settings.tab_width.max(1));
     let depth = php.depth(indent) + levels;
     let print_width = php.settings.print_width;
-    let remaining_width = print_width.saturating_sub(depth * php.settings.tab_width.max(1));
+    let indent_cols = depth * php.settings.tab_width.max(1);
+    let remaining_width = print_width.saturating_sub(indent_cols);
     let too_narrow_to_break = remaining_width < print_width / 3;
     if too_narrow_to_break {
+        return None;
+    }
+    if let Some(formatted) = cached
+        && indent_cols + formatted.len() + 6 <= print_width
+    {
         return None;
     }
     let measured = php.indent(depth);
@@ -304,7 +358,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         boundary_deltas: &[(usize, isize)],
         php: &PhpFormatter,
     ) -> Option<String> {
-        if self.is_empty() || !html.contains(MARKER) {
+        if self.is_empty() || !contains_marker(html) {
             return None;
         }
         let mut elements: Vec<_> = masked_root
@@ -321,7 +375,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let mut padding = self.padding.clone();
         let mut cached_php = vec![None; self.fragments.len()];
         let mut remaining_masked = masked_source;
-        while let Some((before, marker)) = remaining_masked.split_once(MARKER) {
+        while let Some((before, marker)) = split_once_marker(remaining_masked) {
             let start = masked_source.len() - remaining_masked.len() + before.len();
             let (index, rest) = fragment_index(marker)?;
             let fragment = self.fragments.get(index)?;
@@ -360,7 +414,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         }
         let mut output = String::with_capacity(html.len());
         let mut remaining = html;
-        while let Some((before, marker)) = remaining.split_once(MARKER) {
+        while let Some((before, marker)) = split_once_marker(remaining) {
             let (index, rest) = fragment_index(marker)?;
             let filler = rest.get(..self.padding[index])?;
             if !filler.bytes().all(|byte| byte == b'_') {
@@ -418,11 +472,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     /// printer. The old restoration path still handles mixed or multiline values.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn ast_layout(&self, source: &str, engine: &Engine) -> Option<Layout> {
-        if !self.has_echoes()
-            || ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
-                .iter()
-                .any(|marker| source.contains(marker))
-        {
+        if !self.has_echoes() || has_ignore_marker(source) {
             return None;
         }
         let allocator = Allocator::default();
@@ -438,18 +488,14 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         root: &Root<'_>,
         engine: &Engine,
     ) -> Option<Layout> {
-        if !self.has_echoes()
-            || ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
-                .iter()
-                .any(|marker| source.contains(marker))
-        {
+        if !self.has_echoes() || has_ignore_marker(source) {
             return None;
         }
         let mut layout = Layout::default();
         for node in &root.nodes {
             match &node.kind {
                 NodeKind::Element(element) => {
-                    if !element.start_tag.slice(source).contains(MARKER)
+                    if !contains_marker(element.start_tag.slice(source))
                         || !matches!(element.namespace, Namespace::Html | Namespace::Svg)
                     {
                         continue;
@@ -471,7 +517,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                             continue;
                         };
                         let content = value.span.slice(source);
-                        if !content.contains(MARKER) || content.contains(['&', '\r', '\n']) {
+                        if !contains_marker(content) || content.contains(['&', '\r', '\n']) {
                             continue;
                         }
                         let sorted;
@@ -507,7 +553,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 NodeKind::Text(_) => {
                     let text = node.span.slice(source);
                     let Some(parent) = node.parent else { continue };
-                    if !text.contains(MARKER) || !normal_markup_context(root, parent, true) {
+                    if !contains_marker(text) || !normal_markup_context(root, parent, true) {
                         continue;
                     }
                     let Some(parts) = self.echo_parts(text) else {
@@ -546,7 +592,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         'a: 's,
     {
         let mut parts = Vec::new();
-        while let Some((before, marker)) = text.split_once(MARKER) {
+        while let Some((before, marker)) = split_once_marker(text) {
             let (index, rest) = fragment_index(marker)?;
             let Fragment::Echo(echo) = self.fragments.get(index)? else {
                 return None;
@@ -629,7 +675,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             match &node.kind {
                 NodeKind::Text(_) => {
                     let text = node.span.slice(source);
-                    if !text.contains(MARKER) {
+                    if !contains_marker(text) {
                         continue;
                     }
                     let parent = node.parent.unwrap();
@@ -677,7 +723,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     }
                 }
                 NodeKind::Element(element) => {
-                    if !element.start_tag.slice(source).contains(MARKER) {
+                    if !contains_marker(element.start_tag.slice(source)) {
                         continue;
                     }
                     let parent = node.parent.unwrap();
@@ -743,12 +789,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     // Keep source attributes for the ambiguous-quote fallback, and hide each
     // JS literal whose delimiter and escapes depend on unknown echo output.
     pub fn check_protected_markers(&self, html: &str) -> bool {
-        const PREFIX: &str = "__bFs";
-        !html.contains(PREFIX)
-            && !html.contains("__bladefmt_attribute_")
+        let bytes = html.as_bytes();
+        STRING_MARKER_FINDER.find(bytes).is_none()
+            && ATTR_MARKER_FINDER.find(bytes).is_none()
             && !self.fragments.iter().any(|fragment| {
-                let source = fragment.source();
-                source.contains(PREFIX) || source.contains("__bladefmt_attribute_")
+                let bytes = fragment.source().as_bytes();
+                STRING_MARKER_FINDER.find(bytes).is_some()
+                    || ATTR_MARKER_FINDER.find(bytes).is_some()
             })
     }
 
@@ -768,17 +815,20 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let js_allocator = Allocator::default();
         for node in &parsed.nodes {
             if let NodeKind::Element(element) = &node.kind {
-                for attribute in &element.attributes {
-                    if let Some(value) = attribute.value
-                        && value.span.slice(html).contains(MARKER)
-                    {
-                        let text = attribute.span().slice(html);
-                        let marker = format!("__bladefmt_attribute_{}__", self.attributes.len());
-                        let preserved = Preserved {
-                            unquoted: value.quote == Quote::None,
-                            ..self.preserve(text, marker)?
-                        };
-                        self.attributes.push(preserved);
+                if contains_marker(element.start_tag.slice(html)) {
+                    for attribute in &element.attributes {
+                        if let Some(value) = attribute.value
+                            && contains_marker(value.span.slice(html))
+                        {
+                            let text = attribute.span().slice(html);
+                            let marker =
+                                format!("__bladefmt_attribute_{}__", self.attributes.len());
+                            let preserved = Preserved {
+                                unquoted: value.quote == Quote::None,
+                                ..self.preserve(text, marker)?
+                            };
+                            self.attributes.push(preserved);
+                        }
                     }
                 }
             }
@@ -793,7 +843,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 continue;
             }
             let body = node.span.slice(html);
-            if !body.contains(MARKER) {
+            if !contains_marker(body) {
                 continue;
             }
             let Some(source_type) = script_type(element, html, false) else {
@@ -931,14 +981,24 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             consumed.extend_from_slice(&escapes.fragments);
         }
         let mut preserved = Vec::new();
-        for item in self.strings.iter().chain(&self.attributes) {
+        for item in &self.strings {
             let count = html.matches(&item.marker).count();
-            if count > 1 || (count == 0 && self.strings.iter().any(|s| s.marker == item.marker)) {
+            if count != 1 {
                 return None;
             }
-            if count == 1 {
-                consumed.extend_from_slice(&item.fragments);
-                preserved.push(item);
+            consumed.extend_from_slice(&item.fragments);
+            preserved.push(item);
+        }
+        if !self.attributes.is_empty() && ATTR_MARKER_FINDER.find(html.as_bytes()).is_some() {
+            for item in &self.attributes {
+                let count = html.matches(&item.marker).count();
+                if count > 1 {
+                    return None;
+                }
+                if count == 1 {
+                    consumed.extend_from_slice(&item.fragments);
+                    preserved.push(item);
+                }
             }
         }
         let mut restored = self.restore_fragments(html, engine, newline, true, &consumed)?;
@@ -958,13 +1018,13 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         Some(restored)
     }
 
-    pub fn restore_quotes(
+    pub fn restore_quotes<'h>(
         &self,
-        html: &str,
+        html: &'h str,
         engine: &Engine,
         newline: &str,
         rendered: &[usize],
-    ) -> Option<String> {
+    ) -> Option<Cow<'h, str>> {
         if self.attributes.iter().all(|attribute| {
             !attribute.unquoted
                 && attribute
@@ -972,13 +1032,12 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     .iter()
                     .all(|fragment| rendered.contains(fragment))
         }) {
-            return Some(html.to_owned());
+            return Some(Cow::Borrowed(html));
         }
-        let mut html = html.to_owned();
         // Inspect values after restoring PHP, before committing to the HTML
         // printer's delimiter. A placeholder alone cannot inform this choice.
         let allocator = Allocator::default();
-        let parsed = HtmlParser::new(&allocator, &html, Dialect::Xhtml)
+        let parsed = HtmlParser::new(&allocator, html, Dialect::Xhtml)
             .parse()
             .ok()?;
         let mut quotes = Vec::new();
@@ -986,22 +1045,25 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             let NodeKind::Element(element) = &node.kind else {
                 continue;
             };
+            if !contains_marker(element.start_tag.slice(html)) {
+                continue;
+            }
             for attribute in &element.attributes {
                 let Some(value) = attribute.value else {
                     continue;
                 };
-                let text = value.span.slice(&html);
-                if value.quote == Quote::None || !text.contains(MARKER) {
+                let text = value.span.slice(html);
+                if value.quote == Quote::None || !contains_marker(text) {
                     continue;
                 }
                 // Quoting an unquoted echo can change how its output splits into attributes.
-                if let Some(original) = self.preserved_attribute(attribute.span().slice(&html))
+                if let Some(original) = self.preserved_attribute(attribute.span().slice(html))
                     && original.unquoted
                 {
                     quotes.push((
                         attribute.span().start as usize,
                         attribute.span().end as usize,
-                        original.marker.clone(),
+                        Cow::Borrowed(original.marker.as_str()),
                     ));
                     continue;
                 }
@@ -1013,34 +1075,43 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 };
                 let alternate = if preferred == '"' { '\'' } else { '"' };
                 let quote = if !restored.contains(preferred) {
-                    preferred
+                    continue;
                 } else if !restored.contains(alternate) {
                     alternate
                 } else {
-                    let item = self.preserved_attribute(attribute.span().slice(&html))?;
+                    let item = self.preserved_attribute(attribute.span().slice(html))?;
                     quotes.push((
                         attribute.span().start as usize,
                         attribute.span().end as usize,
-                        item.marker.clone(),
+                        Cow::Borrowed(item.marker.as_str()),
                     ));
                     continue;
                 };
+                let quote_str = if quote == '"' { "\"" } else { "'" };
                 quotes.push((
                     value.span.start as usize - 1,
                     value.span.start as usize,
-                    quote.to_string(),
+                    Cow::Borrowed(quote_str),
                 ));
                 quotes.push((
                     value.span.end as usize,
                     value.span.end as usize + 1,
-                    quote.to_string(),
+                    Cow::Borrowed(quote_str),
                 ));
             }
         }
-        for (start, end, replacement) in quotes.into_iter().rev() {
-            html.replace_range(start..end, &replacement);
+        if quotes.is_empty() {
+            return Some(Cow::Borrowed(html));
         }
-        Some(html)
+        let mut out = String::with_capacity(html.len());
+        let mut copied = 0;
+        for (start, end, replacement) in quotes {
+            out.push_str(&html[copied..start]);
+            out.push_str(&replacement);
+            copied = end;
+        }
+        out.push_str(&html[copied..]);
+        Some(Cow::Owned(out))
     }
 
     fn restore_fragments(
@@ -1059,7 +1130,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 return None;
             }
         }
-        while let Some((before, marker)) = html.split_once(MARKER) {
+        while let Some((before, marker)) = split_once_marker(html) {
             let (index, rest) = fragment_index(marker)?;
             if std::mem::replace(found.get_mut(index)?, true) {
                 return None;

@@ -128,10 +128,9 @@ impl PhpFormatter {
     }
 
     fn fast_echo(&self, expression: &str, depth: usize) -> Option<String> {
-        if depth * self.settings.tab_width + expression.len() + 6 > self.settings.print_width {
-            return None;
-        }
-        is_simple_php_expr(expression, &self.settings).then(|| expression.to_owned())
+        let formatted = format_simple_expr(expression, &self.settings)?;
+        (depth * self.settings.tab_width + formatted.len() + 6 <= self.settings.print_width)
+            .then_some(formatted)
     }
 
     fn fast_arguments(
@@ -142,30 +141,29 @@ impl PhpFormatter {
         depth: usize,
     ) -> Option<String> {
         let inner = source.strip_prefix('(')?.strip_suffix(')')?.trim();
-        let overhead = directive.len() + 4;
-        if depth * self.settings.tab_width + inner.len() + overhead > self.settings.print_width {
+        if inner.is_empty() || inner.ends_with(',') {
             return None;
         }
-        match control {
-            None => is_simple_php_expr(inner, &self.settings).then(|| format!("({inner})")),
+        let overhead = directive.len() + 4;
+        let formatted = match control {
+            None => format_simple_arg_list(inner, &self.settings)?,
             Some("foreach") => {
                 let (iter, binding) = inner.split_once(" as ")?;
-                let iter = iter.trim_end();
+                let iter = format_simple_atom(iter.trim_end(), &self.settings, 0)?;
                 let binding = binding.trim_start();
-                if !is_simple_var_or_prop(iter) {
-                    return None;
-                }
                 if let Some((key, value)) = binding.split_once("=>") {
                     let key = key.trim_end();
                     let value = value.trim_start();
                     (is_simple_var(key) && is_simple_var(value))
-                        .then(|| format!("({iter} as {key} => {value})"))
+                        .then(|| format!("{iter} as {key} => {value}"))?
                 } else {
-                    is_simple_var(binding).then(|| format!("({iter} as {binding})"))
+                    is_simple_var(binding).then(|| format!("{iter} as {binding}"))?
                 }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        (depth * self.settings.tab_width + formatted.len() + overhead <= self.settings.print_width)
+            .then(|| format!("({formatted})"))
     }
 
     pub fn depth(&self, indent: &str) -> usize {
@@ -273,16 +271,100 @@ fn is_php_ident(text: &str) -> bool {
             .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn is_php_keyword_ident(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "exit"
+            | "die"
+            | "eval"
+            | "array"
+            | "list"
+            | "match"
+            | "fn"
+            | "function"
+            | "clone"
+            | "print"
+            | "include"
+            | "include_once"
+            | "require"
+            | "require_once"
+            | "declare"
+            | "switch"
+            | "if"
+            | "elseif"
+            | "for"
+            | "foreach"
+            | "while"
+            | "catch"
+            | "return"
+            | "yield"
+            | "throw"
+            | "new"
+            | "echo"
+            | "unset"
+            | "isset"
+            | "empty"
+            | "class"
+            | "interface"
+            | "trait"
+            | "enum"
+            | "namespace"
+            | "use"
+            | "const"
+            | "var"
+            | "public"
+            | "private"
+            | "protected"
+            | "static"
+            | "abstract"
+            | "final"
+            | "readonly"
+            | "extends"
+            | "implements"
+            | "global"
+            | "goto"
+            | "try"
+            | "finally"
+            | "default"
+            | "case"
+            | "break"
+            | "continue"
+            | "do"
+            | "else"
+            | "endif"
+            | "endfor"
+            | "endforeach"
+            | "endwhile"
+            | "endswitch"
+            | "enddeclare"
+            | "and"
+            | "or"
+            | "xor"
+            | "instanceof"
+            | "insteadof"
+            | "as"
+            | "callable"
+            | "iterable"
+            | "self"
+            | "parent"
+            | "true"
+            | "false"
+            | "null"
+    )
+}
+
 fn is_simple_var(text: &str) -> bool {
     text.strip_prefix('$').is_some_and(is_php_ident)
 }
 
-fn is_simple_var_or_prop(text: &str) -> bool {
-    let mut parts = text.split("->");
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    is_simple_var(first) && parts.all(is_php_ident)
+fn is_simple_uint(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() == 1 && bytes[0].is_ascii_digit())
+        || (bytes.len() > 1
+            && bytes.len() <= 18
+            && matches!(bytes[0], b'1'..=b'9')
+            && bytes[1..].iter().all(u8::is_ascii_digit))
 }
 
 fn is_simple_single_quoted_string(text: &str) -> bool {
@@ -295,11 +377,310 @@ fn is_simple_single_quoted_string(text: &str) -> bool {
             .all(|&byte| (0x20..=0x7E).contains(&byte) && !matches!(byte, b'\'' | b'"' | b'\\'))
 }
 
-fn is_simple_php_expr(text: &str, settings: &FormatSettings) -> bool {
-    is_simple_var_or_prop(text)
-        || (!settings.space_after_logical_not_unary_prefix_operator
-            && text.strip_prefix('!').is_some_and(is_simple_var_or_prop))
-        || (settings.single_quote && is_simple_single_quoted_string(text))
+fn split_top_level_commas(text: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let bytes = text.as_bytes();
+    let mut in_quote = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_quote {
+            if byte == b'\\' {
+                return None;
+            }
+            if byte == b'\'' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' => in_quote = true,
+            b'"' | b'{' | b'}' => return None,
+            b'(' => paren += 1,
+            b')' => paren = paren.checked_sub(1)?,
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.checked_sub(1)?,
+            b',' if paren == 0 && bracket == 0 => {
+                parts.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quote || paren != 0 || bracket != 0 {
+        return None;
+    }
+    parts.push(text[start..].trim());
+    Some(parts)
+}
+
+fn format_simple_arg_list(text: &str, settings: &FormatSettings) -> Option<String> {
+    let parts = split_top_level_commas(text)?;
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    for (index, part) in parts.into_iter().enumerate() {
+        if part.is_empty() {
+            return None;
+        }
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format_simple_expr(part, settings)?);
+    }
+    Some(out)
+}
+
+fn format_call_args(args: &str, settings: &FormatSettings, depth: usize) -> Option<String> {
+    let args = args.trim();
+    if args.is_empty() {
+        return Some(String::new());
+    }
+    if depth >= 2 || args.ends_with(',') {
+        return None;
+    }
+    let parts = split_top_level_commas(args)?;
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut out = String::with_capacity(args.len());
+    for (index, part) in parts.into_iter().enumerate() {
+        if part.is_empty() {
+            return None;
+        }
+        if index > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format_simple_atom(part, settings, depth + 1)?);
+    }
+    Some(out)
+}
+
+fn format_simple_atom(text: &str, settings: &FormatSettings, depth: usize) -> Option<String> {
+    if text.is_empty() || text.contains(['\r', '\n', '\t', '"', '\\', '/', '#', '?']) {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix('!') {
+        if settings.space_after_logical_not_unary_prefix_operator || rest.starts_with('!') {
+            return None;
+        }
+        let inner = format_simple_chain(rest, settings, depth)?;
+        return Some(format!("!{inner}"));
+    }
+    if settings.single_quote && is_simple_single_quoted_string(text) {
+        return Some(text.to_owned());
+    }
+    if is_simple_uint(text) {
+        return Some(text.to_owned());
+    }
+    if !settings.uppercase_literal_keyword && matches!(text, "true" | "false" | "null") {
+        return Some(text.to_owned());
+    }
+    format_simple_chain(text, settings, depth)
+}
+
+fn format_simple_chain(text: &str, settings: &FormatSettings, depth: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor;
+    let mut calls = 0usize;
+
+    if bytes.first() == Some(&b'$') {
+        let end = 1 + bytes[1..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count();
+        let var = &text[..end];
+        if !is_simple_var(var) {
+            return None;
+        }
+        out.push_str(var);
+        cursor = end;
+    } else {
+        let name_end = bytes
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+            .count();
+        let name = &text[..name_end];
+        if !is_php_ident(name) || is_php_keyword_ident(name) || bytes.get(name_end) != Some(&b'(')
+        {
+            return None;
+        }
+        let close = find_matching_paren(text, name_end)?;
+        let args = format_call_args(&text[name_end + 1..close], settings, depth)?;
+        out.push_str(name);
+        out.push('(');
+        out.push_str(&args);
+        out.push(')');
+        cursor = close + 1;
+        calls += 1;
+    }
+
+    while cursor < bytes.len() {
+        if bytes[cursor..].starts_with(b"->") {
+            let member_start = cursor + 2;
+            let member_len = bytes[member_start..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count();
+            let member = &text[member_start..member_start + member_len];
+            if !is_php_ident(member) {
+                return None;
+            }
+            out.push_str("->");
+            out.push_str(member);
+            cursor = member_start + member_len;
+            if bytes.get(cursor) == Some(&b'(') {
+                calls += 1;
+                if calls > 2 {
+                    return None;
+                }
+                let close = find_matching_paren(text, cursor)?;
+                let args = format_call_args(&text[cursor + 1..close], settings, depth)?;
+                out.push('(');
+                out.push_str(&args);
+                out.push(')');
+                cursor = close + 1;
+            }
+        } else if bytes[cursor] == b'[' {
+            let close = cursor + 1 + memchr::memchr(b']', &bytes[cursor + 1..])?;
+            let key = &text[cursor + 1..close];
+            if !(is_simple_var(key)
+                || is_simple_uint(key)
+                || (settings.single_quote && is_simple_single_quoted_string(key)))
+            {
+                return None;
+            }
+            out.push('[');
+            out.push_str(key);
+            out.push(']');
+            cursor = close + 1;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn find_matching_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    for (index, &byte) in bytes.iter().enumerate().skip(open) {
+        if in_quote {
+            if byte == b'\\' {
+                return None;
+            }
+            if byte == b'\'' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match byte {
+            b'\'' => in_quote = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_top_level_binary_op(text: &str) -> Option<(usize, &'static str)> {
+    const OPS: &[&str] = &[
+        "===", "!==", "==", "!=", ">=", "<=", "??", "&&", "||", ">", "<",
+    ];
+    let bytes = text.as_bytes();
+    let mut in_quote = false;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut found = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_quote {
+            if byte == b'\\' {
+                return None;
+            }
+            if byte == b'\'' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'\'' => {
+                in_quote = true;
+                i += 1;
+            }
+            b'"' | b'{' | b'}' => return None,
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.checked_sub(1)?;
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.checked_sub(1)?;
+                i += 1;
+            }
+            _ if paren == 0 && bracket == 0 => {
+                if bytes[i..].starts_with(b"->") || bytes[i..].starts_with(b"=>") {
+                    i += 2;
+                    continue;
+                }
+                if let Some(&op) = OPS.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    // Reject `<=>`, `<>`, `<<`, `>>`, `?.`, etc.
+                    if matches!(op, ">" | "<")
+                        && bytes
+                            .get(i + 1)
+                            .is_some_and(|&next| matches!(next, b'=' | b'>' | b'<'))
+                    {
+                        return None;
+                    }
+                    found = Some((i, op));
+                    i += op.len();
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if in_quote || paren != 0 || bracket != 0 {
+        return None;
+    }
+    found
+}
+
+fn format_simple_expr(text: &str, settings: &FormatSettings) -> Option<String> {
+    if text.is_empty() || text.contains(['\r', '\n', '\t', '"', '\\', '/', '#']) {
+        return None;
+    }
+    if let Some((op_pos, op)) = find_top_level_binary_op(text) {
+        let lhs = text[..op_pos].trim_end();
+        let rhs = text[op_pos + op.len()..].trim_start();
+        let lhs = format_simple_atom(lhs, settings, 0)?;
+        let rhs = format_simple_atom(rhs, settings, 0)?;
+        return Some(format!("{lhs} {op} {rhs}"));
+    }
+    format_simple_atom(text, settings, 0)
 }
 
 fn lexer(source: &str) -> Lexer<'_> {

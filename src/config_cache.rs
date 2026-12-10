@@ -27,6 +27,13 @@ pub(crate) struct ParsedEditorConfig {
     sections: Vec<Section>,
 }
 
+pub(crate) struct DirectoryConfigs {
+    pub(crate) has_editorconfig: bool,
+    pub(crate) oxfmt: Option<PathBuf>,
+    pub(crate) mago: Option<PathBuf>,
+    pub(crate) tailwind: Arc<tailwind::Sorter>,
+}
+
 /// Shares configuration file lookups between formatters.
 ///
 /// Use one cache for a single formatting run over many templates. Files that
@@ -34,6 +41,7 @@ pub(crate) struct ParsedEditorConfig {
 #[derive(Default)]
 pub struct ConfigCache {
     nearest: RwLock<FxHashMap<&'static str, FxHashMap<PathBuf, Option<PathBuf>>>>,
+    directories: RwLock<FxHashMap<PathBuf, Arc<DirectoryConfigs>>>,
     sources: RwLock<FxHashMap<PathBuf, Arc<str>>>,
     tailwind: RwLock<FxHashMap<PathBuf, Arc<tailwind::Sorter>>>,
     editorconfig: RwLock<FxHashMap<PathBuf, Arc<ParsedEditorConfig>>>,
@@ -50,6 +58,28 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 impl ConfigCache {
+    pub(crate) fn directory_configs(&self, path: &Path) -> io::Result<Arc<DirectoryConfigs>> {
+        if let Some(parent) = path.parent()
+            && let Some(cached) = read_lock(&self.directories).get(parent)
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let has_editorconfig = self.nearest(path, EDITORCONFIGS)?.is_some();
+        let oxfmt = self.nearest(path, OXFMT_CONFIGS)?;
+        let mago = self.nearest(path, MAGO_CONFIGS)?;
+        let tailwind = self.tailwind_sorter(path)?;
+        let resolved = Arc::new(DirectoryConfigs {
+            has_editorconfig,
+            oxfmt,
+            mago,
+            tailwind,
+        });
+        if let Some(parent) = path.parent() {
+            write_lock(&self.directories).insert(parent.to_owned(), Arc::clone(&resolved));
+        }
+        Ok(resolved)
+    }
+
     /// Find the closest ancestor directory of `path` that holds one of `filenames`.
     pub(crate) fn nearest(
         &self,
