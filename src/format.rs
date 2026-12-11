@@ -26,6 +26,7 @@ use crate::engine::{Engine, MarkupContext};
 mod blade_only;
 mod comments;
 mod component;
+mod dynamic_tags;
 mod echo;
 mod embedded;
 mod fallback;
@@ -464,7 +465,22 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 }
                 _ => None,
             })?;
-        let name = open_element.name.slice(parsed.source);
+        let raw_name = open_element.name.slice(parsed.source);
+        if raw_name.contains(MARKER) {
+            return None;
+        }
+        let name: Cow<'_, str> = if raw_name.contains(inline::MARKER) {
+            let restored = self.inline.restore_raw(raw_name);
+            if restored.contains(inline::MARKER)
+                || restored.contains(['\r', '\n'])
+                || restored.len() > 80
+            {
+                return None;
+            }
+            Cow::Owned(restored)
+        } else {
+            Cow::Borrowed(raw_name)
+        };
         let element_start = open_element.start_tag.start as usize;
         let element = match location(element_start) {
             Some(line) => format!("`<{name}>` opened on line {line}"),
@@ -544,9 +560,20 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 .map(|label| (label.offset() as usize, label.len() as usize));
             let snippet = label
                 .and_then(|(offset, len)| masked.get(offset..offset + len))
-                .filter(|text| text.len() <= 80 && !text.contains(['\r', '\n']))
-                .filter(|text| !text.contains(MARKER) && !text.contains(inline::MARKER));
-            let mut message = html_error_message(&error.to_string(), snippet);
+                .filter(|text| !text.contains(MARKER))
+                .map(|text| {
+                    if text.contains(inline::MARKER) {
+                        Cow::Owned(self.inline.restore_raw(text))
+                    } else {
+                        Cow::Borrowed(text)
+                    }
+                })
+                .filter(|text| {
+                    text.len() <= 80
+                        && !text.contains(['\r', '\n'])
+                        && !text.contains(inline::MARKER)
+                });
+            let mut message = html_error_message(&error.to_string(), snippet.as_deref());
             if let Some((offset, _)) = label
                 && error.to_string().contains("unexpected end tag")
                 && let Some(hint) = self.unclosed_element_hint(masked, offset, location)
@@ -722,12 +749,32 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             let opening = related_opening(boundary.kind);
             if !record_parent(boundary, &mut parents, parent) {
                 let line = boundary.line;
-                let opener =
-                    opening.and_then(|index| self.boundaries.get(index)?.directive_source());
+                let current = boundary.directive_source().map(str::to_owned);
+                let opener_boundary = opening.and_then(|index| self.boundaries.get(index));
+                let opener = opener_boundary.and_then(Boundary::directive_source);
+                let opener_line = opener_boundary.and_then(|boundary| boundary.line);
+                let open_parent = opening.and_then(|index| parents.get(index).copied());
+                let element_note =
+                    crossing_element_note(parsed.root, parsed.source, &self.inline, open_parent, parent, location);
                 let message = match opener {
-                    Some(opener) => format!(
-                        "Blade branches cross HTML tag boundaries; `{opener}` and this directive are in different HTML elements"
-                    ),
+                    Some(opener) => {
+                        let opener_ref = match opener_line {
+                            Some(opener_line) => format!("`{opener}` (line {opener_line})"),
+                            None => format!("`{opener}`"),
+                        };
+                        let current_ref = match current {
+                            Some(current) => format!("`{current}`"),
+                            None => "this directive".to_owned(),
+                        };
+                        match element_note {
+                            Some(note) => format!(
+                                "Blade branches cross HTML tag boundaries; {opener_ref} and {current_ref} are in different HTML elements ({note})"
+                            ),
+                            None => format!(
+                                "Blade branches cross HTML tag boundaries; {opener_ref} and {current_ref} are in different HTML elements"
+                            ),
+                        }
+                    }
                     None => "Blade branches cross HTML tag boundaries".to_owned(),
                 };
                 return Err(SkipReason::new(message, line));
@@ -756,21 +803,34 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
                 }
             }
         }
-        let Some(validated) = self
+        let validated = match self
             .inline
             .validate(parsed.root, parsed.source, &embedded_bodies)
-            .filter(|_| parents.len() == self.boundaries.len() && style_rules == self.style_rules)
-        else {
-            if let Some(offset) = self
-                .inline
-                .unquoted_block_directive(parsed.root, parsed.source)
+        {
+            Ok(validated)
+                if parents.len() == self.boundaries.len() && style_rules == self.style_rules =>
             {
-                return Err(SkipReason::new(
-                    "Blade block directive in an unquoted attribute value; quote the value",
-                    location(offset),
-                ));
+                validated
             }
-            return Err(issue(None));
+            Ok(_) => {
+                let line = self
+                    .boundaries
+                    .get(parents.len())
+                    .and_then(|boundary| boundary.line);
+                return Err(issue(line));
+            }
+            Err((offset, message)) => {
+                if let Some(offset) = self
+                    .inline
+                    .unquoted_block_directive(parsed.root, parsed.source)
+                {
+                    return Err(SkipReason::new(
+                        "Blade block directive in an unquoted attribute value; quote the value",
+                        location(offset),
+                    ));
+                }
+                return Err(SkipReason::new(message, offset.and_then(location)));
+            }
         };
         self.inline.use_validated(validated);
         if !replacements.is_empty() {
@@ -1199,6 +1259,63 @@ fn html_error_message(error: &str, snippet: Option<&str>) -> String {
     }
 }
 
+fn crossing_element_note(
+    root: &Root<'_>,
+    source: &str,
+    inline: &InlineProjection<'_, '_>,
+    open_parent: Option<NodeId>,
+    current_parent: NodeId,
+    location: impl Fn(usize) -> Option<usize>,
+) -> Option<String> {
+    let format_tag = |id: NodeId| -> Option<(String, Option<usize>)> {
+        let NodeKind::Element(element) = &root[id].kind else {
+            return None;
+        };
+        let raw_name = element.name.slice(source);
+        if raw_name.contains(MARKER) {
+            return None;
+        }
+        let name = if raw_name.contains(inline::MARKER) {
+            let restored = inline.restore_raw(raw_name);
+            if restored.contains(inline::MARKER)
+                || restored.contains(['\r', '\n'])
+                || restored.len() > 80
+            {
+                return None;
+            }
+            restored
+        } else {
+            raw_name.to_owned()
+        };
+        Some((name, location(element.start_tag.start as usize)))
+    };
+    let mut ancestor = current_parent;
+    let is_descendant = open_parent.is_some_and(|open| {
+        while ancestor != NodeId::DOCUMENT {
+            if ancestor == open {
+                return true;
+            }
+            ancestor = root[ancestor].parent.unwrap_or(NodeId::DOCUMENT);
+        }
+        open == NodeId::DOCUMENT && current_parent != NodeId::DOCUMENT
+    });
+    if is_descendant && let Some((name, line)) = format_tag(current_parent) {
+        return Some(match line {
+            Some(line) => format!("`<{name}>` opened on line {line} is still open"),
+            None => format!("`<{name}>` is still open"),
+        });
+    }
+    if let Some(open) = open_parent
+        && let Some((name, line)) = format_tag(open)
+    {
+        return Some(match line {
+            Some(line) => format!("`<{name}>` opened on line {line} was closed inside this branch"),
+            None => format!("`<{name}>` was closed inside this branch"),
+        });
+    }
+    None
+}
+
 fn related_opening(kind: BoundaryKind) -> Option<usize> {
     match kind {
         BoundaryKind::Switch(related) | BoundaryKind::Close(related) => Some(related.opening),
@@ -1249,7 +1366,6 @@ fn markup_context(
                     | "iframe"
                     | "noembed"
                     | "noframes"
-                    | "noscript"
             )
         {
             return false;

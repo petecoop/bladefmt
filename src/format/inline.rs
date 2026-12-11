@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -19,7 +20,7 @@ use super::{embedded, layout::Layout, normal_markup_context, split_line};
 use crate::ast::{
     Alpine, AttributeKind, DirectiveHeader, Directives, Echo, ElementKind,
     grammar::{
-        Directive, block_opener, is_attribute_directive, is_custom_leaf, is_leaf,
+        Directive, block_opener, is_attribute_directive, is_condition, is_custom_leaf, is_leaf,
         is_script_directive, space_before_arguments,
     },
     inline::{Fragment, InlineChunk, InlinePart},
@@ -34,8 +35,8 @@ static IGNORE_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new("-ignore"));
 static ATTR_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new("__bladefmt_attribute_"));
-static STRING_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new("__bFs"));
+static PROTECTED_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new("__bF"));
 
 #[inline]
 fn contains_marker(text: &str) -> bool {
@@ -62,6 +63,7 @@ pub(super) struct InlineProjection<'parsed, 'a> {
     cached_php: Vec<Option<String>>,
     arguments_on_one_line: Vec<bool>,
     strings: Vec<Preserved>,
+    json_directives: Vec<(String, String)>,
     attributes: Vec<Preserved>,
     script_escapes: Option<ScriptEscapes>,
     alpine: Vec<(usize, CodeFragment)>,
@@ -95,17 +97,30 @@ impl FragmentChecks {
         index: usize,
     ) -> bool {
         self.arguments_on_one_line[index] = true;
-        inline_directive(blocks, directive, index)
+        inline_directive(blocks, directive, index, false)
     }
 
-    fn into_validated(self) -> Option<ValidatedFragments> {
-        self.seen
-            .iter()
-            .all(|&seen| seen)
-            .then_some(ValidatedFragments {
-                arguments_on_one_line: self.arguments_on_one_line,
-                alpine: self.alpine,
-            })
+    fn attribute_directive<'a>(
+        &mut self,
+        blocks: &mut Directives<'a>,
+        directive: &Directive<'a>,
+        index: usize,
+    ) -> bool {
+        let multiline = directive.arguments.contains(['\r', '\n']);
+        if !multiline {
+            self.arguments_on_one_line[index] = true;
+        }
+        inline_directive(blocks, directive, index, true)
+    }
+
+    fn into_validated(self) -> Result<ValidatedFragments, usize> {
+        if let Some(missing) = self.seen.iter().position(|&seen| !seen) {
+            return Err(missing);
+        }
+        Ok(ValidatedFragments {
+            arguments_on_one_line: self.arguments_on_one_line,
+            alpine: self.alpine,
+        })
     }
 }
 
@@ -114,6 +129,7 @@ struct Preserved {
     source: String,
     fragments: Vec<usize>,
     unquoted: bool,
+    single_quoted: bool,
 }
 
 struct ScriptEscapes {
@@ -284,16 +300,31 @@ fn preview_padding(
                 } else {
                     php.arguments(name, arguments, indent, "\n")
                 };
-                let (first_line, _) = split_line(preview.as_deref().unwrap_or(arguments));
+                let raw_preview = preview.as_deref().unwrap_or(arguments);
+                let (first_line, _) = split_line(raw_preview);
                 let prefix_width = if space_before_arguments(name) {
                     prefix.trim_end().len() + 1
                 } else {
                     prefix.len()
                 };
-                let width = prefix_width + first_line.len();
+                let width = if raw_preview.contains(['\r', '\n'])
+                    && block_opener(name, arguments).is_some()
+                {
+                    php.settings.print_width
+                } else {
+                    prefix_width + first_line.len()
+                };
                 let cached = preview.filter(|output| !output.contains(['\r', '\n', '\t']));
                 (width, cached)
             }
+        }
+        Fragment::TagComment(source) => {
+            let width = if source.contains(['\r', '\n']) {
+                php.settings.print_width
+            } else {
+                source.len()
+            };
+            (width, None)
         }
         _ => return (0, None),
     };
@@ -334,6 +365,7 @@ pub(super) enum Site {
     ScriptComment,
     ScriptBlock,
     JsonString,
+    JsonValue,
 }
 
 impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
@@ -344,6 +376,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             cached_php: vec![None; fragments.len()],
             arguments_on_one_line: vec![false; fragments.len()],
             strings: Vec::new(),
+            json_directives: Vec::new(),
             attributes: Vec::new(),
             script_escapes: None,
             alpine: Vec::new(),
@@ -671,12 +704,47 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         &self.alpine
     }
 
+    pub fn restore_raw(&self, mut text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        while let Some((before, marker)) = split_once_marker(text) {
+            let Some((index, rest)) = fragment_index(marker) else {
+                out.push_str(before);
+                out.push_str(MARKER);
+                text = marker;
+                continue;
+            };
+            let Some(fragment) = self.fragments.get(index) else {
+                out.push_str(before);
+                out.push_str(MARKER);
+                text = marker;
+                continue;
+            };
+            let (before, rest) = if comment_fragment(fragment) {
+                match (before.strip_suffix("/*"), rest.strip_prefix("*/")) {
+                    (Some(b), Some(r)) => (b, r),
+                    _ => (before, rest),
+                }
+            } else {
+                (before, rest)
+            };
+            out.push_str(before);
+            out.push_str(fragment.source());
+            let pad = self.padding.get(index).copied().unwrap_or(0);
+            text = rest
+                .get(..pad)
+                .filter(|filler| filler.bytes().all(|byte| byte == b'_'))
+                .map_or(rest, |_| &rest[pad..]);
+        }
+        out.push_str(text);
+        out
+    }
+
     pub fn validate(
         &self,
         root: &Root<'_>,
         source: &str,
         embedded_bodies: &[(NodeId, String)],
-    ) -> Option<ValidatedFragments> {
+    ) -> Result<ValidatedFragments, (Option<usize>, &'static str)> {
         let mut checks = FragmentChecks::new(self.fragments.len());
         for node in &root.nodes {
             match &node.kind {
@@ -685,6 +753,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     if !contains_marker(text) {
                         continue;
                     }
+                    let offset = node.span.start as usize
+                        + MARKER_FINDER.find(text.as_bytes()).unwrap_or(0);
                     let parent = node.parent.unwrap();
                     let projected = embedded_bodies.iter().find(|(id, _)| *id == parent);
                     let script_type = match &root[parent].kind {
@@ -693,40 +763,55 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                         }
                         _ => None,
                     };
-                    let valid = if let Some(script_type) = script_type {
+                    let (valid, reason) = if let Some(script_type) = script_type {
                         let text = projected.map_or(text, |(_, projected)| projected);
-                        self.validate_script(text, script_type, &mut checks)
+                        (
+                            self.validate_script(text, script_type, &mut checks),
+                            "Blade syntax is in an unsupported <script> context",
+                        )
                     } else if let NodeKind::Element(element) = &root[parent].kind
                         && element.key == "script"
                         && let Some(variant) = script_json_variant(element, source)
                     {
-                        self.validate_json(text, variant, &mut checks)
+                        (
+                            self.validate_json(text, variant, &mut checks),
+                            "Blade syntax is in an unsupported JSON <script> context",
+                        )
                     } else if let NodeKind::Element(element) = &root[parent].kind
                         && element.key == "title"
                     {
-                        self.record_fragments(text, Site::TitleText, &mut checks, || {
-                            normal_markup_context(root, root[parent].parent.unwrap(), true)
-                        })
+                        (
+                            self.record_fragments(text, Site::TitleText, &mut checks, || {
+                                normal_markup_context(root, root[parent].parent.unwrap(), true)
+                            }),
+                            "Blade syntax is in an unsupported <title> context",
+                        )
                     } else if let NodeKind::Element(element) = &root[parent].kind
                         && element.key == "style"
                         && matches!(element.namespace, Namespace::Html | Namespace::Svg)
                     {
-                        embedded::style_variant(element, source).is_some_and(|variant| {
-                            if let Some((_, body)) = projected {
-                                self.validate_style(body, variant, &mut checks)
-                            } else {
-                                embedded::restore_at_rules(text).is_some_and(|css| {
-                                    self.validate_style(&css, variant, &mut checks)
-                                })
-                            }
-                        })
+                        (
+                            embedded::style_variant(element, source).is_some_and(|variant| {
+                                if let Some((_, body)) = projected {
+                                    self.validate_style(body, variant, &mut checks)
+                                } else {
+                                    embedded::restore_at_rules(text).is_some_and(|css| {
+                                        self.validate_style(&css, variant, &mut checks)
+                                    })
+                                }
+                            }),
+                            "Blade syntax is in an unsupported <style> context",
+                        )
                     } else {
-                        self.record_fragments(text, Site::Text, &mut checks, || {
-                            normal_markup_context(root, parent, true)
-                        })
+                        (
+                            self.record_fragments(text, Site::Text, &mut checks, || {
+                                normal_markup_context(root, parent, true)
+                            }),
+                            "Blade syntax is in an unsupported HTML, attribute, script, or style context",
+                        )
                     };
                     if !valid {
-                        return None;
+                        return Err((Some(offset), reason));
                     }
                 }
                 NodeKind::Element(element) => {
@@ -749,7 +834,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                             &mut blocks,
                             || markup_context,
                         ) {
-                            return None;
+                            return Err((
+                                Some(attribute.name.start as usize),
+                                "Blade syntax is in an unsupported HTML attribute context",
+                            ));
                         }
                         let checked_as_code = match (owner.attribute(name), attribute.value) {
                             (AttributeKind::Alpine(kind), Some(value))
@@ -780,29 +868,48 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 || markup_context,
                             )
                         {
-                            return None;
+                            return Err((
+                                Some(value.span.start as usize),
+                                "Blade syntax is in an unsupported HTML attribute value context",
+                            ));
                         }
                     }
                     if blocks.current().is_some() {
-                        return None;
+                        return Err((
+                            Some(element.start_tag.start as usize),
+                            "unclosed Blade directive inside HTML start tag",
+                        ));
                     }
                 }
                 _ => {}
             }
         }
-        checks.into_validated()
+        checks.into_validated().map_err(|missing| {
+            let needle = format!(
+                "{MARKER}{}{missing}_",
+                marker_kind(&self.fragments[missing])
+            );
+            (
+                source.find(&needle),
+                "Blade syntax is in an unsupported HTML, attribute, script, or style context",
+            )
+        })
     }
 
     // Keep source attributes for the ambiguous-quote fallback, and hide each
     // JS literal whose delimiter and escapes depend on unknown echo output.
     pub fn check_protected_markers(&self, html: &str) -> bool {
+        let has_protected = |bytes: &[u8]| {
+            PROTECTED_MARKER_FINDER.find(bytes).is_some()
+                && (memmem::find(bytes, b"__bFs").is_some()
+                    || memmem::find(bytes, b"__bFj").is_some())
+        };
         let bytes = html.as_bytes();
-        STRING_MARKER_FINDER.find(bytes).is_none()
+        !has_protected(bytes)
             && ATTR_MARKER_FINDER.find(bytes).is_none()
             && !self.fragments.iter().any(|fragment| {
                 let bytes = fragment.source().as_bytes();
-                STRING_MARKER_FINDER.find(bytes).is_some()
-                    || ATTR_MARKER_FINDER.find(bytes).is_some()
+                has_protected(bytes) || ATTR_MARKER_FINDER.find(bytes).is_some()
             })
     }
 
@@ -812,11 +919,16 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         parsed: &Root<'_>,
     ) -> Option<Option<String>> {
         const PREFIX: &str = "__bFs";
+        const JSON_PREFIX: &str = "__bFj";
         if !self.check_protected_markers(html) {
             return None;
         }
         if self.is_empty() {
             return Some(None);
+        }
+        enum LiteralSpan {
+            JsString(usize, usize),
+            JsonDirective(usize, usize),
         }
         let mut spans = Vec::new();
         let mut js_allocator: Option<Allocator> = None;
@@ -832,6 +944,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 format!("__bladefmt_attribute_{}__", self.attributes.len());
                             let preserved = Preserved {
                                 unquoted: value.quote == Quote::None,
+                                single_quoted: value.quote == Quote::Single,
                                 ..self.preserve(text, marker)?
                             };
                             self.attributes.push(preserved);
@@ -853,16 +966,22 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             if !contains_marker(body) {
                 continue;
             }
-            let Some(source_type) = script_type(element, html, false) else {
-                continue;
-            };
-            let js_allocator = js_allocator.get_or_insert_with(Allocator::default);
-            let script = Parser::new(js_allocator, body, source_type).parse();
-            for (start, end) in script::marker_strings(&script.program) {
-                spans.push((
-                    node.span.start as usize + start,
-                    node.span.start as usize + end,
-                ));
+            if let Some(source_type) = script_type(element, html, false) {
+                let js_allocator = js_allocator.get_or_insert_with(Allocator::default);
+                let script = Parser::new(js_allocator, body, source_type).parse();
+                for (start, end) in script::marker_strings(&script.program) {
+                    spans.push(LiteralSpan::JsString(
+                        node.span.start as usize + start,
+                        node.span.start as usize + end,
+                    ));
+                }
+            } else if script_json_variant(element, html).is_some() {
+                for (start, end, _) in self.bare_json_directive_spans(body) {
+                    spans.push(LiteralSpan::JsonDirective(
+                        node.span.start as usize + start,
+                        node.span.start as usize + end,
+                    ));
+                }
             }
         }
         let has_escapes = self
@@ -872,29 +991,51 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         if spans.is_empty() && !has_escapes {
             return Some(None);
         }
-        spans.sort_unstable();
+        spans.sort_unstable_by_key(|span| match *span {
+            LiteralSpan::JsString(start, end) | LiteralSpan::JsonDirective(start, end) => {
+                (start, end)
+            }
+        });
         let mut protected = String::new();
         let mut copied = 0;
-        for (start, end) in spans {
-            let mut marker = format!("{PREFIX}{}__", self.strings.len());
-            marker.extend(std::iter::repeat_n(
-                '_',
-                (end - start).saturating_sub(marker.len() + 2),
-            ));
-            let literal = self.preserve(&html[start..end], marker)?;
-            if literal
-                .fragments
-                .iter()
-                .all(|&index| matches!(self.fragments[index], Fragment::ScriptEscape(_)))
-            {
-                continue;
+        for span in spans {
+            match span {
+                LiteralSpan::JsString(start, end) => {
+                    let mut marker = format!("{PREFIX}{}__", self.strings.len());
+                    marker.extend(std::iter::repeat_n(
+                        '_',
+                        (end - start).saturating_sub(marker.len() + 2),
+                    ));
+                    let literal = self.preserve(&html[start..end], marker)?;
+                    if literal
+                        .fragments
+                        .iter()
+                        .all(|&index| matches!(self.fragments[index], Fragment::ScriptEscape(_)))
+                    {
+                        continue;
+                    }
+                    protected.push_str(&html[copied..start]);
+                    protected.push('\'');
+                    protected.push_str(&literal.marker);
+                    protected.push('\'');
+                    self.strings.push(literal);
+                    copied = end;
+                }
+                LiteralSpan::JsonDirective(start, end) => {
+                    let mut marker = format!("{JSON_PREFIX}{}__", self.json_directives.len());
+                    marker.extend(std::iter::repeat_n(
+                        '_',
+                        (end - start).saturating_sub(marker.len() + 2),
+                    ));
+                    protected.push_str(&html[copied..start]);
+                    protected.push('"');
+                    protected.push_str(&marker);
+                    protected.push('"');
+                    self.json_directives
+                        .push((marker, html[start..end].to_owned()));
+                    copied = end;
+                }
             }
-            protected.push_str(&html[copied..start]);
-            protected.push('\'');
-            protected.push_str(&literal.marker);
-            protected.push('\'');
-            self.strings.push(literal);
-            copied = end;
         }
         if copied == 0 {
             return self.expose_script_escapes(html.to_owned()).map(Some);
@@ -974,6 +1115,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             source,
             fragments,
             unquoted: false,
+            single_quoted: false,
         })
     }
 
@@ -1009,7 +1151,25 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 }
             }
         }
-        let mut restored = self.restore_fragments(html, engine, newline, true, &consumed)?;
+        let html = if !self.json_directives.is_empty() {
+            let mut unwrapped = html.to_owned();
+            for (marker, original) in &self.json_directives {
+                let double = format!("\"{marker}\"");
+                let single = format!("'{marker}'");
+                let token = if unwrapped.matches(&double).count() == 1 {
+                    &double
+                } else if unwrapped.matches(&single).count() == 1 {
+                    &single
+                } else {
+                    return None;
+                };
+                unwrapped = unwrapped.replacen(token, original, 1);
+            }
+            Cow::Owned(unwrapped)
+        } else {
+            Cow::Borrowed(html)
+        };
+        let mut restored = self.restore_fragments(&html, engine, newline, true, &consumed)?;
         for item in preserved {
             // Oxc may change string quotes or unquote a property name.
             let single = format!("'{}'", item.marker);
@@ -1037,8 +1197,17 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             !attribute.unquoted
                 && attribute.fragments.iter().all(|&fragment| {
                     rendered.contains(&fragment)
-                        || memchr::memchr2(b'"', b'\'', self.fragments[fragment].source().as_bytes())
-                            .is_none()
+                        || (memchr::memchr2(
+                            b'"',
+                            b'\'',
+                            self.fragments[fragment].source().as_bytes(),
+                        )
+                        .is_none()
+                            && !(attribute.single_quoted
+                                && matches!(
+                                    &self.fragments[fragment],
+                                    Fragment::Directive(directive) if directive.keyword == "json"
+                                )))
                 })
         }) {
             return Some(Cow::Borrowed(html));
@@ -1065,8 +1234,9 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 if value.quote == Quote::None || !contains_marker(text) {
                     continue;
                 }
+                let preserved_attr = self.preserved_attribute(attribute.span().slice(html));
                 // Quoting an unquoted echo can change how its output splits into attributes.
-                if let Some(original) = self.preserved_attribute(attribute.span().slice(html))
+                if let Some(original) = preserved_attr
                     && original.unquoted
                 {
                     quotes.push((
@@ -1083,12 +1253,25 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     '"'
                 };
                 let alternate = if preferred == '"' { '\'' } else { '"' };
-                let quote = if !restored.contains(preferred) {
+                let keep_single_for_json = preferred == '"'
+                    && !restored.contains('\'')
+                    && preserved_attr.is_some_and(|original| {
+                        original.single_quoted
+                            && original.fragments.iter().any(|&fragment| {
+                                matches!(
+                                    &self.fragments[fragment],
+                                    Fragment::Directive(directive) if directive.keyword == "json"
+                                )
+                            })
+                    });
+                let quote = if keep_single_for_json {
+                    alternate
+                } else if !restored.contains(preferred) {
                     continue;
                 } else if !restored.contains(alternate) {
                     alternate
                 } else {
-                    let item = self.preserved_attribute(attribute.span().slice(html))?;
+                    let item = preserved_attr?;
                     quotes.push((
                         attribute.span().start as usize,
                         attribute.span().end as usize,
@@ -1170,7 +1353,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 | Fragment::Verbatim(value)
                 | Fragment::Escaped(value)
                 | Fragment::ScriptEscape(value)
-                | Fragment::Comment(value) => blade.push_str(value),
+                | Fragment::Comment(value)
+                | Fragment::TagComment(value) => blade.push_str(value),
                 Fragment::Directive(directive) => {
                     let name = &directive.keyword;
                     let arguments = directive.arguments;
@@ -1355,33 +1539,123 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         alpine_block(&directive.keyword, directive.arguments)
     }
 
+    fn bare_json_directive_spans(&self, source: &str) -> Vec<(usize, usize, usize)> {
+        let bytes = source.as_bytes();
+        let mut spans = Vec::new();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        while i < bytes.len() {
+            if let Some(delimiter) = quote {
+                if escaped {
+                    escaped = false;
+                } else if bytes[i] == b'\\' {
+                    escaped = true;
+                } else if bytes[i] == delimiter {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i = source[i + 2..]
+                    .find('\n')
+                    .map_or(bytes.len(), |end| i + 2 + end + 1);
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i = source[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| i + 2 + end + 2);
+                continue;
+            }
+            if matches!(bytes[i], b'"' | b'\'') {
+                quote = Some(bytes[i]);
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(MARKER.as_bytes())
+                && let Some((index, rest)) = fragment_index(&source[i + MARKER.len()..])
+                && let Some(Fragment::Directive(directive)) = self.fragments.get(index)
+                && directive.keyword == "json"
+                && is_condition(directive.arguments)
+            {
+                let pad = self.padding[index];
+                if let Some(filler) = rest.get(..pad)
+                    && filler.bytes().all(|byte| byte == b'_')
+                {
+                    let end = source.len() - rest.len() + pad;
+                    let after_ident = bytes
+                        .get(end)
+                        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+                    if !after_ident {
+                        spans.push((i, end, index));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        spans
+    }
+
     fn validate_json(
         &self,
         source: &str,
         variant: JsonVariant,
         checks: &mut FragmentChecks,
     ) -> bool {
+        let bare_spans = self.bare_json_directive_spans(source);
+        let wrapped_source;
+        let mut wrapped_indices = HashSet::new();
+        let parse_source = if bare_spans.is_empty() {
+            source
+        } else {
+            let mut out = String::with_capacity(source.len() + bare_spans.len() * 2);
+            let mut copied = 0;
+            for (start, end, index) in bare_spans {
+                out.push_str(&source[copied..start]);
+                out.push('"');
+                out.push_str(&source[start..end]);
+                out.push('"');
+                wrapped_indices.insert(index);
+                copied = end;
+            }
+            out.push_str(&source[copied..]);
+            wrapped_source = out;
+            &wrapped_source
+        };
         let allocator = Allocator::default();
         let options = JsonFormatOptions {
             variant,
             ..JsonFormatOptions::default()
         };
-        let Ok(parsed) = oxc_formatter_json::parse_for_format(&allocator, source, options) else {
+        let Ok(parsed) = oxc_formatter_json::parse_for_format(&allocator, parse_source, options)
+        else {
             return false;
         };
         let Some(expression) = parsed.expression else {
             return false;
         };
-        let mut markers = script::expression_markers(expression);
-        markers.retain_mut(|(_, site)| {
-            if matches!(site, Site::ScriptString) {
-                *site = Site::JsonString;
-                true
+        let mut markers = Vec::new();
+        for (value, in_object_key) in script::json_expression_markers(expression) {
+            let is_wrapped = value
+                .strip_prefix(MARKER)
+                .and_then(fragment_index)
+                .is_some_and(|(index, rest)| {
+                    wrapped_indices.contains(&index) && rest.len() == self.padding[index]
+                });
+            if is_wrapped {
+                if in_object_key {
+                    return false;
+                }
+                markers.push((value, Site::JsonValue));
             } else {
-                false
+                markers.push((value, Site::JsonString));
             }
-        });
-        self.validate_script_markers(source, markers, checks)
+        }
+        self.validate_script_markers(parse_source, markers, checks)
     }
 
     fn validate_script_markers(
@@ -1493,7 +1767,14 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     | Site::QuotedDataValue
                     | Site::QuotedComponentBinding,
                 ) => true,
-                (Fragment::RawPhp(_), Site::AttributeName) => {
+                (
+                    Fragment::RawPhp(_)
+                    | Fragment::Verbatim(_)
+                    | Fragment::Escaped(_)
+                    | Fragment::Comment(_),
+                    Site::TitleText,
+                ) => true,
+                (Fragment::RawPhp(_) | Fragment::TagComment(_), Site::AttributeName) => {
                     text.starts_with(MARKER) && rest.len() == self.padding[index]
                 }
                 (Fragment::Echo(echo), Site::AttributeName | Site::AttributeWithValue) => {
@@ -1524,7 +1805,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                     let arguments = directive.arguments;
                     let whole = text.starts_with(MARKER) && rest.len() == self.padding[index];
                     match site {
-                        Site::Text => is_leaf(name, arguments) || is_custom_leaf(name, arguments),
+                        Site::Text | Site::TitleText => {
+                            is_leaf(name, arguments) || is_custom_leaf(name, arguments)
+                        }
+                        Site::JsonValue => name == "json" && is_condition(arguments) && whole,
                         Site::QuotedValue
                         | Site::QuotedAlpineValue
                         | Site::QuotedDataValue
@@ -1557,7 +1841,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 && (name == "php"
                                     || is_attribute_directive(name)
                                     || (!is_leaf(name, arguments)
-                                        && checks.inline_directive(blocks, directive, index)))
+                                        && checks.attribute_directive(blocks, directive, index)))
                         }
                         Site::AttributeWithValue => {
                             text.starts_with(MARKER)
@@ -1629,10 +1913,11 @@ fn inline_directive<'a>(
     blocks: &mut Directives<'a>,
     directive: &Directive<'a>,
     index: usize,
+    allow_multiline: bool,
 ) -> bool {
     let name = &directive.keyword;
     let arguments = directive.arguments;
-    if arguments.contains(['\r', '\n']) {
+    if !allow_multiline && arguments.contains(['\r', '\n']) {
         return false;
     }
     if is_leaf(name, arguments) {

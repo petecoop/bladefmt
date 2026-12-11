@@ -46,6 +46,10 @@ fixture_cases! {
         (svg_conditional_attributes),
         (dynamic_attribute_names),
         (long_inline_directive_arguments, r#"{"wrapLineLength":100}"#),
+        (blade_comments_in_start_tags),
+        (multiline_directive_in_start_tag),
+        (single_quoted_json_attribute),
+        (multiline_quoted_binding_with_at_word),
     }
     basic {
         (format_plain_text),
@@ -93,6 +97,7 @@ fixture_cases! {
         (not_match_x_bind_class_sort_class_regex, r#"{"sortTailwindcssClasses":true}"#),
         (not_be_stuck_even_if_equal_character_exists),
         (not_timeout_even_if_there_is_a_quote_in_php_expression),
+        (noscript_with_blade),
     }
     braces {
         (escaped_brace_without_line_return),
@@ -166,6 +171,8 @@ fixture_cases! {
         (foreach_directive_with_nested_method),
         (unless_directive_with_arrowed_method, r#"{"sortHtmlAttributes":"idiomatic"}"#),
         (if_break_structure),
+        (leaf_directives_in_title),
+        (mixed_directives_in_title),
     }
     class {
         (new_class_without_parenthesis),
@@ -258,6 +265,11 @@ fixture_cases! {
         (bare_directive_crosses_html_tags, r#"{"expectPreserved":"The block opens outside the section and closes inside it"}"#),
         (unmatched_custom_closer, r#"{"expectPreserved":"@enddisplayOffer has no matching opener"}"#),
     }
+    dynamic_tags {
+        (matching_dynamic_tag_names),
+        (mismatched_dynamic_tag_names, r#"{"expectPreserved":"Opening and closing dynamic tag expressions do not match"}"#),
+        (unclosed_dynamic_tag_name, r#"{"expectPreserved":"The dynamic tag is closed by a static end tag"}"#),
+    }
     escape {
         (escaped_client_echo_after_at),
         (escaped_blade_directive),
@@ -302,6 +314,9 @@ fixture_cases! {
         (raw_php_inlined_comment),
         (inline_json_directive),
         (inline_php_with_multiline_match_expression_should_not_insert_trailing_comma),
+        (directive_adjacent_to_echo),
+        (directive_followed_by_punctuation),
+        (shorthand_directive_after_multiline_start_tag),
     }
     js {
         (basic_js_directive_usage),
@@ -425,6 +440,9 @@ fixture_cases! {
         (elseif_statement_in_script_tag),
         (not_throws_error_if_non_native_script_type_ontains_directive, r#"{"expectPreserved":"Blade expressions supply the bodies of non-JavaScript script tags"}"#),
         (handle_custom_directives_in_scripts),
+        (jsdoc_and_at_tokens_in_scripts),
+        (json_directive_in_json_script),
+        (invalid_json_directive_in_json_script, r#"{"expectPreserved":"@json appears in invalid JSON positions"}"#),
     }
     shorthand_attributes {
         (keep_format_if_shorthand_attribute_includes_arrow_operator),

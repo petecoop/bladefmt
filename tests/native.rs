@@ -377,7 +377,7 @@ fn preserves_ambiguous_conditional_boundaries() {
         "<script>\n// @js($settings)\nconst settings = {};\n</script>\n",
         "<script>\nconst @js($name) = 1;\n</script>\n",
         "<script>\nconst data = { @js($name) };\n</script>\n",
-        "<script type='application/json'>@json($settings)</script>\n",
+        "<script type='application/json'>{ @json($settings) }</script>\n",
         "<x-badge :$count->value class='pill' />\n",
         "<x-badge :count />\n",
         "<x-badge :count=\"$count\" /></x-badge>\n",

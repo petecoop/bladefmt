@@ -1,0 +1,18 @@
+<div
+    class="flex flex-col gap-6"
+    @if (
+        $resource->getMorphClass() !== 'App\Models\Application'
+        || $resource->build_pack !== 'dockercompose'
+        && $resource->destination->server->isMetricsEnabled()
+        && str($resource->status)->contains('running')
+    )
+    x-init="$wire.loadData()"
+    @endif
+>
+    <button @if ($enabled) disabled @endif type="button">Save</button>
+    <x-input
+        @unless ($readonly && $locked && $archived && $permission === 'view' && $user->cannot('update', $resource))
+        wire:model="name"
+        @endunless
+    />
+</div>

@@ -1,0 +1,3 @@
+<div>
+    <p>@if ($status === 'running'){{ $elapsed }}@elseif ($status === 'queued'){!! $queuedLabel !!}@else{{ $finished }}<span>Done</span>@endif</p>
+</div>

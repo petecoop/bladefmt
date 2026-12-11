@@ -1,0 +1,24 @@
+<div>
+    <p>
+        Signed in with SSO
+        @if ($provider)
+            ({{ $provider }})
+        @endif
+        . Available for (apt and dnf)
+        @if ($extra)
+            ; uses {{ $extra }}
+        @endif
+        ! Ready
+        @if ($check)
+            now
+        @endif
+        ?
+    </p>
+    <p>
+        Derived from
+        @foreach ($references as $reference)
+            <button type="button">{{ $reference }}</button>{{ $loop->last ? '' : ',' }}
+        @endforeach
+        . Update them above.
+    </p>
+</div>

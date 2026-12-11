@@ -1,0 +1,18 @@
+<script>
+    /** @type {Array<{id:number,path:string}>} */
+    const history = [];
+
+    /**
+     * @param {string} name
+     * @returns {string}
+     */
+    function greet(name) {
+        // @ts-ignore
+        const pkg = "@scope/pkg";
+        /* @vite-ignore */
+        @if ($debug)
+            console.log(name, pkg);
+        @endif
+        return name;
+    }
+</script>

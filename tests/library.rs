@@ -126,7 +126,7 @@ fn skip_diagnostics_locate_the_original_blade_construct() {
         (
             "<div>\n<x-slot:title>Title</x-slot>\n@if ($open)\n<section>\n@endif\n</section>\n</div>\n",
             5,
-            "`@if ($open)` and this directive are in different HTML elements",
+            "`@if ($open)` (line 3) and `@endif` are in different HTML elements (`<section>` opened on line 4 is still open)",
         ),
         (
             "<div>\n@if ($open)\n<button wire:click='stop(true)''>\nStop\n</button>\n@endif\n</div>\n",
@@ -143,12 +143,36 @@ fn skip_diagnostics_locate_the_original_blade_construct() {
             2,
             "Blade block directive in an unquoted attribute value",
         ),
+        (
+            "@if ($inSidebar)\n@teleport('#sidebar')\n<div>\n@else\n<aside>\n@endif\n",
+            4,
+            "unexpected @else inside @teleport block (opened on line 2; expected @endteleport first)",
+        ),
+        (
+            "<div>\n@foreach ($items as $item)\n@else\n@endforeach\n</div>\n",
+            3,
+            "unexpected @else inside @foreach block (opened on line 2; expected @endforeach first)",
+        ),
+        (
+            "<div>\n<{{ $openTag }} class=\"row\">\nHello\n</{{ $closeTag }}>\n</div>\n",
+            4,
+            "unexpected end tag `</{{ $closeTag }}>`: `<{{ $openTag }}>` opened on line 2 is still open",
+        ),
+        (
+            "<div>\n<x-slot:title>Title</x-slot>\n<script type=\"application/json\">{ @json($settings) }</script>\n</div>\n",
+            3,
+            "Blade syntax is in an unsupported JSON <script> context",
+        ),
     ];
     let formatter = Formatter::new();
     for (source, line, message) in cases {
         let FormatResult::Skipped(reason) = formatter.format_with_outcome(source).unwrap() else {
             panic!("expected source to be skipped: {source:?}");
         };
+        assert!(
+            !reason.message.contains("bFmt_") && !reason.message.contains("blade-oxc-boundary"),
+            "internal marker leaked into diagnostic: {reason}"
+        );
         assert_eq!(reason.line, Some(line), "{source:?}: {reason}");
         assert!(reason.message.contains(message), "{source:?}: {reason}");
         assert_eq!(

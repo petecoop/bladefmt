@@ -1,0 +1,17 @@
+<div>
+    <x-forms.listbox
+        helper="Mention @here when a critical event occurs."
+        :disabled="!auth()->user()->can('update', $settings)"
+        :options="[
+            ['value' => true, 'label' => 'Mention @here'],
+            ['value' => false, 'label' => 'Do not mention'],
+        ]"
+        :label="$user->name . ' @everyone'"
+    />
+    <div
+        x-data="{
+            mention: () => '@admin',
+            count: 0,
+        }"
+    ></div>
+</div>

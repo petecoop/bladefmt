@@ -1,0 +1,10 @@
+<header
+    x-data="{ open: false }"
+    {{-- Single-line comment between attributes. --}}
+    x-init="open = true"
+    {{-- Multiline comment explaining why this binding stays here
+         across Livewire morphs. --}}
+    class="topbar flex items-center"
+>
+    <x-card {{-- Comment inside a self-closing component tag. --}} :title="$title" data-label="hello {{-- inline comment in value --}}" />
+</header>

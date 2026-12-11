@@ -61,12 +61,13 @@ pub(crate) fn split_directive(line: &str) -> Option<(&str, &str)> {
     Some((name, arguments))
 }
 
-pub(super) fn directive_head(source: &str) -> Option<Directive<'_>> {
+pub(crate) fn directive_head(source: &str) -> Option<Directive<'_>> {
     let (name, arguments) = split_directive(source)?;
     let name_end = name.len() + 1;
     if !(source[name_end..].is_empty()
         || source[name_end..].starts_with([
-            ' ', '\t', '\r', '\n', '(', '<', '>', '\'', '"', ',', ';', ')', ']', '}',
+            ' ', '\t', '\r', '\n', '(', '<', '>', '\'', '"', ',', ';', '.', '!', '?', '{', ')',
+            ']', '}',
         ]))
     {
         return None;

@@ -1,0 +1,14 @@
+<div>
+    <x-slot:title>
+        Deploy canvas | Coolify
+    </x-slot>
+    <script type="application/json" data-services>@json( $serviceTemplates )</script>
+    <script type="application/json" data-config>
+        @json(['enabled' => true, 'limit' => 10])
+    </script>
+    <script type="application/json" data-mixed>
+        {"services": @json($services), "owner": @json($owner), "static": "coolify"}
+    </script>
+    <script type="application/ld+json">@json($schema)</script>
+    <script type="importmap">@json($imports)</script>
+</div>

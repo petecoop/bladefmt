@@ -213,8 +213,8 @@ pub(super) fn markers<'a>(program: &Program<'a>, source: &'a str) -> Vec<(&'a st
     visitor.markers
 }
 
-pub(super) fn expression_markers<'a>(expression: &Expression<'a>) -> Vec<(&'a str, Site)> {
-    let mut visitor = Markers::default();
+pub(super) fn json_expression_markers<'a>(expression: &Expression<'a>) -> Vec<(&'a str, bool)> {
+    let mut visitor = JsonMarkers::default();
     visitor.visit_expression(expression);
     visitor.markers
 }
@@ -292,6 +292,30 @@ impl<'a> Visit<'a> for Markers<'a> {
         let raw = element.value.raw.as_str();
         if raw.contains(MARKER) {
             self.markers.push((raw, Site::ScriptTemplate));
+        }
+    }
+}
+
+#[derive(Default)]
+struct JsonMarkers<'a> {
+    in_object_key: bool,
+    markers: Vec<(&'a str, bool)>,
+}
+
+impl<'a> Visit<'a> for JsonMarkers<'a> {
+    fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
+        let prev = self.in_object_key;
+        self.in_object_key = true;
+        self.visit_property_key(&property.key);
+        self.in_object_key = prev;
+        self.visit_expression(&property.value);
+    }
+
+    fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
+        if let Some(value) = literal.value.as_str()
+            && value.contains(MARKER)
+        {
+            self.markers.push((value, self.in_object_key));
         }
     }
 }

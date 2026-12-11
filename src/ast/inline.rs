@@ -35,6 +35,7 @@ pub(crate) enum Fragment<'a> {
     Escaped(&'a str),
     ScriptEscape(&'a str),
     Comment(&'a str),
+    TagComment(&'a str),
     Directive(Directive<'a>),
 }
 
@@ -48,7 +49,8 @@ impl<'a> Fragment<'a> {
             | Self::Verbatim(source)
             | Self::Escaped(source)
             | Self::ScriptEscape(source)
-            | Self::Comment(source) => source,
+            | Self::Comment(source)
+            | Self::TagComment(source) => source,
         }
     }
 }
@@ -105,7 +107,13 @@ impl<'a> InlineParser<'a> {
                     return None;
                 }
                 let len = end + 8;
-                (Fragment::Comment(&source[start..start + len]), len)
+                let comment_source = &source[start..start + len];
+                let node = if tag.inside && tag.quote.is_none() {
+                    Fragment::TagComment(comment_source)
+                } else {
+                    Fragment::Comment(comment_source)
+                };
+                (node, len)
             } else if fragment.starts_with('@')
                 && !fragment.starts_with("@{{")
                 && !fragment.starts_with("@{!!")
@@ -239,7 +247,7 @@ pub(super) fn raw_php_end(source: &str) -> Option<usize> {
     Some(2 + open + block_end(&source[open..], false)? + 2)
 }
 
-pub(super) fn blade_php_end(source: &str) -> Option<usize> {
+pub(crate) fn blade_php_end(source: &str) -> Option<usize> {
     if !source.as_bytes().get(..4)?.eq_ignore_ascii_case(b"@php") {
         return None;
     }

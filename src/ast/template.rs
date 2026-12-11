@@ -182,6 +182,15 @@ impl<'a> ParsedTemplate<'a> {
                         followed_by_case: false,
                     });
                 }
+                if tag.inside
+                    && let Some((prefix, after)) =
+                        split_closed_tag_shorthand(line, tag, tree.current(), &custom_ends)
+                {
+                    pending.push(next_line);
+                    pending.push(after);
+                    pending.push(prefix);
+                    break;
+                }
                 if !tag.inside
                     && let Some(parts) = shorthand_parts(content, tree.current(), &custom_ends)
                 {
@@ -190,7 +199,8 @@ impl<'a> ParsedTemplate<'a> {
                     break;
                 }
                 let html_ignore = may_have_html_ignore && is_html_ignored_directive(content);
-                if !has_blade_syntax_in_tag(line, tag.inside) && !html_ignore {
+                let has_custom_block = !tag.inside && custom_ends.closing(content).is_some();
+                if !has_blade_syntax_with_tag(line, tag) && !html_ignore && !has_custom_block {
                     tag.consume(line);
                     tree.content(BodyPart::Chunk {
                         source: &unprocessed[..unprocessed.len() - next_line.len()],
@@ -408,7 +418,12 @@ impl<'a> ParsedTemplate<'a> {
                     bare_custom = true;
                     BoundaryKind::Literal
                 } else {
-                    return Err(issue(format!("unmatched or unsupported directive @{name}")));
+                    return Err(issue(unmatched_directive_message(
+                        name,
+                        keyword,
+                        tree.current(),
+                        &boundaries,
+                    )));
                 };
                 let text = if bare_custom {
                     BoundaryText::BareCustomDirective(content)
@@ -495,6 +510,55 @@ impl<'a> ParsedTemplate<'a> {
     }
 }
 
+fn unmatched_directive_message(
+    name: &str,
+    keyword: &str,
+    active: Option<&DirectiveBlock<'_, BodyPart<'_>>>,
+    boundaries: &[SyntaxBoundary<'_>],
+) -> String {
+    let Some(chain) = active else {
+        return format!("unmatched or unsupported directive @{name}");
+    };
+    let is_branch_or_closer = keyword == "else"
+        || keyword.starts_with("else")
+        || keyword.starts_with("end")
+        || matches!(
+            keyword,
+            "empty" | "show" | "stop" | "append" | "overwrite"
+        );
+    if !is_branch_or_closer {
+        return format!("unmatched or unsupported directive @{name}");
+    }
+    let open_line = boundaries
+        .get(chain.opening().boundary)
+        .and_then(|boundary| boundary.line);
+    if chain.saw_else && (keyword == "else" || keyword.starts_with("else")) {
+        return match open_line {
+            Some(line) => format!(
+                "unexpected @{name} after @else in @{} block (opened on line {line})",
+                chain.name
+            ),
+            None => format!("unexpected @{name} after @else in @{} block", chain.name),
+        };
+    }
+    let expected = chain
+        .ends
+        .iter()
+        .map(|end| format!("@{end}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    match open_line {
+        Some(line) => format!(
+            "unexpected @{name} inside @{} block (opened on line {line}; expected {expected} first)",
+            chain.name
+        ),
+        None => format!(
+            "unexpected @{name} inside @{} block (expected {expected} first)",
+            chain.name
+        ),
+    }
+}
+
 // Syntax slices borrow the original source. Synthetic boundaries (such as
 // an implicit @break) have no source location. Index once for large templates.
 pub(crate) struct SourceLines<'a> {
@@ -571,7 +635,7 @@ fn hidden_closer<'e>(source: &str, after: usize, ends: &'e [String]) -> Option<H
 }
 
 pub(crate) fn has_blade_syntax(source: &str) -> bool {
-    has_blade_syntax_in_tag(source, false)
+    has_blade_syntax_with_tag(source, OpenTag::default())
 }
 
 fn has_echo_or_php_opener(bytes: &[u8]) -> bool {
@@ -599,7 +663,10 @@ pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
     if has_echo_or_php_opener(bytes) {
         return true;
     }
-    let mut tag = OpenTag::default();
+    let mut tag = OpenTag {
+        raw_text: Some("script"),
+        ..OpenTag::default()
+    };
     let mut consumed = 0;
     let mut offset = 0;
     while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
@@ -616,7 +683,7 @@ pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
     false
 }
 
-pub(super) fn has_blade_syntax_in_tag(source: &str, inside_tag: bool) -> bool {
+pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool {
     let bytes = source.as_bytes();
     if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
         return false;
@@ -624,10 +691,6 @@ pub(super) fn has_blade_syntax_in_tag(source: &str, inside_tag: bool) -> bool {
     if has_echo_or_php_opener(bytes) {
         return true;
     }
-    let mut tag = OpenTag {
-        inside: inside_tag,
-        ..OpenTag::default()
-    };
     let mut consumed = 0;
     let mut offset = 0;
     while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
@@ -705,19 +768,91 @@ pub(super) fn directive_with_tag(source: &str, index: usize, tag: OpenTag) -> bo
         // can still be recognized by their arguments or matching boundaries.
         if after_name.starts_with(['.', ':', '-'])
             || after_name.trim_start().starts_with('=')
-            || (directive_head(directive).is_some_and(|directive| {
-                let name = &directive.keyword;
-                directive.arguments.is_empty()
-                    && !is_leaf(name, "")
-                    && block_opener(name, "").is_none()
-                    && !name.starts_with("end")
-                    && !name.starts_with("else")
-            }))
+            || is_bare_unknown_directive(directive)
+        {
+            return false;
+        }
+    } else if tag.in_script_body() {
+        let directive = &source[index..];
+        let after_name = split_directive(directive).map_or(tail, |(name, _)| &tail[name.len()..]);
+        if in_js_comment_or_string(source, index)
+            && (after_name.starts_with(['-', '/']) || is_bare_unknown_directive(directive))
         {
             return false;
         }
     }
     true
+}
+
+fn in_js_comment_or_string(source: &str, index: usize) -> bool {
+    let prefix = &source[..index];
+    let line = prefix.rsplit(['\r', '\n']).next().unwrap_or(prefix);
+    if line.trim_start().starts_with('*') {
+        return true;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut in_block_comment = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_block_comment {
+            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == delimiter {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return true;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            quote = Some(bytes[i]);
+        }
+        i += 1;
+    }
+    in_block_comment || quote.is_some()
+}
+
+fn is_bare_unknown_directive(directive: &str) -> bool {
+    directive_head(directive).is_some_and(|directive| {
+        let name = &directive.keyword;
+        directive.arguments.is_empty()
+            && !is_leaf(name, "")
+            && block_opener(name, "").is_none()
+            && !name.starts_with("end")
+            && !name.starts_with("else")
+            && !matches!(
+                name.as_str(),
+                "php"
+                    | "verbatim"
+                    | "case"
+                    | "default"
+                    | "empty"
+                    | "show"
+                    | "stop"
+                    | "append"
+                    | "overwrite"
+            )
+    })
 }
 
 fn split_line_lf(source: &str) -> (&str, &str) {
@@ -953,7 +1088,7 @@ fn standalone_verbatim(source: &str) -> Option<VerbatimBlock<'_>> {
     })
 }
 
-pub(super) fn verbatim_end(source: &str) -> Option<(usize, usize)> {
+pub(crate) fn verbatim_end(source: &str) -> Option<(usize, usize)> {
     let (name, _) = split_directive(source)?;
     if !name.eq_ignore_ascii_case("verbatim") {
         return None;
@@ -963,6 +1098,115 @@ pub(super) fn verbatim_end(source: &str) -> Option<(usize, usize)> {
     // including when an extra @ precedes it.
     let closing = width + source[width..].find("@endverbatim")?;
     Some((closing, closing + "@endverbatim".len()))
+}
+
+fn split_closed_tag_shorthand<'a>(
+    line: &'a str,
+    tag: OpenTag,
+    active: Option<&DirectiveBlock<'_, BodyPart<'_>>>,
+    custom_ends: &CustomEnds,
+) -> Option<(&'a str, &'a str)> {
+    let bytes = line.as_bytes();
+    if memchr::memchr(b'>', bytes).is_none() || memchr::memchr(b'@', bytes).is_none() {
+        return None;
+    }
+    let close_end = tag_close_end(line, tag)?;
+    let (prefix, after) = line.split_at(close_end);
+    let after_trimmed = trim_ascii_ws(after);
+    if after_trimmed.is_empty() {
+        return None;
+    }
+    let has_boundary = shorthand_parts(after_trimmed, active, custom_ends).is_some()
+        || starts_standalone_block_boundary(after_trimmed, active, custom_ends);
+    has_boundary.then_some((prefix, after))
+}
+
+fn tag_close_end(line: &str, tag: OpenTag) -> Option<usize> {
+    if !tag.inside || tag.raw_text.is_some() {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    let mut quote = tag.quote.map(|ch| ch as u8);
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if !byte.is_ascii() {
+            pos += 1;
+            continue;
+        }
+        let rest = &line[pos..];
+        if let Some(delimiter) = quote {
+            if byte == b'{' && rest.starts_with("{{--") {
+                pos = rest[4..].find("--}}").map(|end| pos + 4 + end + 4)?;
+                continue;
+            }
+            if matches!(byte, b'{' | b'@')
+                && let Some((_, len)) = Echo::parse(rest)
+            {
+                pos += len;
+                continue;
+            }
+            if byte == delimiter {
+                quote = None;
+            }
+            pos += 1;
+            continue;
+        }
+        if byte == b'{' && rest.starts_with("{{--") {
+            pos = rest[4..].find("--}}").map(|end| pos + 4 + end + 4)?;
+            continue;
+        }
+        if matches!(byte, b'{' | b'@')
+            && let Some((_, len)) = Echo::parse(rest)
+        {
+            pos += len;
+            continue;
+        }
+        if byte == b'@'
+            && let Some(directive) = directive_head(rest)
+            && !directive.arguments.is_empty()
+        {
+            pos += directive.source.len();
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                pos += 1;
+            }
+            b'>' => return Some(pos + 1),
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn starts_standalone_block_boundary(
+    text: &str,
+    active: Option<&DirectiveBlock<'_, BodyPart<'_>>>,
+    custom_ends: &CustomEnds,
+) -> bool {
+    if !text.starts_with('@') || text.starts_with("@@") {
+        return false;
+    }
+    let Some(directive) = directive_head(text) else {
+        return false;
+    };
+    if directive.source.len() != text.len() {
+        return false;
+    }
+    let name = &directive.keyword;
+    let arguments = directive.arguments;
+    let active_boundary = active.is_some_and(|chain| {
+        (arguments.is_empty() && chain.ends.contains(name))
+            || is_alternate(&chain.name, name, arguments)
+            || is_switch_shorthand(&chain.name, name, arguments)
+    });
+    let opens = !is_leaf(name, arguments)
+        && (block_opener(name, arguments)
+            .is_some_and(|(_, optional)| optional || !arguments.is_empty())
+            || custom_ends.closing(text).is_some());
+    opens || active_boundary
 }
 
 // Split one recognized boundary at a time so nested shorthand is handled by
@@ -1097,7 +1341,7 @@ pub(super) fn markup_end(source: &str) -> Option<usize> {
 #[derive(Clone, Copy, Default)]
 pub(super) struct OpenTag {
     pub(super) inside: bool,
-    quote: Option<char>,
+    pub(super) quote: Option<char>,
     comment: bool,
     pub(super) raw_text: Option<&'static str>,
 }
@@ -1448,7 +1692,7 @@ pub(crate) fn markup_chunks(source: &str) -> Option<(Vec<InlineChunk<'_>>, Vec<F
     let mut tag = OpenTag::default();
     while !rest.is_empty() {
         let (line, next) = split_line(rest);
-        if has_blade_syntax_in_tag(line, tag.inside) {
+        if has_blade_syntax_with_tag(line, tag) {
             let (chunk, remaining) = parser.parse_line(rest, &mut tag)?;
             chunks.push(chunk);
             rest = remaining;

@@ -1,0 +1,21 @@
+<div>
+    <x-slot:title>Analytics</x-slot>
+    <{{ $appHref ? 'a' : 'div' }}
+        wire:key="row-{{ $row['uuid'] }}"
+        title="“{{ $row['name'] }}”"
+        @if ($appHref)
+        href="{{ $appHref }}"
+        @endif
+        :class="active && 'is-active'"
+    >
+        <h{{ $level }} class="heading">{{ $row['name'] }}</h{{ $level }}>
+        <{{ $innerTag }}>
+            <x-{{ $iconComponent }} :size="$size" class="shrink-0" />
+            <{{ $badgeTag }} class="badge" />
+        </{{ $innerTag }}>
+        <{!! $rawTag !!} class="raw">{{ $value }}</{!! $rawTag !!}>
+    </{{ $appHref ? 'a' : 'div' }}>
+    <x-{{ $wrapperComponent }} :items="$items">
+        <span>Inside dynamic component</span>
+    </x-{{ $wrapperComponent }}>
+</div>

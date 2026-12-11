@@ -1,0 +1,42 @@
+<div>
+    <svg
+        width="{{ $size }}"
+        height="{{ $size }}"
+        viewBox="0 0 16 16"
+        @if ($label)
+        role="img"
+        aria-label="{{ $label }}"
+        @else
+        aria-hidden="true"
+        @endif
+    >
+        @if ($label)
+            <title>{{ $label }}</title>
+        @endif
+        {!! $glyph !!}
+    </svg>
+
+    <x-checkbox id="participant-{{ $participant['id'] }}" name="participants[]" :checked="$participant['isTicked']">
+        {{ $participant['name'] }}
+        @unless ($participant['isCurrent'])
+            <span class="text-muted">· {{ __('Left') }}</span>
+        @endunless
+    </x-checkbox>
+
+    <div id="card" title="“Smart quotes”" class="panel">
+        @if ($active)
+            <span>On</span>
+        @endif
+    </div>
+
+    <div id="expanded">
+        @if ($open)
+            <span>Expanded</span>
+        @endif
+    </div>
+
+    <x-icon name="bell" class="size-4" />
+    @if ($unread)
+        <span>New</span>
+    @endif
+</div>

@@ -1,0 +1,12 @@
+<div>
+    <noscript>
+        <select id="fallback" name="country" @if ($invalid) aria-invalid="true" @endif>
+            <option value="" @selected($selected === '')>{{ __('None') }}</option>
+            @foreach ($countries as $country)
+                <option value="{{ $country['code'] }}" @selected($selected === $country['code'])>{{ $country['name'] }}</option>
+            @endforeach
+        </select>
+        <x-button type="submit">{{ __('Apply') }}</x-button>
+    </noscript>
+    <noscript>{{ $value?->code() }}</noscript>
+</div>
