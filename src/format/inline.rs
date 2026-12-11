@@ -29,17 +29,20 @@ use crate::engine::Engine;
 use crate::php::PhpFormatter;
 
 pub(crate) const MARKER: &str = "bFmt_";
+const STRING_PREFIX: &str = "__bFs";
+const JSON_PREFIX: &str = "__bFj";
+const ATTRIBUTE_PREFIX: &str = "__bladefmt_attribute_";
 static MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new(MARKER));
 static IGNORE_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new("-ignore"));
 static ATTR_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new("__bladefmt_attribute_"));
+    LazyLock::new(|| memmem::Finder::new(ATTRIBUTE_PREFIX));
 static PROTECTED_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
     LazyLock::new(|| memmem::Finder::new("__bF"));
 
 #[inline]
-fn contains_marker(text: &str) -> bool {
+pub(super) fn contains_marker(text: &str) -> bool {
     text.len() >= MARKER.len() && MARKER_FINDER.find(text.as_bytes()).is_some()
 }
 
@@ -69,6 +72,7 @@ pub(super) struct InlineProjection<'parsed, 'a> {
     alpine: Vec<(usize, CodeFragment)>,
 }
 
+#[derive(Default)]
 pub(super) struct ValidatedFragments {
     arguments_on_one_line: Vec<bool>,
     alpine: Vec<(usize, CodeFragment)>,
@@ -328,7 +332,8 @@ fn preview_padding(
         }
         _ => return (0, None),
     };
-    let marker_len = MARKER.len() + marker_kind(fragment).len() + index.to_string().len() + 1;
+    let digits = index.checked_ilog10().unwrap_or(0) as usize + 1;
+    let marker_len = MARKER.len() + marker_kind(fragment).len() + digits + 1;
     (width.saturating_sub(marker_len), cached)
 }
 
@@ -745,16 +750,18 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         source: &str,
         embedded_bodies: &[(NodeId, String)],
     ) -> Result<ValidatedFragments, (Option<usize>, &'static str)> {
+        if self.is_empty() {
+            return Ok(ValidatedFragments::default());
+        }
         let mut checks = FragmentChecks::new(self.fragments.len());
         for node in &root.nodes {
             match &node.kind {
                 NodeKind::Text(_) => {
                     let text = node.span.slice(source);
-                    if !contains_marker(text) {
+                    let Some(first) = MARKER_FINDER.find(text.as_bytes()) else {
                         continue;
-                    }
-                    let offset = node.span.start as usize
-                        + MARKER_FINDER.find(text.as_bytes()).unwrap_or(0);
+                    };
+                    let offset = node.span.start as usize + first;
                     let parent = node.parent.unwrap();
                     let projected = embedded_bodies.iter().find(|(id, _)| *id == parent);
                     let script_type = match &root[parent].kind {
@@ -839,7 +846,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 "Blade syntax is in an unsupported HTML attribute context",
                             ));
                         }
-                        let checked_as_code = match (owner.attribute(name), attribute.value) {
+                        let kind = owner.attribute(name);
+                        let checked_as_code = match (kind, attribute.value) {
                             (AttributeKind::Alpine(kind), Some(value))
                                 if value.quote != Quote::None =>
                             {
@@ -854,11 +862,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 if name == "x-data" && value.quote == Quote::Double {
                                     Site::QuotedDataValue
                                 } else if value.quote == Quote::Double
-                                    && owner.attribute(name) == AttributeKind::BladeBinding
+                                    && kind == AttributeKind::BladeBinding
                                 {
                                     Site::QuotedComponentBinding
                                 } else if value.quote != Quote::None
-                                    && matches!(owner.attribute(name), AttributeKind::Alpine(_))
+                                    && matches!(kind, AttributeKind::Alpine(_))
                                 {
                                     Site::QuotedAlpineValue
                                 } else {
@@ -901,8 +909,8 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     pub fn check_protected_markers(&self, html: &str) -> bool {
         let has_protected = |bytes: &[u8]| {
             PROTECTED_MARKER_FINDER.find(bytes).is_some()
-                && (memmem::find(bytes, b"__bFs").is_some()
-                    || memmem::find(bytes, b"__bFj").is_some())
+                && (memmem::find(bytes, STRING_PREFIX.as_bytes()).is_some()
+                    || memmem::find(bytes, JSON_PREFIX.as_bytes()).is_some())
         };
         let bytes = html.as_bytes();
         !has_protected(bytes)
@@ -918,8 +926,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         html: &str,
         parsed: &Root<'_>,
     ) -> Option<Option<String>> {
-        const PREFIX: &str = "__bFs";
-        const JSON_PREFIX: &str = "__bFj";
         if !self.check_protected_markers(html) {
             return None;
         }
@@ -940,8 +946,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                             && contains_marker(value.span.slice(html))
                         {
                             let text = attribute.span().slice(html);
-                            let marker =
-                                format!("__bladefmt_attribute_{}__", self.attributes.len());
+                            let marker = format!("{ATTRIBUTE_PREFIX}{}__", self.attributes.len());
                             let preserved = Preserved {
                                 unquoted: value.quote == Quote::None,
                                 single_quoted: value.quote == Quote::Single,
@@ -1001,7 +1006,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         for span in spans {
             match span {
                 LiteralSpan::JsString(start, end) => {
-                    let mut marker = format!("{PREFIX}{}__", self.strings.len());
+                    let mut marker = format!("{STRING_PREFIX}{}__", self.strings.len());
                     marker.extend(std::iter::repeat_n(
                         '_',
                         (end - start).saturating_sub(marker.len() + 2),
@@ -1082,13 +1087,6 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             .then_some(())
     }
 
-    fn preserved_attribute(&self, attribute: &str) -> Option<&Preserved> {
-        let fragments = self.preserve(attribute, String::new())?.fragments;
-        self.attributes
-            .iter()
-            .find(|item| item.fragments == fragments)
-    }
-
     fn preserve(&self, mut text: &str, marker: String) -> Option<Preserved> {
         let mut source = String::new();
         let mut fragments = Vec::new();
@@ -1130,60 +1128,83 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         if let Some(escapes) = &self.script_escapes {
             consumed.extend_from_slice(&escapes.fragments);
         }
-        let mut preserved = Vec::new();
         for item in &self.strings {
-            let count = html.matches(&item.marker).count();
-            if count != 1 {
-                return None;
-            }
             consumed.extend_from_slice(&item.fragments);
-            preserved.push(item);
         }
+        let mut preserved = Vec::new();
         if !self.attributes.is_empty() && ATTR_MARKER_FINDER.find(html.as_bytes()).is_some() {
-            for item in &self.attributes {
-                let count = html.matches(&item.marker).count();
-                if count > 1 {
+            preserved.resize(self.attributes.len(), false);
+            for tail in html.split(ATTRIBUTE_PREFIX).skip(1) {
+                let index = tail.split_once('_')?.0.parse::<usize>().ok()?;
+                if std::mem::replace(preserved.get_mut(index)?, true) {
                     return None;
                 }
-                if count == 1 {
-                    consumed.extend_from_slice(&item.fragments);
-                    preserved.push(item);
-                }
+                consumed.extend_from_slice(&self.attributes[index].fragments);
             }
         }
         let html = if !self.json_directives.is_empty() {
-            let mut unwrapped = html.to_owned();
-            for (marker, original) in &self.json_directives {
-                let double = format!("\"{marker}\"");
-                let single = format!("'{marker}'");
-                let token = if unwrapped.matches(&double).count() == 1 {
-                    &double
-                } else if unwrapped.matches(&single).count() == 1 {
-                    &single
-                } else {
-                    return None;
-                };
-                unwrapped = unwrapped.replacen(token, original, 1);
-            }
-            Cow::Owned(unwrapped)
+            Cow::Owned(Self::restore_tokens(
+                html,
+                JSON_PREFIX,
+                vec![true; self.json_directives.len()],
+                |index| {
+                    let (marker, source) = &self.json_directives[index];
+                    (marker, source)
+                },
+            )?)
         } else {
             Cow::Borrowed(html)
         };
         let mut restored = self.restore_fragments(&html, engine, newline, true, &consumed)?;
-        for item in preserved {
-            // Oxc may change string quotes or unquote a property name.
-            let single = format!("'{}'", item.marker);
-            let double = format!("\"{}\"", item.marker);
-            let marker = if restored.contains(&single) {
-                &single
-            } else if restored.contains(&double) {
-                &double
-            } else {
-                &item.marker
-            };
-            restored = restored.replace(marker, &item.source);
+        if !self.strings.is_empty() {
+            restored = Self::restore_tokens(
+                &restored,
+                STRING_PREFIX,
+                vec![true; self.strings.len()],
+                |index| {
+                    let item = &self.strings[index];
+                    (&item.marker, &item.source)
+                },
+            )?;
+        }
+        if !preserved.is_empty() {
+            restored = Self::restore_tokens(&restored, ATTRIBUTE_PREFIX, preserved, |index| {
+                let item = &self.attributes[index];
+                (&item.marker, &item.source)
+            })?;
         }
         Some(restored)
+    }
+
+    fn restore_tokens<'source>(
+        mut remaining: &str,
+        prefix: &str,
+        mut pending: Vec<bool>,
+        token: impl Fn(usize) -> (&'source str, &'source str),
+    ) -> Option<String> {
+        let mut restored = String::with_capacity(remaining.len());
+        while let Some(offset) = remaining.find(prefix) {
+            let (before, marker) = remaining.split_at(offset);
+            let (digits, _) = marker[prefix.len()..].split_once('_')?;
+            let index = digits.parse::<usize>().ok()?;
+            if !std::mem::take(pending.get_mut(index)?) {
+                return None;
+            }
+            let (placeholder, source) = token(index);
+            let after = marker.strip_prefix(placeholder)?;
+            let (before, after) = match before.as_bytes().last() {
+                Some(&quote @ (b'\'' | b'"')) if after.as_bytes().first() == Some(&quote) => {
+                    (&before[..before.len() - 1], &after[1..])
+                }
+                _ if prefix == JSON_PREFIX => return None,
+                _ => (before, after),
+            };
+            restored.push_str(before);
+            restored.push_str(source);
+            remaining = after;
+        }
+        restored.push_str(remaining);
+        (!pending.contains(&true)).then_some(restored)
     }
 
     pub fn restore_quotes<'h>(
@@ -1218,6 +1239,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let parsed = HtmlParser::new(&allocator, html, Dialect::Xhtml)
             .parse()
             .ok()?;
+        let mut by_fragment = vec![None; self.fragments.len()];
+        for item in &self.attributes {
+            by_fragment[*item.fragments.first()?] = Some(item);
+        }
         let mut quotes = Vec::new();
         for node in &parsed.nodes {
             let NodeKind::Element(element) = &node.kind else {
@@ -1234,7 +1259,12 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 if value.quote == Quote::None || !contains_marker(text) {
                     continue;
                 }
-                let preserved_attr = self.preserved_attribute(attribute.span().slice(html));
+                let preserved_attr = self
+                    .preserve(attribute.span().slice(html), String::new())
+                    .and_then(|value| {
+                        by_fragment[*value.fragments.first()?]
+                            .filter(|item| item.fragments == value.fragments)
+                    });
                 // Quoting an unquoted echo can change how its output splits into attributes.
                 if let Some(original) = preserved_attr
                     && original.unquoted
@@ -1746,7 +1776,10 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         blocks: &mut Directives<'b>,
         allowed: impl Fn() -> bool,
     ) -> bool {
-        for marker in text.split(MARKER).skip(1) {
+        let Some((_, markers)) = split_once_marker(text) else {
+            return true;
+        };
+        for marker in markers.split(MARKER) {
             let Some((index, rest)) = fragment_index(marker) else {
                 return false;
             };

@@ -312,10 +312,16 @@ fn block_role(marker: &str, fragments: &[(usize, CodeFragment)]) -> Option<Block
 
 /// Remove the JS blocks that carried Blade blocks through the Alpine printer.
 pub(crate) fn unwrap_blade_blocks(
-    printed: &str,
+    printed: String,
     fragments: &[(usize, CodeFragment)],
 ) -> Option<String> {
-    script::unwrap_blocks(printed, |marker| block_role(marker, fragments))
+    if !fragments
+        .iter()
+        .any(|(_, code)| matches!(code, CodeFragment::Block(_)))
+    {
+        return Some(printed);
+    }
+    script::unwrap_blocks(&printed, |marker| block_role(marker, fragments))
 }
 
 fn strings_with_blade(code: &str, kind: Alpine) -> Vec<String> {

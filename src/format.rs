@@ -206,7 +206,7 @@ fn format_projection(
                 ..context
             },
         )
-        && let Some(formatted) = crate::alpine::unwrap_blade_blocks(&formatted, alpine_fragments)
+        && let Some(formatted) = crate::alpine::unwrap_blade_blocks(formatted, alpine_fragments)
     {
         let formatted =
             component_bindings_multiline(&formatted, engine, projection.component_bindings_state)
@@ -217,7 +217,7 @@ fn format_projection(
     }
     let layout = engine.format_markup(&projection.html, variant, context);
     let formatted = match layout {
-        Ok(formatted) => match crate::alpine::unwrap_blade_blocks(&formatted, alpine_fragments) {
+        Ok(formatted) => match crate::alpine::unwrap_blade_blocks(formatted, alpine_fragments) {
             Some(formatted) => formatted,
             None => {
                 return Ok(FormatResult::Skipped(SkipReason::new(
@@ -421,8 +421,10 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             };
             let boundary = &self.boundaries[index];
             locations.push((masked.len(), boundary.line));
-            writeln!(masked, "{}", boundary.marker).unwrap();
-            writeln!(self.html, "{}", boundary.project()).unwrap();
+            masked.push_str(&boundary.marker);
+            masked.push('\n');
+            boundary.write_projection(&mut self.html);
+            self.html.push('\n');
             if boundary.blank_after {
                 self.html.push('\n');
             }
@@ -863,8 +865,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
             return Ok(());
         }
         let html_allocator = Allocator::default();
-        let can_reuse_parsed =
-            self.boundaries.is_empty() && self.style_rules == 0 && self.html == parsed.source;
+        let can_reuse_parsed = self.html == parsed.source;
         let parsed_html_owned = if can_reuse_parsed {
             None
         } else {
@@ -1190,6 +1191,9 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         if !self.script_sources.is_empty() {
             restore_script_sources(&mut blade, &self.script_sources)?;
         }
+        if self.inline.is_empty() && !inline::contains_marker(&blade) {
+            return Some(blade);
+        }
         self.inline.restore(&blade, engine, newline, rendered)
     }
 }
@@ -1220,17 +1224,25 @@ impl Boundary<'_, '_> {
     }
 
     fn project(&self) -> String {
+        let mut output = String::new();
+        self.write_projection(&mut output);
+        output
+    }
+
+    fn write_projection(&self, output: &mut String) {
         let (open, close) = self.layout.wrapper();
         let marker = self.layout_marker(&self.marker);
         match self.kind {
-            BoundaryKind::Open | BoundaryKind::OpenCase { .. } => format!("{open}\n{marker}"),
+            BoundaryKind::Open | BoundaryKind::OpenCase { .. } => {
+                write!(output, "{open}\n{marker}").unwrap();
+            }
             BoundaryKind::Switch(RelatedDirective { previous, .. }) => {
                 let end = end_marker(previous);
                 let end = self.layout_marker(&end);
-                format!("{end}\n{close}\n{open}\n{marker}")
+                write!(output, "{end}\n{close}\n{open}\n{marker}").unwrap();
             }
-            BoundaryKind::Close(_) => format!("{marker}\n{close}"),
-            BoundaryKind::Literal => marker.into_owned(),
+            BoundaryKind::Close(_) => write!(output, "{marker}\n{close}").unwrap(),
+            BoundaryKind::Literal => output.push_str(&marker),
         }
     }
 }
@@ -1430,29 +1442,22 @@ fn copy_to_marker<'a>(
     newline: &str,
     output: &mut String,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    let bytes = rest.as_bytes();
-    let needle = marker.as_bytes();
-    let mut search_from = 0;
-    let (line_start, marker_indent, next_rest) = loop {
-        let rel = memmem::find(&bytes[search_from..], needle)?;
-        let pos = search_from + rel;
-        let line_start = rfind_newline(&rest[..pos], newline).map_or(0, |nl| nl + newline.len());
-        let after = pos + marker.len();
-        let line_ends = after == rest.len() || rest[after..].starts_with(newline);
-        if line_ends
-            && bytes[line_start..pos]
-                .iter()
-                .all(|&b| b == b' ' || b == b'\t')
-        {
-            let next_rest = if after == rest.len() {
-                ""
-            } else {
-                &rest[after + newline.len()..]
-            };
-            break (line_start, &rest[line_start..pos], next_rest);
-        }
-        search_from = pos + 1;
+    let offset = BOUNDARY_MARKER_FINDER.find(rest.as_bytes())?;
+    let pos = offset.checked_sub(BOUNDARY_MARKER_FINDER.find(marker.as_bytes())?)?;
+    let after = rest.get(pos..)?.strip_prefix(marker)?;
+    let next_rest = if after.is_empty() {
+        ""
+    } else {
+        after.strip_prefix(newline)?
     };
+    let line_start = rfind_newline(&rest[..pos], newline).map_or(0, |nl| nl + newline.len());
+    let marker_indent = &rest[line_start..pos];
+    if !marker_indent
+        .bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        return None;
+    }
     let (prefix_end, wrapper_indent) = if let Some(open) = wrapper_open {
         let prev_end = line_start.checked_sub(newline.len())?;
         let prev_start =
@@ -1474,9 +1479,6 @@ fn copy_to_marker<'a>(
                 break;
             }
         }
-    }
-    if prefix.len() >= MARKER.len() && BOUNDARY_MARKER_FINDER.find(prefix.as_bytes()).is_some() {
-        return None;
     }
     output.push_str(prefix);
     *rest = next_rest;

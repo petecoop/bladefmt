@@ -441,6 +441,8 @@ fixture_cases! {
         (not_throws_error_if_non_native_script_type_ontains_directive, r#"{"expectPreserved":"Blade expressions supply the bodies of non-JavaScript script tags"}"#),
         (handle_custom_directives_in_scripts),
         (jsdoc_and_at_tokens_in_scripts),
+        (multiple_blade_strings),
+        (multiple_json_directives),
         (json_directive_in_json_script),
         (invalid_json_directive_in_json_script, r#"{"expectPreserved":"@json appears in invalid JSON positions"}"#),
     }

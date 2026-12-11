@@ -49,6 +49,9 @@ impl ElementKind {
                 }
             };
         }
+        if !name.starts_with("x-") && !name.starts_with('@') {
+            return Plain;
+        }
         let directive = name.split('.').next().unwrap();
         let alpine = match directive {
             "x-bind" => Alpine::Binding,
