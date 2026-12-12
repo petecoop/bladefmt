@@ -10,6 +10,7 @@ use oxc_allocator::{Allocator, ArenaVec};
 use oxc_formatter_core::{FormatElement, IndentWidth, LineMode};
 
 const ANCHOR: &str = "bFmtAst_";
+static ANCHORS: crate::source::Needle = crate::source::Needle::new(ANCHOR);
 
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -28,7 +29,7 @@ impl Layout {
     }
 
     pub(crate) fn source(&self, source: &str) -> Option<String> {
-        if self.nodes.is_empty() || source.contains(ANCHOR) {
+        if self.nodes.is_empty() || ANCHORS.contains(source) {
             return None;
         }
         let mut edits: Vec<_> = self
@@ -50,12 +51,12 @@ impl Layout {
         invalid: &mut bool,
         out: &mut ArenaVec<'a, FormatElement<'a>>,
     ) -> bool {
-        if !text.contains(ANCHOR) {
+        if !ANCHORS.contains(text) {
             return false;
         }
         let mut remaining = text;
         let mut rendered = String::new();
-        while let Some(pos) = remaining.find(ANCHOR) {
+        while let Some(pos) = ANCHORS.find(remaining) {
             let before = &remaining[..pos];
             let marker = &remaining[pos + ANCHOR.len()..];
             let Some((index, next)) = marker.split_once('_') else {

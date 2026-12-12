@@ -1,6 +1,7 @@
 use crate::ast::grammar::{block_opener, is_leaf};
 use crate::ast::inline::{Fragment, InlineChunk, InlinePart};
 use crate::format::script::CodeFragment;
+use crate::source::{self, Needle};
 
 use oxc_formatter_json::JsonVariant;
 use oxc_htmlish_parser::ast::Element;
@@ -17,18 +18,21 @@ const STRING_PREFIX: &str = "__bFs";
 const JSON_PREFIX: &str = "__bFj";
 const ATTRIBUTE_PREFIX: &str = "__bladefmt_attribute_";
 
+pub(super) static MARKERS: Needle = Needle::new(MARKER);
+
 pub(super) fn contains_marker(text: &str) -> bool {
-    text.contains(MARKER)
+    MARKERS.contains(text)
 }
 
 fn split_once_marker(text: &str) -> Option<(&str, &str)> {
-    text.split_once(MARKER)
+    let offset = MARKERS.find(text)?;
+    Some((&text[..offset], &text[offset + MARKER.len()..]))
 }
 
-fn has_ignore_marker(source: &str) -> bool {
+fn has_ignore_marker(text: &str) -> bool {
     ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
         .iter()
-        .any(|marker| source.contains(marker))
+        .any(|marker| source::contains(text, marker))
 }
 
 pub(super) struct InlineProjection<'parsed, 'a> {

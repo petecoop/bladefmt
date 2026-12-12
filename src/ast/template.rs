@@ -153,7 +153,7 @@ impl<'a> TemplateParser<'a> {
             while !unprocessed.is_empty() {
                 let (line, next_line) = split_line(unprocessed);
                 let location = self.source_lines.line(line);
-                let content = line.trim();
+                let content = trim_line(line);
                 let issue = |message: String| ParseError {
                     message,
                     line: location,
@@ -639,10 +639,10 @@ pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
 }
 
 pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool {
-    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
+    let bytes = source.as_bytes();
+    if has_echo_or_php_opener(bytes) {
         return true;
     }
-    let bytes = source.as_bytes();
     let mut consumed = 0;
     let mut offset = 0;
     while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
@@ -657,6 +657,30 @@ pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool 
         }
     }
     false
+}
+
+// `str::trim` decodes every character it inspects, and most lines are ASCII.
+fn trim_line(line: &str) -> &str {
+    let trimmed = line.trim_ascii();
+    let may_be_unicode_space =
+        |byte: Option<&u8>| byte.is_some_and(|byte| !byte.is_ascii() || *byte == 0x0b);
+    if may_be_unicode_space(trimmed.as_bytes().first())
+        || may_be_unicode_space(trimmed.as_bytes().last())
+    {
+        trimmed.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn has_echo_or_php_opener(bytes: &[u8]) -> bool {
+    memchr::memchr2_iter(b'{', b'<', bytes).any(|index| {
+        let next = &bytes[index + 1..];
+        match bytes[index] {
+            b'{' => next.starts_with(b"{") || next.starts_with(b"!!"),
+            _ => next.starts_with(b"?"),
+        }
+    })
 }
 
 pub(super) fn is_statement_start(source: &str, index: usize) -> bool {
@@ -1280,8 +1304,12 @@ fn inline_section_text(line: &str) -> Option<(&str, &str)> {
 }
 
 fn leading_directive(line: &str) -> Option<(Directive<'_>, &str)> {
+    let (name, _) = split_directive(line)?;
+    if !is_attribute_directive(&name.to_ascii_lowercase()) {
+        return None;
+    }
     let leading = directive_head(line)?;
-    if !is_attribute_directive(&leading.keyword) || leading.arguments.is_empty() {
+    if leading.arguments.is_empty() {
         return None;
     }
     let rest = line[leading.source.len()..].trim_start();

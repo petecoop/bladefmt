@@ -84,7 +84,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             match &node.kind {
                 NodeKind::Text(_) => {
                     let text = node.span.slice(source);
-                    let Some(first) = text.find(MARKER) else {
+                    let Some(first) = super::MARKERS.find(text) else {
                         continue;
                     };
                     let offset = node.span.start as usize + first;
@@ -324,7 +324,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             .iter()
             .map(|(marker, _)| marker.matches(MARKER).count())
             .sum::<usize>()
-            != code.matches(MARKER).count()
+            != super::MARKERS.count(&code)
         {
             return false;
         }
@@ -495,7 +495,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             .iter()
             .map(|(marker, _)| marker.matches(MARKER).count())
             .sum::<usize>()
-            == source.matches(MARKER).count()
+            == super::MARKERS.count(source)
             && markers
                 .into_iter()
                 .all(|(marker, site)| self.record_fragments(marker, site, checks, || true))
@@ -550,7 +550,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 }
             }
         }
-        count == source.matches(MARKER).count()
+        count == super::MARKERS.count(source)
     }
 
     fn record_fragments(

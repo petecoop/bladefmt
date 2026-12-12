@@ -5,8 +5,10 @@ use crate::ast::{
     template::{BoundaryKind, BoundaryText},
 };
 use crate::engine::Engine;
-use crate::source::source_newline;
+use crate::source::{Needle, source_newline};
 use std::fmt::Write as _;
+
+static MARKERS: Needle = Needle::new(MARKER);
 
 impl TemplateProjection<'_, '_> {
     pub(super) fn restore(&self, printed: PrintedMarkup<'_>, engine: &Engine) -> Option<String> {
@@ -19,7 +21,7 @@ impl TemplateProjection<'_, '_> {
             .inline
             .restore_quotes(html, engine, newline, rendered)?;
         if projection.boundaries.is_empty() {
-            if html.contains(MARKER) {
+            if MARKERS.contains(&html) {
                 return None;
             }
             if projection.script_sources.is_empty() {
@@ -96,7 +98,7 @@ impl TemplateProjection<'_, '_> {
             write_boundary(&mut blade, boundary.text, indent, newline, engine)?;
         }
         if !rest.is_empty() {
-            if rest.contains(MARKER) {
+            if MARKERS.contains(rest) {
                 return None;
             }
             blade.push_str(rest);
@@ -305,8 +307,8 @@ fn copy_to_marker<'a>(
     newline: &str,
     output: &mut String,
 ) -> Option<(&'a str, Option<&'a str>)> {
-    let offset = rest.find(MARKER)?;
-    let pos = offset.checked_sub(marker.find(MARKER)?)?;
+    let offset = MARKERS.find(rest)?;
+    let pos = offset.checked_sub(MARKERS.find(marker)?)?;
     let after = rest.get(pos..)?.strip_prefix(marker)?;
     let next_rest = if after.is_empty() {
         ""

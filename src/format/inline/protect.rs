@@ -18,7 +18,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let reserved = |text: &str| {
             [STRING_PREFIX, JSON_PREFIX, ATTRIBUTE_PREFIX]
                 .iter()
-                .any(|marker| text.contains(marker))
+                .any(|marker| crate::source::contains(text, marker))
         };
         !reserved(html)
             && !self

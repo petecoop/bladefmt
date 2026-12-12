@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
-    ast::{NodeKind, Quote},
+    ast::{NodeKind, Quote, Root},
 };
 use oxc_parser::Parser as JsParser;
 use oxc_span::SourceType;
@@ -34,6 +34,15 @@ pub(super) fn format_bindings(source: &str, engine: &Engine, pass: BindingPass) 
     let root = Parser::new(&allocator, source, Dialect::Xhtml)
         .parse()
         .ok()?;
+    format_parsed_bindings(source, &root, engine, pass)
+}
+
+pub(super) fn format_parsed_bindings(
+    source: &str,
+    root: &Root<'_>,
+    engine: &Engine,
+    pass: BindingPass,
+) -> Option<String> {
     let newline = crate::source::source_newline(source);
     let mut edits = Vec::new();
     for node in &root.nodes {
@@ -445,8 +454,18 @@ fn opaque_container_ranges(source: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    let (haystack, needle) = (haystack.as_bytes(), needle.as_bytes());
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    memchr::memchr2_iter(
+        first.to_ascii_lowercase(),
+        first.to_ascii_uppercase(),
+        haystack,
+    )
+    .any(|start| {
+        haystack
+            .get(start..start + needle.len())
+            .is_some_and(|window| window.eq_ignore_ascii_case(needle))
+    })
 }

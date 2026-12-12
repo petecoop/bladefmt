@@ -92,7 +92,7 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
 }
 
 fn has_component_tag(text: &str) -> bool {
-    let self_closing = text.contains("/>");
+    let self_closing = crate::source::contains(text, "/>");
     text.split('<').skip(1).any(|tail| {
         let tag = crate::ast::markup::tag_name(tail.trim_start_matches('/'));
         let kind = ElementKind::classify(tag);
@@ -282,7 +282,7 @@ impl<'parsed, 'a> LoweredTemplate<'parsed, 'a> {
         let source = parsed.source;
         if let Some(offset) = [MARKER, inline::MARKER, SCRIPT_SOURCE_MARKER]
             .into_iter()
-            .filter_map(|marker| source.find(marker))
+            .filter_map(|marker| crate::source::find(source, marker))
             .min()
         {
             return Err(SkipReason::new(

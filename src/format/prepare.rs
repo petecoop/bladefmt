@@ -1,7 +1,7 @@
 use super::{
     Boundary, LoweredTemplate, MARKER, SCRIPT_SOURCE_MARKER, STYLE_RULE_MARKER, SkipReason,
     TemplateProjection, ValidatedTemplate,
-    component::{BindingPass, format_bindings, is_variable_name},
+    component::{BindingPass, format_parsed_bindings, is_variable_name},
     embedded::{self, Language, Layout},
     inline::{self, InlineProjection},
     normal_markup_context, record_parent, related_opening,
@@ -538,13 +538,10 @@ impl LoweredTemplate<'_, '_> {
     }
 }
 
-fn with_root<T>(source: &str, inspect: impl FnOnce(&Root<'_>) -> Option<T>) -> Option<T> {
-    let allocator = Allocator::default();
-    let root = Parser::new(&allocator, source, Dialect::Xhtml)
-        .parse()
-        .ok()?;
-    inspect(&root)
+fn parse_markup<'h>(allocator: &'h Allocator, html: &'h str) -> Option<Root<'h>> {
+    Parser::new(allocator, html, Dialect::Xhtml).parse().ok()
 }
+
 fn html_error_message(error: &str, snippet: Option<&str>) -> String {
     let error = error
         .rsplit_once(" at ")
@@ -630,39 +627,59 @@ impl<'parsed, 'a> ValidatedTemplate<'parsed, 'a> {
         mut self,
         engine: &Engine,
     ) -> Result<TemplateProjection<'parsed, 'a>, SkipReason> {
+        // Each step reuses the parsed markup until one of them rewrites it.
+        let mut html = std::mem::take(&mut self.html);
+        let allocator = Allocator::default();
+        let mut root = None;
         if !self.inline.is_empty() || self.has_component_bindings {
-            let protected = with_root(&self.html, |root| {
-                self.inline.protect_literals(&self.html, root)
-            })
-            .ok_or_else(|| unsupported(None))?;
-            if let Cow::Owned(html) = protected {
-                self.html = html;
+            root = parse_markup(&allocator, &html);
+            let protected = root
+                .as_ref()
+                .and_then(|root| self.inline.protect_literals(&html, root))
+                .ok_or_else(|| unsupported(None))?;
+            if let Cow::Owned(protected) = protected {
+                root = None;
+                html = protected;
             }
-            if self.inline.has_directives()
-                && let Some(html) = with_root(&self.html, |root| {
-                    self.inline
-                        .separate_attribute_names_with_root(&self.html, root)
-                })
-            {
-                self.html = html;
-                self.has_alpine = true;
-                self.has_component_bindings = true;
+            if self.inline.has_directives() {
+                if root.is_none() {
+                    root = parse_markup(&allocator, &html);
+                }
+                if let Some(separated) = root
+                    .as_ref()
+                    .and_then(|root| self.inline.separate_attribute_names_with_root(&html, root))
+                {
+                    root = None;
+                    html = separated;
+                    self.has_alpine = true;
+                    self.has_component_bindings = true;
+                }
             }
-            if self.has_component_bindings
-                && let Some(bound) = format_bindings(&self.html, engine, BindingPass::BeforeLayout)
-            {
-                self.html = bound;
+            if self.has_component_bindings {
+                if root.is_none() {
+                    root = parse_markup(&allocator, &html);
+                }
+                if let Some(bound) = root.as_ref().and_then(|root| {
+                    format_parsed_bindings(&html, root, engine, BindingPass::BeforeLayout)
+                }) {
+                    root = None;
+                    html = bound;
+                }
             }
-        } else if !self.inline.check_protected_markers(&self.html) {
+        } else if !self.inline.check_protected_markers(&html) {
             return Err(unsupported(None));
         }
         let ast_layout = if self.inline.has_echoes() {
-            with_root(&self.html, |root| {
-                self.inline.ast_layout_with_root(&self.html, root, engine)
-            })
+            if root.is_none() {
+                root = parse_markup(&allocator, &html);
+            }
+            root.as_ref()
+                .and_then(|root| self.inline.ast_layout_with_root(&html, root, engine))
         } else {
             None
         };
+        drop(root);
+        self.html = html;
         Ok(TemplateProjection {
             validated: self,
             ast_layout,

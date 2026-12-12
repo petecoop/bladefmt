@@ -1,4 +1,47 @@
 use std::ops::Range;
+use std::sync::OnceLock;
+
+use memchr::memmem;
+
+// `str::find` has no vectorised path on every target; markers are searched often.
+pub(crate) fn find(haystack: &str, needle: &str) -> Option<usize> {
+    memmem::find(haystack.as_bytes(), needle.as_bytes())
+}
+
+pub(crate) fn contains(haystack: &str, needle: &str) -> bool {
+    find(haystack, needle).is_some()
+}
+
+/// A substring searched for in many texts, so its searcher is built once.
+pub(crate) struct Needle {
+    text: &'static str,
+    finder: OnceLock<memmem::Finder<'static>>,
+}
+
+impl Needle {
+    pub(crate) const fn new(text: &'static str) -> Self {
+        Self {
+            text,
+            finder: OnceLock::new(),
+        }
+    }
+
+    fn finder(&self) -> &memmem::Finder<'static> {
+        self.finder.get_or_init(|| memmem::Finder::new(self.text))
+    }
+
+    pub(crate) fn find(&self, haystack: &str) -> Option<usize> {
+        self.finder().find(haystack.as_bytes())
+    }
+
+    pub(crate) fn contains(&self, haystack: &str) -> bool {
+        self.find(haystack).is_some()
+    }
+
+    pub(crate) fn count(&self, haystack: &str) -> usize {
+        self.finder().find_iter(haystack.as_bytes()).count()
+    }
+}
 
 pub(crate) fn span_in(source: &str, fragment: &str) -> Option<Range<usize>> {
     let start = (fragment.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
@@ -27,15 +70,12 @@ impl<'a> SourceLines<'a> {
     pub(crate) fn new(source: &'a str) -> Self {
         let bytes = source.as_bytes();
         let mut starts = vec![0];
-        let mut offset = 0;
-        while let Some(pos) = memchr::memchr2(b'\n', b'\r', &bytes[offset..]) {
-            let index = offset + pos;
-            if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-                starts.push(index + 2);
-                offset = index + 2;
+        for index in memchr::memchr2_iter(b'\n', b'\r', bytes) {
+            let ends_crlf = bytes[index] == b'\n' && index > 0 && bytes[index - 1] == b'\r';
+            if ends_crlf {
+                *starts.last_mut().unwrap() = index + 1;
             } else {
                 starts.push(index + 1);
-                offset = index + 1;
             }
         }
         Self { source, starts }

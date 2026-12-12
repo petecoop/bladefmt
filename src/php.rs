@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use mago_allocator::{LocalArena, vec_in};
 use mago_database::file::{File, FileId};
@@ -13,6 +14,7 @@ use mago_syntax::{
     settings::ParserSettings, token::TokenKind,
 };
 use mago_syntax_core::input::Input;
+use rustc_hash::FxHashMap;
 
 const UNBOUNDED_PRINT_WIDTH: usize = u16::MAX as usize;
 
@@ -32,6 +34,16 @@ impl PhpFormatter {
     ) -> Option<String> {
         let control = crate::ast::grammar::php_control(directive);
         let depth = self.depth(indent);
+        let placeholder_width = directive.len() + 1;
+        if control.is_none()
+            && source
+                .strip_prefix('(')
+                .and_then(|arguments| arguments.strip_suffix(')'))
+                .is_some_and(|argument| self.prints_unchanged(argument))
+            && self.fits_at_depth(placeholder_width + source.len() + 1, depth)
+        {
+            return Some(source.to_owned());
+        }
         // A Blade directive can take a comma-separated argument list even
         // when the directive name has no PHP equivalent.
         let placeholder;
@@ -39,7 +51,7 @@ impl PhpFormatter {
             (format!("{control} {source} {{}}"), control)
         } else {
             // Match the Blade directive's width, including its leading @.
-            placeholder = "_".repeat(directive.len() + 1);
+            placeholder = "_".repeat(placeholder_width);
             (format!("{placeholder}{source};"), placeholder.as_str())
         };
         let formatted = self.block(&wrapped, depth, newline)?;
@@ -81,6 +93,9 @@ impl PhpFormatter {
         }
         let expression = source.strip_suffix(';').unwrap_or(source);
         let depth = self.depth(indent);
+        if self.prints_unchanged(expression) && self.fits_at_depth(expression.len() + 1, depth) {
+            return Some(expression.to_owned());
+        }
         let indent = self.indent(depth);
         // A parenthesized expression statement gives Mago the Blade expression
         // without adding an artificial echo indentation or consuming line width.
@@ -144,9 +159,11 @@ impl PhpFormatter {
             Cow::Borrowed(b"blade.php"),
             Cow::Owned(source.as_bytes().to_vec()),
         );
-        let arena = LocalArena::new();
-        let program = parse_file_with_settings(&arena, &file, ParserSettings::default());
-        program.errors.is_empty()
+        with_arena(|arena| {
+            parse_file_with_settings(arena, &file, ParserSettings::default())
+                .errors
+                .is_empty()
+        })
     }
 
     fn statements(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
@@ -170,26 +187,152 @@ impl PhpFormatter {
     }
 
     fn format_indented(&self, source: String, depth: usize) -> Option<String> {
-        let file = File::ephemeral(Cow::Borrowed(b"blade.php"), Cow::Owned(source.into_bytes()));
-        let arena = LocalArena::new();
-        let program = parse_file_with_settings(&arena, &file, ParserSettings::default());
-        if !program.errors.is_empty() {
-            return None;
+        if source.len() > CACHED_SOURCE_LIMIT {
+            return self.format_indented_uncached(source, depth);
         }
-        let formatter = Formatter::new(&arena, self.version, self.settings);
-        let mut document = formatter.build(&file, program);
-        for _ in 0..depth {
-            document = Document::Indent(vec_in![&arena; document]);
+        let style = (self.version, self.settings);
+        let cached = FORMAT_CACHE
+            .with_borrow(|cache| cache.results(&style)?.get(&source)?.at_depth(self, depth));
+        if let Some(formatted) = cached {
+            return formatted;
         }
-        let formatted = formatter.print(document, Some(file.size as usize));
-        let php = std::str::from_utf8(formatted).ok()?.strip_prefix("<?php")?;
-        let body = if depth == 0 {
-            php.trim_start_matches(['\n', '\r', ' '])
-        } else {
-            php.trim_start_matches(['\n', '\r'])
-        };
-        Some(body.trim_end().to_owned())
+        let formatted = self.format_indented_uncached(source.clone(), depth);
+        FORMAT_CACHE.with_borrow_mut(|cache| {
+            cache.results_mut(style).entry(source).or_default().insert(
+                self,
+                depth,
+                formatted.clone(),
+            );
+        });
+        formatted
     }
+
+    fn fits_at_depth(&self, width: usize, depth: usize) -> bool {
+        depth * self.settings.tab_width + width <= self.settings.print_width
+    }
+
+    /// A variable or property read, which Mago prints as written.
+    fn prints_unchanged(&self, expression: &str) -> bool {
+        let path = match expression.strip_prefix('!') {
+            Some(_) if self.settings.space_after_logical_not_unary_prefix_operator => return false,
+            Some(negated) => negated,
+            None => expression,
+        };
+        path.strip_prefix('$')
+            .is_some_and(|path| path.split("->").all(is_identifier))
+    }
+
+    fn format_indented_uncached(&self, source: String, depth: usize) -> Option<String> {
+        let file = File::ephemeral(Cow::Borrowed(b"blade.php"), Cow::Owned(source.into_bytes()));
+        with_arena(|arena| {
+            let program = parse_file_with_settings(arena, &file, ParserSettings::default());
+            if !program.errors.is_empty() {
+                return None;
+            }
+            let formatter = Formatter::new(arena, self.version, self.settings);
+            let mut document = formatter.build(&file, program);
+            for _ in 0..depth {
+                document = Document::Indent(vec_in![arena; document]);
+            }
+            let formatted = formatter.print(document, Some(file.size as usize));
+            let php = std::str::from_utf8(formatted).ok()?.strip_prefix("<?php")?;
+            let body = if depth == 0 {
+                php.trim_start_matches(['\n', '\r', ' '])
+            } else {
+                php.trim_start_matches(['\n', '\r'])
+            };
+            Some(body.trim_end().to_owned())
+        })
+    }
+}
+
+const CACHED_SOURCE_LIMIT: usize = 512;
+const CACHE_CAPACITY: usize = 4096;
+
+type Style = (PHPVersion, FormatSettings);
+
+// Keyed by style first: hashing every setting on each lookup costs more than a short scan.
+#[derive(Default)]
+struct FormatCache {
+    by_style: Vec<(Style, FxHashMap<String, CachedResults>)>,
+}
+
+impl FormatCache {
+    fn results(&self, style: &Style) -> Option<&FxHashMap<String, CachedResults>> {
+        self.by_style
+            .iter()
+            .find(|(cached, _)| cached == style)
+            .map(|(_, results)| results)
+    }
+
+    fn results_mut(&mut self, style: Style) -> &mut FxHashMap<String, CachedResults> {
+        let len: usize = self.by_style.iter().map(|(_, results)| results.len()).sum();
+        if len >= CACHE_CAPACITY {
+            self.by_style.clear();
+        }
+        let index = match self
+            .by_style
+            .iter()
+            .position(|(cached, _)| *cached == style)
+        {
+            Some(index) => index,
+            None => {
+                self.by_style.push((style, FxHashMap::default()));
+                self.by_style.len() - 1
+            }
+        };
+        &mut self.by_style[index].1
+    }
+}
+
+#[derive(Default)]
+struct CachedResults {
+    // Parse failures and output that fits on one line do not depend on indentation.
+    depth_independent: Option<Option<String>>,
+    by_depth: FxHashMap<usize, Option<String>>,
+}
+
+impl CachedResults {
+    fn at_depth(&self, php: &PhpFormatter, depth: usize) -> Option<Option<String>> {
+        if let Some(formatted) = self.by_depth.get(&depth) {
+            return Some(formatted.clone());
+        }
+        match self.depth_independent.as_ref()? {
+            None => Some(None),
+            Some(line) if php.fits_at_depth(line.len(), depth) => {
+                Some(Some(format!("{}{line}", php.indent(depth))))
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn insert(&mut self, php: &PhpFormatter, depth: usize, formatted: Option<String>) {
+        match &formatted {
+            None => self.depth_independent = Some(None),
+            Some(formatted) => {
+                let line = formatted
+                    .strip_prefix(&php.indent(depth))
+                    .unwrap_or(formatted);
+                if line.is_ascii() && !line.contains(['\r', '\n', '\t']) {
+                    self.depth_independent = Some(Some(line.to_owned()));
+                }
+            }
+        }
+        self.by_depth.insert(depth, formatted);
+    }
+}
+
+thread_local! {
+    static ARENA: RefCell<LocalArena> = const { RefCell::new(LocalArena::new()) };
+    // Layout previews and restoration format the same Blade expressions at several depths.
+    static FORMAT_CACHE: RefCell<FormatCache> = RefCell::default();
+}
+
+fn with_arena<T>(parse: impl FnOnce(&LocalArena) -> T) -> T {
+    ARENA.with_borrow_mut(|arena| {
+        arena.reset();
+        parse(arena)
+    })
 }
 
 fn lexer(source: &str) -> Lexer<'_> {
@@ -199,6 +342,15 @@ fn lexer(source: &str) -> Lexer<'_> {
             enable_short_tags: false,
         },
     )
+}
+
+fn is_identifier(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
 fn has_comment(source: &str) -> bool {

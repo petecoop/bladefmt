@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -10,6 +12,7 @@ use oxc_ast::ast::{
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use rustc_hash::FxHashMap;
 use rustywind_core::class_parser::parse_class;
 use rustywind_core::pattern_sorter::PatternSorter;
 use rustywind_core::{PlainClassList, RustyWind};
@@ -39,8 +42,17 @@ enum Screen {
 }
 
 pub struct Sorter {
+    id: usize,
     sorter: RustyWind,
     legacy: Option<LegacyOrder>,
+}
+
+static NEXT_SORTER_ID: AtomicUsize = AtomicUsize::new(0);
+const SORTED_CACHE_CAPACITY: usize = 4096;
+
+thread_local! {
+    // Templates repeat the same class lists, so remember each sorter's recent results.
+    static SORTED: RefCell<(usize, FxHashMap<String, String>)> = RefCell::default();
 }
 
 struct LegacyOrder {
@@ -84,10 +96,30 @@ impl Sorter {
                 screens,
             }
         });
-        Self { sorter, legacy }
+        Self {
+            id: NEXT_SORTER_ID.fetch_add(1, Ordering::Relaxed),
+            sorter,
+            legacy,
+        }
     }
 
     fn sort_static(&self, value: &str) -> String {
+        if !value.contains(char::is_whitespace) {
+            return value.to_owned();
+        }
+        SORTED.with_borrow_mut(|(sorter_id, sorted)| {
+            if *sorter_id != self.id || sorted.len() >= SORTED_CACHE_CAPACITY {
+                *sorter_id = self.id;
+                sorted.clear();
+            }
+            sorted
+                .entry(value.to_owned())
+                .or_insert_with(|| self.sort_uncached(value))
+                .clone()
+        })
+    }
+
+    fn sort_uncached(&self, value: &str) -> String {
         let Ok(list) = PlainClassList::parse(value) else {
             return value.to_owned();
         };
