@@ -24,6 +24,32 @@ impl<'a> Directive<'a> {
         Some(Self::new(source, name, arguments))
     }
 
+    // Candidate role only. The directive stack checks the matching opener.
+    pub(crate) fn control_role(&self) -> Option<BlockRole> {
+        let name = self.keyword.as_str();
+        if let Some(opener) = name.strip_prefix("end") {
+            let spec = block_spec(opener)?;
+            return (self.arguments.is_empty()
+                && spec.kind.is_control_flow()
+                && spec.ends.contains(&name))
+            .then_some(BlockRole::Close);
+        }
+        if name.starts_with("else") || (name == "empty" && self.arguments.is_empty()) {
+            return Some(BlockRole::Alternate);
+        }
+        let spec = block_opener(name, self.arguments)?;
+        (spec.kind.is_control_flow() && spec.accepts(self.arguments)).then_some(BlockRole::Open)
+    }
+
+    pub(super) fn is_unknown_bare(&self) -> bool {
+        let name = self.keyword.as_str();
+        self.arguments.is_empty()
+            && !is_leaf(name, "")
+            && block_opener(name, "").is_none()
+            && !is_branch_or_closer(name)
+            && !matches!(name, "php" | "verbatim" | "case" | "default")
+    }
+
     pub(crate) fn prefix(&self) -> &'a str {
         &self.source[..self.source.len() - self.arguments.len()]
     }
@@ -81,106 +107,178 @@ pub(crate) fn directive_head(source: &str) -> Option<Directive<'_>> {
     Some(Directive::new(&source[..end], name, arguments))
 }
 
-pub(crate) fn block_opener(name: &str, arguments: &str) -> Option<(&'static [&'static str], bool)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgumentPolicy {
+    Required,
+    Optional,
+    Bare,
+}
+
+impl ArgumentPolicy {
+    fn accepts(self, arguments: &str) -> bool {
+        match self {
+            ArgumentPolicy::Required => !arguments.is_empty(),
+            ArgumentPolicy::Optional => true,
+            ArgumentPolicy::Bare => arguments.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockKind {
+    Conditional,
+    Once,
+    For,
+    Foreach,
+    While,
+    Forelse,
+    PushIf,
+    Container,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockRole {
+    Open,
+    Alternate,
+    Close,
+}
+
+impl BlockKind {
+    fn is_control_flow(self) -> bool {
+        self == Self::Conditional || self.is_loop()
+    }
+
+    pub(crate) fn is_loop(self) -> bool {
+        matches!(
+            self,
+            Self::For | Self::Foreach | Self::While | Self::Forelse
+        )
+    }
+}
+
+pub(crate) struct BlockSpec {
+    pub(crate) ends: &'static [&'static str],
+    pub(crate) arguments: ArgumentPolicy,
+    pub(crate) kind: BlockKind,
+}
+
+impl BlockSpec {
+    fn new(ends: &'static [&'static str], arguments: ArgumentPolicy, kind: BlockKind) -> Self {
+        Self {
+            ends,
+            arguments,
+            kind,
+        }
+    }
+
+    pub(crate) fn accepts(&self, arguments: &str) -> bool {
+        self.arguments.accepts(arguments)
+    }
+
+    pub(crate) fn closers(&self) -> Vec<String> {
+        self.ends.iter().map(|end| (*end).into()).collect()
+    }
+}
+
+pub(crate) fn block_opener(name: &str, arguments: &str) -> Option<BlockSpec> {
+    let spec = block_spec(name)?;
+    if (name == "empty" && arguments.is_empty())
+        || (spec.arguments == ArgumentPolicy::Bare && !arguments.is_empty())
+    {
+        return None;
+    }
+    Some(spec)
+}
+
+const SECTION_ENDS: &[&str] = &["endsection", "show", "stop", "append", "overwrite"];
+
+pub(crate) fn block_spec(name: &str) -> Option<BlockSpec> {
+    use ArgumentPolicy::{Bare, Optional, Required};
+    use BlockKind::{Conditional, Container, For, Foreach, Forelse, PushIf, While};
     Some(match name {
-        "if" | "sectionmissing" | "hasstack" => (&["endif"], false),
-        "hassection" => (&["endif", "endhassection"], false),
-        "unless" => (&["endunless"], false),
-        "isset" => (&["endisset", "endif"], false),
-        "empty" if !arguments.is_empty() => (&["endempty"], false),
-        "auth" => (&["endauth"], true),
-        "guest" => (&["endguest"], true),
-        "production" => (&["endproduction"], true),
-        "env" => (&["endenv"], false),
-        "session" => (&["endsession"], false),
-        "context" => (&["endcontext"], false),
-        "fragment" => (&["endfragment"], false),
-        "lang" if arguments.is_empty() => (&["endlang"], true),
-        "style" if arguments.is_empty() => (&["endstyle"], true),
-        "persist" => (&["endpersist"], false),
-        "assets" if arguments.is_empty() => (&["endassets"], true),
-        "script" if arguments.is_empty() => (&["endscript"], true),
-        "teleport" => (&["endteleport"], false),
-        "can" => (&["endcan"], false),
-        "cannot" => (&["endcannot"], false),
-        "canany" => (&["endcanany"], false),
-        "error" => (&["enderror"], false),
-        "for" => (&["endfor"], false),
-        "foreach" => (&["endforeach"], false),
-        "forelse" => (&["endforelse"], false),
-        "while" => (&["endwhile"], false),
-        "switch" => (&["endswitch"], false),
-        "component" => (&["endcomponent", "endcomponentfirst"], false),
-        "componentfirst" => (&["endcomponentfirst"], false),
-        "slot" => (&["endslot"], false),
-        "section" => (
-            &["endsection", "show", "stop", "append", "overwrite"],
-            false,
-        ),
-        "push" => (&["endpush"], false),
-        "pushif" => (&["endpushif"], false),
-        "prepend" => (&["endprepend"], false),
-        "pushonce" => (&["endpushonce"], false),
-        "prependonce" => (&["endprependonce"], false),
-        "once" => (&["endonce"], true),
-        "role" => (&["endrole"], false),
-        "hasrole" => (&["endhasrole"], false),
-        "hasanyrole" => (&["endhasanyrole"], false),
-        "hasallroles" => (&["endhasallroles"], false),
-        "hasexactroles" => (&["endhasexactroles"], false),
-        "unlessrole" => (&["endunlessrole"], false),
-        "permission" => (&["endpermission"], false),
+        "if" | "sectionmissing" | "hasstack" => BlockSpec::new(&["endif"], Required, Conditional),
+        "hassection" => BlockSpec::new(&["endif", "endhassection"], Required, Conditional),
+        "unless" => BlockSpec::new(&["endunless"], Required, Conditional),
+        "isset" => BlockSpec::new(&["endisset", "endif"], Required, Conditional),
+        "empty" => BlockSpec::new(&["endempty"], Required, Conditional),
+        "auth" => BlockSpec::new(&["endauth"], Optional, Conditional),
+        "guest" => BlockSpec::new(&["endguest"], Optional, Conditional),
+        "production" => BlockSpec::new(&["endproduction"], Optional, Conditional),
+        "env" => BlockSpec::new(&["endenv"], Required, Conditional),
+        "session" => BlockSpec::new(&["endsession"], Required, Conditional),
+        "context" => BlockSpec::new(&["endcontext"], Required, Conditional),
+        "fragment" => BlockSpec::new(&["endfragment"], Required, Container),
+        "lang" => BlockSpec::new(&["endlang"], Bare, Container),
+        "style" => BlockSpec::new(&["endstyle"], Bare, Container),
+        "persist" => BlockSpec::new(&["endpersist"], Required, Container),
+        "assets" => BlockSpec::new(&["endassets"], Bare, Container),
+        "script" => BlockSpec::new(&["endscript"], Bare, Container),
+        "teleport" => BlockSpec::new(&["endteleport"], Required, Container),
+        "can" => BlockSpec::new(&["endcan"], Required, Conditional),
+        "cannot" => BlockSpec::new(&["endcannot"], Required, Conditional),
+        "canany" => BlockSpec::new(&["endcanany"], Required, Conditional),
+        "error" => BlockSpec::new(&["enderror"], Required, Conditional),
+        "for" => BlockSpec::new(&["endfor"], Required, For),
+        "foreach" => BlockSpec::new(&["endforeach"], Required, Foreach),
+        "forelse" => BlockSpec::new(&["endforelse"], Required, Forelse),
+        "while" => BlockSpec::new(&["endwhile"], Required, While),
+        "switch" => BlockSpec::new(&["endswitch"], Required, Container),
+        "component" => BlockSpec::new(&["endcomponent", "endcomponentfirst"], Required, Container),
+        "componentfirst" => BlockSpec::new(&["endcomponentfirst"], Required, Container),
+        "slot" => BlockSpec::new(&["endslot"], Required, Container),
+        "section" => BlockSpec::new(SECTION_ENDS, Required, Container),
+        "push" => BlockSpec::new(&["endpush"], Required, Container),
+        "pushif" => BlockSpec::new(&["endpushif"], Required, PushIf),
+        "prepend" => BlockSpec::new(&["endprepend"], Required, Container),
+        "pushonce" => BlockSpec::new(&["endpushonce"], Required, Container),
+        "prependonce" => BlockSpec::new(&["endprependonce"], Required, Container),
+        "once" => BlockSpec::new(&["endonce"], Optional, BlockKind::Once),
+        "role" => BlockSpec::new(&["endrole"], Required, Conditional),
+        "hasrole" => BlockSpec::new(&["endhasrole"], Required, Conditional),
+        "hasanyrole" => BlockSpec::new(&["endhasanyrole"], Required, Conditional),
+        "hasallroles" => BlockSpec::new(&["endhasallroles"], Required, Conditional),
+        "hasexactroles" => BlockSpec::new(&["endhasexactroles"], Required, Conditional),
+        "unlessrole" => BlockSpec::new(&["endunlessrole"], Required, Conditional),
+        "permission" => BlockSpec::new(&["endpermission"], Required, Conditional),
         _ => return None,
     })
+}
+
+pub(crate) fn php_control(name: &str) -> Option<&'static str> {
+    match block_spec(name)?.kind {
+        BlockKind::Foreach | BlockKind::Forelse => Some("foreach"),
+        BlockKind::For => Some("for"),
+        _ => None,
+    }
 }
 
 pub(crate) fn is_custom_leaf(name: &str, arguments: &str) -> bool {
     is_custom_name(name) && is_condition(arguments)
 }
 
+pub(super) fn is_branch_or_closer(name: &str) -> bool {
+    name.starts_with("end")
+        || name.starts_with("else")
+        || name == "empty"
+        || SECTION_ENDS.contains(&name)
+}
+
 pub(super) fn is_custom_name(name: &str) -> bool {
-    !name.starts_with("end")
-        && !name.starts_with("else")
-        && !matches!(
-            name,
-            "verbatim" | "empty" | "case" | "default" | "show" | "stop" | "append" | "overwrite"
-        )
-        && !is_argument_leaf(name)
-        && !is_leaf(name, "")
+    !is_branch_or_closer(name)
+        && !matches!(name, "verbatim" | "case" | "default")
+        && leaf_spec(name).is_none()
         && block_opener(name, "").is_none()
 }
 
 pub(crate) fn is_alternate(opener: &str, name: &str, arguments: &str) -> bool {
-    if opener == "forelse" {
-        return name == "empty" && arguments.is_empty();
-    }
-    if opener == "pushif" {
-        return matches!(name, "elsepushif" | "elsepush") && is_condition(arguments);
-    }
-    if matches!(
-        opener,
-        "for"
-            | "foreach"
-            | "while"
-            | "switch"
-            | "case"
-            | "component"
-            | "componentfirst"
-            | "slot"
-            | "section"
-            | "push"
-            | "prepend"
-            | "pushonce"
-            | "prependonce"
-            | "fragment"
-            | "lang"
-            | "style"
-            | "persist"
-            | "assets"
-            | "script"
-            | "teleport"
-    ) {
-        return false;
+    match block_spec(opener).map(|spec| spec.kind) {
+        Some(BlockKind::Forelse) => return name == "empty" && arguments.is_empty(),
+        Some(BlockKind::PushIf) => {
+            return matches!(name, "elsepushif" | "elsepush") && is_condition(arguments);
+        }
+        Some(kind) if kind.is_loop() || kind == BlockKind::Container => return false,
+        _ if opener == "case" => return false,
+        _ => {}
     }
     if name == "else" {
         return arguments.is_empty();
@@ -207,9 +305,29 @@ pub(super) fn is_terminal_alternate(name: &str, arguments: &str) -> bool {
         || (arguments.is_empty() && matches!(name, "elseauth" | "elseguest" | "elseenv"))
 }
 
-pub(crate) fn is_leaf(name: &str, arguments: &str) -> bool {
-    match name {
-        "csrf" | "parent" | "vitereactrefresh" | "true" | "false" | "this" => arguments.is_empty(),
+#[derive(PartialEq, Eq)]
+enum LeafKind {
+    Output,
+    Setup,
+    Attribute,
+    ScriptValue,
+}
+
+struct LeafSpec {
+    kind: LeafKind,
+    arguments: ArgumentPolicy,
+}
+
+fn leaf_spec(name: &str) -> Option<LeafSpec> {
+    use ArgumentPolicy::{Bare, Optional, Required};
+    use LeafKind::{Attribute, Output, ScriptValue, Setup};
+    let (kind, arguments) = match name {
+        "csrf" | "parent" | "vitereactrefresh" => (Output, Bare),
+        "true" | "false" | "this" => (ScriptValue, Bare),
+        "js" | "json" | "entangle" => (ScriptValue, Required),
+        "props" | "aware" | "use" | "inject" | "php" | "unset" => (Setup, Required),
+        "class" | "style" | "bool" | "checked" | "selected" | "disabled" | "readonly"
+        | "required" => (Attribute, Required),
         "dd"
         | "dump"
         | "vite"
@@ -218,50 +336,28 @@ pub(crate) fn is_leaf(name: &str, arguments: &str) -> bool {
         | "fluxappearance"
         | "livewirestyles"
         | "livewirescripts"
-        | "livewirescriptconfig" => arguments.is_empty() || is_condition(arguments),
-        "section" | "slot" => is_condition(arguments) && has_multiple_arguments(arguments),
-        "break" | "continue" => arguments.is_empty() || is_condition(arguments),
-        _ => is_argument_leaf(name) && is_condition(arguments),
-    }
+        | "livewirescriptconfig"
+        | "break"
+        | "continue" => (Output, Optional),
+        "extends" | "extendsfirst" | "each" | "include" | "includeif" | "includewhen"
+        | "includeunless" | "includefirst" | "includeisolated" | "yield" | "stack" | "lang"
+        | "choice" | "method" | "livewire" | "script" => (Output, Required),
+        _ => return None,
+    };
+    Some(LeafSpec { kind, arguments })
 }
 
-fn is_argument_leaf(name: &str) -> bool {
-    matches!(
-        name,
-        "extends"
-            | "extendsfirst"
-            | "each"
-            | "include"
-            | "includeif"
-            | "includewhen"
-            | "includeunless"
-            | "includefirst"
-            | "includeisolated"
-            | "yield"
-            | "stack"
-            | "lang"
-            | "choice"
-            | "json"
-            | "js"
-            | "bool"
-            | "inject"
-            | "method"
-            | "unset"
-            | "use"
-            | "livewire"
-            | "props"
-            | "aware"
-            | "php"
-            | "class"
-            | "style"
-            | "checked"
-            | "selected"
-            | "disabled"
-            | "readonly"
-            | "required"
-            | "script"
-            | "entangle"
-    )
+pub(crate) fn is_leaf(name: &str, arguments: &str) -> bool {
+    if matches!(name, "section" | "slot") {
+        return is_condition(arguments) && has_multiple_arguments(arguments);
+    }
+    leaf_spec(name).is_some_and(|spec| {
+        spec.arguments.accepts(arguments) && (arguments.is_empty() || is_condition(arguments))
+    })
+}
+
+pub(crate) fn is_setup_directive(name: &str) -> bool {
+    leaf_spec(name).is_some_and(|spec| spec.kind == LeafKind::Setup)
 }
 
 pub(crate) fn is_condition(expression: &str) -> bool {
@@ -276,14 +372,11 @@ pub(crate) fn space_before_arguments(name: &str) -> bool {
 }
 
 pub(crate) fn is_attribute_directive(name: &str) -> bool {
-    matches!(
-        name,
-        "class" | "style" | "bool" | "checked" | "selected" | "disabled" | "readonly" | "required"
-    )
+    leaf_spec(name).is_some_and(|spec| spec.kind == LeafKind::Attribute)
 }
 
 pub(crate) fn is_script_directive(name: &str) -> bool {
-    matches!(name, "js" | "json" | "true" | "false" | "entangle" | "this")
+    leaf_spec(name).is_some_and(|spec| spec.kind == LeafKind::ScriptValue)
 }
 
 pub(crate) fn starts_inline_directive(source: &str) -> bool {

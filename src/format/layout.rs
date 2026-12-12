@@ -4,19 +4,12 @@
 //! locates a node in the document IR. The printer receives the rendered Blade
 //! node with its actual width, and no anchor appears in the printed source.
 
-use std::{fmt::Write as _, ops::Range, sync::LazyLock};
+use std::ops::Range;
 
-use memchr::memmem;
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_formatter_core::{FormatElement, IndentWidth, LineMode};
 
-pub(crate) const ANCHOR: &str = "bFmtAst_";
-static ANCHOR_FINDER: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new(ANCHOR));
-
-pub(crate) fn contains_anchor(text: &str) -> bool {
-    text.len() >= ANCHOR.len() && ANCHOR_FINDER.find(text.as_bytes()).is_some()
-}
+const ANCHOR: &str = "bFmtAst_";
 
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -35,20 +28,17 @@ impl Layout {
     }
 
     pub(crate) fn source(&self, source: &str) -> Option<String> {
-        if self.nodes.is_empty() || ANCHOR_FINDER.find(source.as_bytes()).is_some() {
+        if self.nodes.is_empty() || source.contains(ANCHOR) {
             return None;
         }
-        let mut output = String::with_capacity(source.len());
-        let mut sorted: Vec<_> = self.nodes.iter().enumerate().collect();
-        sorted.sort_unstable_by_key(|(_, (span, _))| span.start);
-        let mut copied = 0;
-        for (index, (span, _)) in sorted {
-            output.push_str(source.get(copied..span.start)?);
-            write!(output, "{ANCHOR}{index}_").unwrap();
-            copied = span.end;
-        }
-        output.push_str(&source[copied..]);
-        Some(output)
+        let mut edits: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, (span, _))| (span.clone(), format!("{ANCHOR}{index}_")))
+            .collect();
+        edits.sort_by_key(|(span, _)| span.start);
+        Some(crate::source::EditedSource::apply(source, edits)?.text)
     }
 
     pub(crate) fn try_insert_text<'a>(
@@ -60,12 +50,12 @@ impl Layout {
         invalid: &mut bool,
         out: &mut ArenaVec<'a, FormatElement<'a>>,
     ) -> bool {
-        if text.len() < ANCHOR.len() || ANCHOR_FINDER.find(text.as_bytes()).is_none() {
+        if !text.contains(ANCHOR) {
             return false;
         }
         let mut remaining = text;
         let mut rendered = String::new();
-        while let Some(pos) = ANCHOR_FINDER.find(remaining.as_bytes()) {
+        while let Some(pos) = remaining.find(ANCHOR) {
             let before = &remaining[..pos];
             let marker = &remaining[pos + ANCHOR.len()..];
             let Some((index, next)) = marker.split_once('_') else {

@@ -28,7 +28,6 @@ pub(crate) struct ParsedEditorConfig {
 }
 
 pub(crate) struct DirectoryConfigs {
-    pub(crate) has_editorconfig: bool,
     pub(crate) oxfmt: Option<PathBuf>,
     pub(crate) mago: Option<PathBuf>,
     pub(crate) tailwind: Arc<tailwind::Sorter>,
@@ -42,7 +41,6 @@ pub(crate) struct DirectoryConfigs {
 pub struct ConfigCache {
     nearest: RwLock<FxHashMap<&'static str, FxHashMap<PathBuf, Option<PathBuf>>>>,
     directories: RwLock<FxHashMap<PathBuf, Arc<DirectoryConfigs>>>,
-    sources: RwLock<FxHashMap<PathBuf, Arc<str>>>,
     tailwind: RwLock<FxHashMap<PathBuf, Arc<tailwind::Sorter>>>,
     editorconfig: RwLock<FxHashMap<PathBuf, Arc<ParsedEditorConfig>>>,
     mago: RwLock<FxHashMap<PathBuf, Arc<MagoConfig>>>,
@@ -64,12 +62,10 @@ impl ConfigCache {
         {
             return Ok(Arc::clone(cached));
         }
-        let has_editorconfig = self.nearest(path, EDITORCONFIGS)?.is_some();
         let oxfmt = self.nearest(path, OXFMT_CONFIGS)?;
         let mago = self.nearest(path, MAGO_CONFIGS)?;
         let tailwind = self.tailwind_sorter(path)?;
         let resolved = Arc::new(DirectoryConfigs {
-            has_editorconfig,
             oxfmt,
             mago,
             tailwind,
@@ -118,15 +114,6 @@ impl ConfigCache {
             }
         }
         Ok(found)
-    }
-
-    pub(crate) fn read(&self, path: &Path) -> io::Result<Arc<str>> {
-        if let Some(source) = read_lock(&self.sources).get(path) {
-            return Ok(Arc::clone(source));
-        }
-        let source: Arc<str> = fs::read_to_string(path)?.into();
-        write_lock(&self.sources).insert(path.to_owned(), Arc::clone(&source));
-        Ok(source)
     }
 
     pub(crate) fn tailwind_sorter(&self, path: &Path) -> io::Result<Arc<tailwind::Sorter>> {
@@ -212,15 +199,7 @@ impl ConfigCache {
         path: &Path,
         parse: impl FnOnce(&str) -> io::Result<MagoConfig>,
     ) -> io::Result<Arc<MagoConfig>> {
-        if let Some(config) = read_lock(&self.mago).get(path) {
-            return Ok(Arc::clone(config));
-        }
-        let source = self.read(path)?;
-        let config = parse(source.trim_start_matches('\u{feff}'))
-            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
-        let config = Arc::new(config);
-        write_lock(&self.mago).insert(path.to_owned(), Arc::clone(&config));
-        Ok(config)
+        parsed_config(&self.mago, path, parse)
     }
 
     pub(crate) fn oxfmt_config(
@@ -228,16 +207,27 @@ impl ConfigCache {
         path: &Path,
         parse: impl FnOnce(&str) -> io::Result<ParsedOxfmtConfig>,
     ) -> io::Result<Arc<ParsedOxfmtConfig>> {
-        if let Some(config) = read_lock(&self.oxfmt).get(path) {
-            return Ok(Arc::clone(config));
-        }
-        let source = self.read(path)?;
-        let config = parse(source.trim_start_matches('\u{feff}'))
-            .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
-        let config = Arc::new(config);
-        write_lock(&self.oxfmt).insert(path.to_owned(), Arc::clone(&config));
-        Ok(config)
+        parsed_config(&self.oxfmt, path, parse)
     }
+}
+
+fn parsed_config<T>(
+    cache: &RwLock<FxHashMap<PathBuf, Arc<T>>>,
+    path: &Path,
+    parse: impl FnOnce(&str) -> io::Result<T>,
+) -> io::Result<Arc<T>> {
+    if let Some(config) = read_lock(cache).get(path) {
+        return Ok(Arc::clone(config));
+    }
+    let source = fs::read_to_string(path)?;
+    let config = parse(source.trim_start_matches('\u{feff}'))
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    let mut configs = write_lock(cache);
+    Ok(Arc::clone(
+        configs
+            .entry(path.to_owned())
+            .or_insert_with(|| Arc::new(config)),
+    ))
 }
 
 fn first_existing(directory: &Path, filenames: &[&str]) -> io::Result<Option<PathBuf>> {

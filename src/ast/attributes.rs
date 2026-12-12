@@ -5,6 +5,7 @@ pub(crate) enum ElementKind {
     Blade,
     Livewire,
     Custom,
+    Dotted,
 }
 
 impl ElementKind {
@@ -13,11 +14,17 @@ impl ElementKind {
             Self::Blade
         } else if tag.starts_with("livewire:") {
             Self::Livewire
-        } else if tag.contains(['.', ':']) {
+        } else if tag.contains('.') {
+            Self::Dotted
+        } else if tag.contains(':') {
             Self::Custom
         } else {
             Self::Html
         }
+    }
+
+    pub(crate) fn may_bind_php(self, self_closing: bool) -> bool {
+        self.is_component() || (self == Self::Dotted && self_closing)
     }
 
     pub(crate) fn is_component(self) -> bool {
@@ -45,7 +52,7 @@ impl ElementKind {
                 match self {
                     Self::Blade | Self::Livewire => BladeBinding,
                     Self::Html => AttributeKind::Alpine(Alpine::Binding),
-                    Self::Custom => UnknownBinding,
+                    Self::Custom | Self::Dotted => UnknownBinding,
                 }
             };
         }

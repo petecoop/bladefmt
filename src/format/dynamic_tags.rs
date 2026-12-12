@@ -1,71 +1,28 @@
-use std::fmt::Write as _;
-use std::sync::LazyLock;
-
-use memchr::memmem;
-
-use crate::ast::{
-    Echo,
-    grammar::directive_head,
-    inline::blade_php_end,
-    template::verbatim_end,
-};
+use super::fallback::{Projection, Restore};
+use crate::ast::markup::{after_comment, is_raw_container, raw_container_end};
+use crate::ast::{Echo, grammar::directive_head, inline::blade_php_end, template::verbatim_end};
 use crate::engine::Engine;
+use std::fmt::Write as _;
 
 const TAG_MARKER: &str = "bladefmt-tag-";
-static ECHO_OPEN: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("{{"));
-static RAW_ECHO_OPEN: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new("{!!"));
-
-fn has_dynamic_tag_candidate(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let check_finder = |finder: &memmem::Finder<'static>, skip_comment: bool| {
-        let mut offset = 0;
-        while let Some(pos) = finder.find(&bytes[offset..]) {
-            let start = offset + pos;
-            offset = start + 2;
-            if skip_comment && bytes.get(start..start + 4) == Some(b"{{--") {
-                continue;
-            }
-            let mut back = start;
-            while back > 0 {
-                let b = bytes[back - 1];
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.') {
-                    back -= 1;
-                } else {
-                    break;
-                }
-            }
-            if back > 0 && bytes[back - 1] == b'/' {
-                back -= 1;
-            }
-            if back > 0 && bytes[back - 1] == b'<' {
-                return true;
-            }
-        }
-        false
-    };
-    check_finder(&ECHO_OPEN, true) || check_finder(&RAW_ECHO_OPEN, false)
-}
-
 struct DynamicTag {
     placeholder: String,
     rendered: String,
     self_closing: bool,
 }
 
-pub(super) struct Projection {
-    pub source: String,
+pub(super) struct DynamicTags {
     tags: Vec<DynamicTag>,
 }
 
-impl Projection {
-    pub fn project(source: &str, engine: &Engine) -> Option<Self> {
-        if source.contains(TAG_MARKER) || !has_dynamic_tag_candidate(source) {
+impl DynamicTags {
+    pub fn project(source: &str, engine: &Engine) -> Option<Projection> {
+        if source.contains(TAG_MARKER) || !(source.contains("{{") || source.contains("{!!")) {
             return None;
         }
         let bytes = source.as_bytes();
         let mut cursor = 0;
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut edits = Vec::new();
         let mut tags: Vec<DynamicTag> = Vec::new();
         let mut stack: Vec<(String, String)> = Vec::new();
 
@@ -73,22 +30,13 @@ impl Projection {
             let start = cursor + pos;
             let tail = &source[start..];
 
-            if tail.starts_with("<!--") {
-                cursor = tail[4..]
-                    .find("-->")
-                    .map_or(source.len(), |end| start + 4 + end + 3);
-                continue;
-            }
-            if tail.starts_with("{{--") {
-                cursor = tail[4..]
-                    .find("--}}")
-                    .map_or(source.len(), |end| start + 4 + end + 4);
+            if let Some(rest) = after_comment(tail) {
+                cursor = source.len() - rest.len();
                 continue;
             }
             if tail.starts_with("<?") {
-                cursor = tail[2..]
-                    .find("?>")
-                    .map_or(source.len(), |end| start + 2 + end + 2);
+                cursor =
+                    crate::ast::inline::raw_php_end(tail).map_or(source.len(), |end| start + end);
                 continue;
             }
             if tail.starts_with('@') {
@@ -123,7 +71,7 @@ impl Projection {
                     };
                     cursor = tag_end;
                     if !self_closing && is_raw_container(raw_name) {
-                        cursor = skip_raw_container_body(source, cursor, raw_name);
+                        cursor = raw_container_end(source, cursor, raw_name);
                     }
                 } else {
                     cursor = parsed_name.end;
@@ -136,7 +84,7 @@ impl Projection {
                 if open_key != parsed_name.canonical_key {
                     return None;
                 }
-                edits.push((name_start, parsed_name.end, open_placeholder));
+                edits.push((name_start..parsed_name.end, open_placeholder));
                 cursor = parsed_name.end;
             } else {
                 let (tag_end, self_closing) = scan_start_tag_end(source, parsed_name.end)?;
@@ -147,7 +95,7 @@ impl Projection {
                     let pad = parsed_name.rendered.len() - placeholder.len();
                     placeholder.extend(std::iter::repeat_n('-', pad));
                 }
-                edits.push((name_start, parsed_name.end, placeholder.clone()));
+                edits.push((name_start..parsed_name.end, placeholder.clone()));
                 if !self_closing {
                     stack.push((parsed_name.canonical_key, placeholder.clone()));
                 }
@@ -164,22 +112,12 @@ impl Projection {
             return None;
         }
 
-        let mut projected = String::with_capacity(source.len());
-        let mut copied = 0;
-        for (start, end, replacement) in edits {
-            projected.push_str(&source[copied..start]);
-            projected.push_str(&replacement);
-            copied = end;
-        }
-        projected.push_str(&source[copied..]);
-
-        Some(Self {
-            source: projected,
-            tags,
-        })
+        Projection::new(source, edits, Self { tags })
     }
+}
 
-    pub fn restore(&self, source: &str) -> Option<String> {
+impl Restore for DynamicTags {
+    fn restore(&self, source: &str) -> Option<String> {
         let mut restored = source.to_owned();
         for tag in &self.tags {
             let expected = if tag.self_closing { 1 } else { 2 };
@@ -232,10 +170,7 @@ fn parse_tag_name(
     while pos < bytes.len() {
         let rest = &source[pos..];
         if let Some((echo, len)) = Echo::parse(rest) {
-            if echo.kind.is_client()
-                || !echo.can_format()
-                || echo.source.contains(['\r', '\n'])
-            {
+            if echo.kind.is_client() || !echo.can_format() || echo.source.contains(['\r', '\n']) {
                 return None;
             }
             has_echo = true;
@@ -363,34 +298,4 @@ fn scan_start_tag_end(source: &str, start: usize) -> Option<(usize, bool)> {
         }
     }
     None
-}
-
-fn is_raw_container(name: &str) -> bool {
-    name.eq_ignore_ascii_case("script")
-        || name.eq_ignore_ascii_case("style")
-        || name.eq_ignore_ascii_case("pre")
-        || name.eq_ignore_ascii_case("textarea")
-}
-
-fn skip_raw_container_body(source: &str, body_start: usize, tag: &str) -> usize {
-    let close = format!("</{tag}");
-    let haystack = source.as_bytes();
-    let needle = close.as_bytes();
-    let mut offset = body_start;
-    while let Some(pos) = memchr::memchr(b'<', &haystack[offset..]) {
-        let start = offset + pos;
-        if haystack
-            .get(start..start + needle.len())
-            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
-            && haystack
-                .get(start + needle.len())
-                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
-        {
-            return source[start + needle.len()..]
-                .find('>')
-                .map_or(source.len(), |gt| start + needle.len() + gt + 1);
-        }
-        offset = start + 1;
-    }
-    source.len()
 }

@@ -1,3 +1,4 @@
+use super::fallback::{Projection, Restore};
 use std::ops::Range;
 
 use oxc_allocator::Allocator;
@@ -15,28 +16,25 @@ enum Edit {
     Missing(String),
 }
 
-pub(super) struct Projection {
-    pub source: String,
+pub(super) struct HtmlRepair {
     edits: Vec<Edit>,
 }
 
-impl Projection {
-    pub fn project(source: &str) -> Option<Self> {
+impl HtmlRepair {
+    pub fn project(source: &str) -> Option<Projection> {
         if source.contains(MARKER) || !source.contains("</") {
             return None;
         }
         let mut masked = mask_blade(source)?.into_owned();
-        let mut projected = Self {
-            source: source.to_owned(),
-            edits: Vec::new(),
-        };
+        let mut edits = Vec::new();
+        let mut replacements = Vec::new();
         let mut original_end = 0;
         let mut projected_end = 0;
         let mut block_ranges = None;
         for _ in 0..32 {
             let allocator = Allocator::default();
             let diagnostic = match Parser::new(&allocator, &masked, Dialect::Xhtml).parse() {
-                Ok(_) => return (!projected.edits.is_empty()).then_some(projected),
+                Ok(_) => return Projection::new(source, replacements, Self { edits }),
                 Err(diagnostic) if diagnostic.kind == DiagnosticKind::UnexpectedEndTag => {
                     diagnostic
                 }
@@ -91,30 +89,34 @@ impl Projection {
                         return None;
                     }
                     let close = format!("</{}>", element.key);
-                    replacement.push_str(&marker(projected.edits.len()));
+                    replacement.push_str(&marker(edits.len()));
                     replacement.push_str(&close);
-                    projected.edits.push(Edit::Missing(close));
+                    edits.push(Edit::Missing(close));
                 }
                 if open.len() == index + 1 {
                     return None;
                 }
                 start..start
             } else {
-                replacement = marker(projected.edits.len());
-                projected
-                    .edits
-                    .push(Edit::Surplus(projected.source[start..end].to_owned()));
+                replacement = marker(edits.len());
+                edits.push(Edit::Surplus(
+                    source
+                        .get(original_start..original_start + end - start)?
+                        .to_owned(),
+                ));
                 start..end
             };
             original_end = original_start + range.len();
             projected_end = start + replacement.len();
             masked.replace_range(range.clone(), &replacement);
-            projected.source.replace_range(range, &replacement);
+            replacements.push((original_start..original_end, replacement));
         }
         None
     }
+}
 
-    pub fn restore(&self, mut source: &str) -> Option<String> {
+impl Restore for HtmlRepair {
+    fn restore(&self, mut source: &str) -> Option<String> {
         let mut restored = String::with_capacity(source.len());
         for (index, edit) in self.edits.iter().enumerate() {
             let (before, after) = source.split_once(&marker(index))?;
@@ -161,13 +163,14 @@ fn marker(index: usize) -> String {
 }
 
 fn control_ranges(source: &str) -> Option<Vec<Range<usize>>> {
-    let parsed = ParsedTemplate::parse(source, false).ok()?;
-    let offset = |text: &str| text.as_ptr() as usize - source.as_ptr() as usize;
-    Some(
-        parsed
-            .tree
-            .top_level_bounds()
-            .map(|(open, close)| offset(open.source)..offset(close.source))
-            .collect(),
-    )
+    let parsed = ParsedTemplate::parse(source).ok()?;
+    parsed
+        .tree
+        .top_level_bounds()
+        .map(|(open, close)| {
+            let start = crate::source::span_in(source, open.source)?.start;
+            let end = crate::source::span_in(source, close.source)?.start;
+            Some(start..end)
+        })
+        .collect()
 }

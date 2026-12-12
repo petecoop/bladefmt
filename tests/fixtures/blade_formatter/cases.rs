@@ -2,6 +2,9 @@
 // with bladefmt-specific expectations and additional bladefmt regressions.
 fixture_cases! {
     alpine {
+        (multiline_chain_with_blade, r#"{"wrapLineLength":80}"#),
+        (multiline_handler_chain, r#"{"wrapLineLength":80}"#),
+        (multiline_chain, r#"{"wrapLineLength":80}"#),
         (blade_blocks_in_data_methods),
         (blade_blocks_in_handler_statements),
         (blade_in_alpine_code),
@@ -230,6 +233,8 @@ fixture_cases! {
         (cli_argument_test_php_version, r#"{"phpVersion":"8.2"}"#),
     }
     components {
+        (dotted_binding_with_echo),
+        (isolated_dotted_binding),
         (component_attribute_name),
         (component_attribute_name_2),
         (directive_inside_component_attribute),
@@ -370,6 +375,7 @@ fixture_cases! {
         (extra_liners_option, r#"{"extraLiners":[]}"#),
     }
     php {
+        (numeric_concat),
         (php_block_without_final_semicolon),
         (template_depth_with_mago_preset, r#"{"indentSize":2,"singleAttributePerLine":true}"#),
         (template_depth_with_mago_preset_tabs, r#"{"indentSize":2,"singleAttributePerLine":true,"useTabs":true}"#),
@@ -417,6 +423,7 @@ fixture_cases! {
         (nested_long_props),
     }
     scripts {
+        (multiline_at_tokens),
         (escaped_at_in_javascript, r#"{"wrapLineLength":72}"#),
         (escaped_at_in_json, r#"{"wrapLineLength":72}"#),
         (escaped_at_outside_script_literals, r#"{"expectPreserved":"An escaped at-sign sequence appears in TypeScript code rather than a literal"}"#),
@@ -478,12 +485,15 @@ fixture_cases! {
         (wrap_attributes_min_attrs, r#"{"wrapAttributesMinAttrs":0,"wrapAttributes":"force-expand-multiline"}"#),
     }
     mail {
+        (commented_layout),
+        (layout_after_setup),
         (markdown_html_block),
         (markdown_message_component),
         (markdown_message_directive),
         (unterminated_markdown_echo, r#"{"expectPreserved":"The Markdown mail echo has no closing delimiter"}"#),
     }
     styles {
+        (typed_at_rules),
         (at_rules_in_alpine_and_script_strings),
         (css_at_rule),
         (css_at_rule_echoes),
@@ -522,8 +532,13 @@ fixture_cases! {
         (persist_crosses_html_tags, r#"{"expectPreserved":"@persist opens outside the section and closes inside it"}"#),
     }
     unbalanced {
+        (mismatched_wrapper_conditions, r#"{"expectPreserved":"The opening and closing guards differ"}"#),
+        (conditional_wrapper_comment),
+        (conditional_wrapper_echo),
         (ambiguous_html_branches, r#"{"expectPreserved":"The conditional changes the HTML stack across its branches"}"#),
         (conditional_column_break),
+        (unless_column_break),
+        (mixed_conditional_tags),
         (missing_html_end_tags),
         (surplus_html_end_tag),
         (overrided_unbalanced_directive),

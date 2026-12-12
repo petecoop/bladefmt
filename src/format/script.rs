@@ -13,14 +13,7 @@ use oxc_span::{GetSpan, SourceType};
 
 use super::embedded::Layout;
 use super::inline::{MARKER, Site};
-
-/// Where a Blade block directive line sits among the temporary JavaScript blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlockRole {
-    Open,
-    Alternate,
-    Close,
-}
+use crate::ast::grammar::BlockRole;
 
 /// How a validated Blade fragment appears in Alpine code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -3,7 +3,7 @@
 
 use std::slice;
 
-use super::grammar::{Directive, is_alternate, is_terminal_alternate};
+use super::grammar::{BlockKind, Directive, block_spec, is_alternate, is_terminal_alternate};
 
 #[derive(Clone, Copy)]
 struct BlockId(usize);
@@ -36,6 +36,10 @@ pub(crate) struct Block<'a, T = ()> {
 impl<'a, T> Block<'a, T> {
     pub(crate) fn opening(&self) -> Header<'a> {
         self.branches[0].header
+    }
+
+    pub(crate) fn single_branch(&self) -> Option<(Header<'a>, Header<'a>)> {
+        (self.branches.len() == 1).then_some((self.opening(), self.closing?))
     }
 
     fn related(&self) -> Related {
@@ -163,17 +167,31 @@ impl<'a, T> Directives<'a, T> {
             .filter_map(|block| Some((block.opening(), block.closing?)))
     }
 
-    pub(crate) fn loop_if_contents(&self) -> impl Iterator<Item = impl Iterator<Item = &T>> {
+    pub(crate) fn sibling_pairs(&self) -> impl Iterator<Item = (&Block<'a, T>, &Block<'a, T>)> {
+        let branches = self.blocks.iter().flat_map(|block| &block.branches);
+        std::iter::once(&self.root)
+            .chain(branches.map(|branch| &branch.body))
+            .flat_map(move |body| {
+                let mut previous = None;
+                body.iter().filter_map(move |child| {
+                    let Child::Block(id) = child else { return None };
+                    let block = &self.blocks[id.0];
+                    Some((previous.replace(block)?, block))
+                })
+            })
+    }
+
+    pub(crate) fn loop_conditional_contents(
+        &self,
+    ) -> impl Iterator<Item = impl Iterator<Item = &T>> {
         self.blocks.iter().filter_map(|block| {
-            if block.name != "if" || block.branches.len() != 1 {
+            if block.branches.len() != 1 || block_spec(&block.name)?.kind != BlockKind::Conditional
+            {
                 return None;
             }
             let ancestors = std::iter::successors(block.parent, |id| self.blocks[id.0].parent);
             if !ancestors.into_iter().any(|id| {
-                matches!(
-                    self.blocks[id.0].name.as_str(),
-                    "foreach" | "for" | "forelse" | "while"
-                )
+                block_spec(&self.blocks[id.0].name).is_some_and(|spec| spec.kind.is_loop())
             }) {
                 return None;
             }

@@ -1,0 +1,13 @@
+<main>
+    <div class="column">
+        @foreach ($holes as $hole)
+            <p>{{ $hole }}</p>
+            @unless (($loop->iteration % 3) === 0)
+                @unless (($loop->iteration % 6) === 0)
+                    </div>
+                    <div class='column'>
+                @endunless
+            @endunless
+        @endforeach
+    </div>
+</main>

@@ -1,3 +1,4 @@
+use super::fallback::{Projection, Restore};
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
@@ -7,24 +8,24 @@ use oxc_htmlish_parser::{
 use super::has_blade_syntax;
 use crate::ast::{
     Echo,
+    markup::{is_raw_container, tag_name},
     template::{ParsedTemplate, mask_blade},
 };
 
 const MARKER: &str = "bladefmt-raw-markup-";
 
-pub(super) struct Projection<'a> {
-    pub source: String,
-    bodies: Vec<Body<'a>>,
+pub(super) struct RawMarkup {
+    bodies: Vec<Body>,
 }
 
-struct Body<'a> {
-    name: &'a str,
-    content: &'a str,
+struct Body {
+    name: String,
+    content: String,
     marker: String,
 }
 
-impl<'a> Projection<'a> {
-    pub fn from_source(source: &'a str) -> Option<Self> {
+impl RawMarkup {
+    pub fn project(source: &str) -> Option<Projection> {
         if source.contains(MARKER) || !has_raw_container_tag(source) {
             return None;
         }
@@ -38,21 +39,14 @@ impl<'a> Projection<'a> {
         .parse()
         .or_else(|_| Parser::new(&allocator, source, Dialect::Html).parse())
         .ok()?;
-        let mut projection = Self {
-            source: String::with_capacity(source.len()),
-            bodies: Vec::new(),
-        };
+        let mut bodies = Vec::new();
+        let mut edits = Vec::new();
         let mut copied = 0;
         for node in &parsed.nodes {
             let NodeKind::Element(element) = &node.kind else {
                 continue;
             };
-            if element.namespace != Namespace::Html
-                || !matches!(
-                    element.key,
-                    "textarea" | "pre" | "listing" | "xmp" | "script" | "style"
-                )
-            {
+            if element.namespace != Namespace::Html || !is_raw_container(element.key) {
                 continue;
             }
             let start = element.start_tag.end as usize;
@@ -68,29 +62,26 @@ impl<'a> Projection<'a> {
             {
                 continue;
             }
-            projection.source.push_str(&source[copied..start]);
-            let index = projection.bodies.len();
+            let index = bodies.len();
             let marker = if is_code {
                 format!("/*{MARKER}{index};*/")
             } else {
                 format!("{MARKER}{index};")
             };
-            projection.source.push_str(&marker);
-            projection.bodies.push(Body {
-                name: element.name.slice(source),
-                content: body,
+            edits.push((start..end, marker.clone()));
+            bodies.push(Body {
+                name: element.name.slice(source).to_owned(),
+                content: body.to_owned(),
                 marker,
             });
             copied = end;
         }
-        if projection.bodies.is_empty() {
-            return None;
-        }
-        projection.source.push_str(&source[copied..]);
-        Some(projection)
+        Projection::new(source, edits, Self { bodies })
     }
+}
 
-    pub fn restore(&self, mut source: &str) -> Option<String> {
+impl Restore for RawMarkup {
+    fn restore(&self, mut source: &str) -> Option<String> {
         let mut original = String::with_capacity(source.len());
         for body in &self.bodies {
             let (before, remainder) = source.split_once(&body.marker)?;
@@ -103,12 +94,12 @@ impl<'a> Projection<'a> {
                 || !remainder
                     .strip_prefix("</")?
                     .get(..body.name.len())?
-                    .eq_ignore_ascii_case(body.name)
+                    .eq_ignore_ascii_case(&body.name)
             {
                 return None;
             }
             original.push_str(before);
-            original.push_str(body.content);
+            original.push_str(&body.content);
             source = remainder;
         }
         if source.contains(MARKER) {
@@ -120,38 +111,16 @@ impl<'a> Projection<'a> {
 }
 
 fn has_raw_container_tag(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let mut offset = 0;
-    while let Some(pos) = memchr::memchr(b'<', &bytes[offset..]) {
-        let tail = &bytes[offset + pos + 1..];
-        let matched = [
-            b"textarea".as_slice(),
-            b"pre".as_slice(),
-            b"listing".as_slice(),
-            b"xmp".as_slice(),
-            b"script".as_slice(),
-            b"style".as_slice(),
-        ]
-        .iter()
-        .any(|tag| {
-            tail.get(..tag.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))
-                && tail
-                    .get(tag.len())
-                    .is_some_and(|next| next.is_ascii_whitespace() || matches!(next, b'>' | b'/'))
-        });
-        if matched {
-            return true;
-        }
-        offset += pos + 1;
-    }
-    false
+    source
+        .split('<')
+        .skip(1)
+        .any(|tail| is_raw_container(tag_name(tail)))
 }
 
 // Every block that opens in the body also closes there, so hiding it cannot
 // pair a directive inside the raw text with one outside it.
 fn self_contained_blade(body: &str) -> bool {
-    ParsedTemplate::parse(body, false).is_ok()
+    ParsedTemplate::parse(body).is_ok()
 }
 
 fn echoes_only(mut body: &str) -> bool {

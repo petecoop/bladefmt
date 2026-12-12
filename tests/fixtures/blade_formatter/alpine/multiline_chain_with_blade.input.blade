@@ -1,0 +1,1 @@
+<div x-data="{ content: @entangle($id), focus() {document.getElementById(this.monacoId).dispatchEvent(new CustomEvent('monaco-editor-focused', { detail: { monacoId: this.monacoId } }));} }"></div>

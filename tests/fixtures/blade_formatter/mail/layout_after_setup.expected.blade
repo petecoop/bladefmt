@@ -1,0 +1,10 @@
+@props(['user'])
+@php
+    $name = $user->name;
+@endphp
+{{-- greeting --}}
+<x-mail::message>
+# Hello {{ $name }}
+
+    keep this code indented
+</x-mail::message>

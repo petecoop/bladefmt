@@ -7,6 +7,7 @@ mod editorconfig;
 mod engine;
 mod format;
 mod php;
+mod source;
 mod tailwind;
 
 use std::{io, path::Path};

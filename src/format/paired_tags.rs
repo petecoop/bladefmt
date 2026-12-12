@@ -1,5 +1,4 @@
-use std::fmt::Write as _;
-
+use super::fallback::{Projection, Restore};
 use oxc_allocator::Allocator;
 use oxc_htmlish_parser::{
     Dialect, Parser,
@@ -7,23 +6,22 @@ use oxc_htmlish_parser::{
 };
 
 use super::{has_blade_syntax, normal_html_context};
-use crate::{
-    ast::{
-        grammar::split_directive,
-        template::{BodyPart, ChunkKind, ParsedTemplate, mask_blade},
-    },
-    php::condition_end,
+use crate::ast::{
+    DirectiveBlock,
+    grammar::{BlockKind, Directive, block_spec},
+    inline::Fragment,
+    template::{BodyPart, ChunkKind, ParsedTemplate, markup_chunks, mask_blade, mask_fragments},
 };
+use crate::source::span_in;
 
 const MARKER: &str = "bladefmt-paired-tag";
 
-pub(super) struct Projection<'a> {
-    pub source: String,
-    tags: Vec<&'a str>,
+struct PairedTags {
+    tags: Vec<String>,
 }
 
-impl Projection<'_> {
-    pub fn restore(&self, mut source: &str) -> Option<String> {
+impl Restore for PairedTags {
+    fn restore(&self, mut source: &str) -> Option<String> {
         let mut output = String::with_capacity(source.len());
         for (index, tag) in self.tags.iter().enumerate() {
             let (before, remaining) = source.split_once(&marker(index))?;
@@ -42,77 +40,70 @@ impl Projection<'_> {
     }
 }
 
-pub(super) fn project(source: &str) -> Option<Projection<'_>> {
-    if source.contains(MARKER) || !contains_ascii_ignore_case(source, "@endif") {
+pub(super) fn project(source: &str) -> Option<Projection> {
+    if source.contains(MARKER) || !source.contains('@') {
         return None;
     }
-    let lines: Vec<_> = source.split_inclusive('\n').collect();
-    let mut projection = Projection {
-        source: String::new(),
-        tags: Vec::new(),
-    };
-    let mut copied = 0;
-    for opening in 0..lines.len().saturating_sub(5) {
-        if opening < copied {
-            continue;
+    let parsed = ParsedTemplate::parse(source).ok()?;
+    let mut tags = Vec::new();
+    for (left, right) in parsed.tree.sibling_pairs() {
+        if let Some((open, close)) = conditional_pair(source, left, right) {
+            tags.extend([open, close]);
         }
-        let Some(condition) = if_condition(lines[opening]) else {
-            continue;
-        };
-        let tag = lines[opening + 1].trim();
-        if !tag.starts_with('<') || has_blade_syntax(tag) || !is_endif(lines[opening + 2]) {
-            continue;
-        }
-        // Only consider the next Blade line. A control directive in the
-        // intervening fragment could change the tag boundaries.
-        let Some(closing) = (opening + 3..lines.len()).find(|&i| has_blade_syntax(lines[i])) else {
-            break;
-        };
-        if closing + 2 >= lines.len()
-            || if_condition(lines[closing]) != Some(condition)
-            || !is_endif(lines[closing + 2])
-        {
-            continue;
-        }
-        let end_tag = lines[closing + 1].trim();
-        if !end_tag.starts_with("</") || !balanced_pair(tag, &lines[opening + 3..closing], end_tag)
-        {
-            continue;
-        }
-
-        append_lines(&mut projection.source, &lines[copied..opening + 1]);
-        writeln!(projection.source, "{}", marker(projection.tags.len())).unwrap();
-        projection.tags.push(tag);
-        append_lines(&mut projection.source, &lines[opening + 2..closing + 1]);
-        writeln!(projection.source, "{}", marker(projection.tags.len())).unwrap();
-        projection.tags.push(end_tag);
-        copied = closing + 2;
     }
-    if projection.tags.is_empty() {
-        return None;
+    if let Some(restarts) = restarted_tags(&parsed) {
+        tags.extend(restarts);
     }
-    append_lines(&mut projection.source, &lines[copied..]);
-    Some(projection)
+    project_tags(source, tags)
 }
 
-pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
-    if source.contains(MARKER)
-        || (!contains_ascii_ignore_case(source, "@for")
-            && !contains_ascii_ignore_case(source, "@while"))
+fn conditional_pair<'a>(
+    source: &'a str,
+    left: &DirectiveBlock<'a, BodyPart<'a>>,
+    right: &DirectiveBlock<'a, BodyPart<'a>>,
+) -> Option<(&'a str, &'a str)> {
+    if left.name != right.name || block_spec(&left.name)?.kind != BlockKind::Conditional {
+        return None;
+    }
+    let (first, first_end) = left.single_branch()?;
+    let (second, second_end) = right.single_branch()?;
+    let condition = |head| {
+        let args = Directive::parse(head)?.arguments;
+        if args.is_empty() {
+            return Some("");
+        }
+        let expression = args.strip_prefix('(')?.strip_suffix(')')?.trim();
+        (!expression.is_empty()).then_some(expression)
+    };
+    if condition(first.source)? != condition(second.source)? {
+        return None;
+    }
+    let between =
+        |before, after| source.get(span_in(source, before)?.end..span_in(source, after)?.start);
+    let open = between(first.source, first_end.source)?.trim();
+    let close = between(second.source, second_end.source)?.trim();
+    if !open.starts_with('<')
+        || !close.starts_with("</")
+        || has_blade_syntax(open)
+        || has_blade_syntax(close)
     {
         return None;
     }
-    let parsed = ParsedTemplate::parse(source, false).ok()?;
+    let body = between(first_end.source, second.source)?;
+    let (_, fragments) = markup_chunks(body)?;
+    if !fragments
+        .iter()
+        .all(|fragment| matches!(fragment, Fragment::Comment(_) | Fragment::Echo(_)))
+    {
+        return None;
+    }
+    balanced_pair(open, &mask_fragments(body, &fragments)?, close).then_some((open, close))
+}
+
+fn restarted_tags<'a>(parsed: &ParsedTemplate<'a>) -> Option<Vec<&'a str>> {
+    let source = parsed.source;
     let mut pairs = Vec::new();
-    for body in parsed.tree.loop_if_contents() {
-        let mut parts = body.filter_map(|part| match part {
-            BodyPart::Chunk {
-                source,
-                kind: ChunkKind::Opaque,
-                ..
-            } if source.trim().is_empty() => None,
-            _ => Some(part),
-        });
+    for body in parsed.tree.loop_conditional_contents() {
         fn tag<'s>(part: &BodyPart<'s>) -> Option<&'s str> {
             match part {
                 BodyPart::Chunk {
@@ -123,6 +114,7 @@ pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
                 _ => None,
             }
         }
+        let mut parts = body.filter(|part| !tag(part).is_some_and(str::is_empty));
         let Some(close) = parts
             .next()
             .and_then(tag)
@@ -150,11 +142,10 @@ pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
     let root = Parser::new(&allocator, &masked, Dialect::Xhtml)
         .parse()
         .ok()?;
-    let position = |tag: &str| tag.as_ptr() as usize - source.as_ptr() as usize;
     let mut edits = Vec::new();
     for (close, open) in pairs {
-        let closing = position(close);
-        let opening = position(open);
+        let closing = span_in(source, close)?.start;
+        let opening = span_in(source, open)?.start;
         let Some((original, parent)) = root.nodes.iter().find_map(|node| {
             let NodeKind::Element(element) = &node.kind else {
                 return None;
@@ -179,77 +170,38 @@ pub(super) fn restart(source: &str) -> Option<Projection<'_>> {
                     && element.end_tag.is_some()
             });
         if same_parent {
-            edits.extend([(closing, close), (opening, open)]);
+            edits.extend([close, open]);
         }
     }
-    if edits.is_empty() {
+    Some(edits)
+}
+
+fn project_tags<'a>(source: &'a str, tags: Vec<&'a str>) -> Option<Projection> {
+    if tags.is_empty() {
         return None;
     }
-    edits.sort_unstable_by_key(|(offset, _)| *offset);
-    let mut projection = Projection {
-        source: String::with_capacity(source.len()),
-        tags: Vec::with_capacity(edits.len()),
-    };
-    let mut copied = 0;
-    for (start, tag) in edits {
-        projection.source.push_str(&source[copied..start]);
-        projection.source.push_str(&marker(projection.tags.len()));
-        projection.tags.push(tag);
-        copied = start + tag.len();
-    }
-    projection.source.push_str(&source[copied..]);
-    Some(projection)
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let haystack = haystack.as_bytes();
-    let needle = needle.as_bytes();
-    let Some(&first) = needle.first() else {
-        return true;
-    };
-    let lower = first.to_ascii_lowercase();
-    let upper = first.to_ascii_uppercase();
-    let mut offset = 0;
-    while let Some(pos) = memchr::memchr2(lower, upper, &haystack[offset..]) {
-        let start = offset + pos;
-        if haystack
-            .get(start..start + needle.len())
-            .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
-        {
-            return true;
-        }
-        offset = start + 1;
-    }
-    false
-}
-
-fn append_lines(output: &mut String, lines: &[&str]) {
-    for line in lines {
-        output.push_str(line);
-    }
+    let mut spans = tags
+        .into_iter()
+        .map(|tag| span_in(source, tag))
+        .collect::<Option<Vec<_>>>()?;
+    spans.sort_by_key(|span| span.start);
+    let tags = spans
+        .iter()
+        .map(|span| source[span.clone()].to_owned())
+        .collect();
+    let edits = spans
+        .into_iter()
+        .enumerate()
+        .map(|(index, span)| (span, marker(index)));
+    Projection::new(source, edits, PairedTags { tags })
 }
 
 fn marker(index: usize) -> String {
     format!("{{{{-- {MARKER}-{index} --}}}}")
 }
 
-fn is_endif(line: &str) -> bool {
-    line.trim().eq_ignore_ascii_case("@endif")
-}
-
-fn if_condition(line: &str) -> Option<&str> {
-    let (name, arguments) = split_directive(line.trim())?;
-    let end = condition_end(arguments)?;
-    if !name.eq_ignore_ascii_case("if") || end != arguments.len() {
-        return None;
-    }
-    Some(arguments[1..end - 1].trim())
-}
-
-fn balanced_pair(open: &str, body: &[&str], close: &str) -> bool {
-    let mut source = String::from(open);
-    append_lines(&mut source, body);
-    source.push_str(close);
+fn balanced_pair(open: &str, body: &str, close: &str) -> bool {
+    let source = format!("{open}{body}{close}");
     let allocator = Allocator::default();
     let Ok(root) = Parser::new(&allocator, &source, Dialect::Html).parse() else {
         return false;

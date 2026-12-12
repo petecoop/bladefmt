@@ -1,21 +1,18 @@
 //! Parse Blade boundaries and mixed chunks before assigning formatter layout.
 
-use std::sync::LazyLock;
-
-use memchr::memmem;
-
 use super::{
     DirectiveBlock, DirectiveHeader, DirectiveTransition, Directives, Echo, RelatedDirective,
     comments::{is_html_ignored_directive, mentions_ignore_marker, standalone_comment},
     custom::CustomEnds,
     grammar::{
-        Directive, block_opener, directive_head, is_alternate, is_attribute_directive,
-        is_condition, is_custom_leaf, is_custom_name, is_leaf, split_directive,
-        starts_inline_directive,
+        ArgumentPolicy, Directive, block_opener, directive_head, is_alternate,
+        is_attribute_directive, is_branch_or_closer, is_condition, is_custom_leaf, is_custom_name,
+        is_leaf, split_directive, starts_inline_directive,
     },
     inline::{self, Fragment, InlineChunk, InlineParser},
 };
 use crate::php::{block_end, condition_end, has_multiple_arguments};
+use crate::source::{SourceLines, span_in};
 
 #[derive(Clone, Copy)]
 pub(crate) enum BoundaryKind {
@@ -99,83 +96,82 @@ pub(crate) struct ParsedTemplate<'a> {
     pub(crate) fragments: Vec<Fragment<'a>>,
 }
 
+#[derive(PartialEq, Eq)]
+enum SectionPolicy {
+    Nested,
+    Declarations,
+}
+
 impl<'a> ParsedTemplate<'a> {
-    pub(crate) fn parse(
-        source: &'a str,
-        adjacent_sections_are_declarations: bool,
-    ) -> Result<Self, ParseError> {
-        let mut source_lines: Option<SourceLines<'a>> = None;
-        let base_ptr = source.as_ptr() as usize;
-        let source_end_ptr = base_ptr + source.len();
-        let mut line_cursor_ptr = base_ptr;
-        let mut line_cursor_num = 1usize;
-        let mut tree = Directives::default();
-        let mut boundaries = Vec::new();
-        let mut inline = InlineParser::default();
-        let custom_ends = CustomEnds::from_source(source);
-        let has_cr = memchr::memchr(b'\r', source.as_bytes()).is_some();
-        let may_have_html_ignore = may_contain_html_ignore(source);
-        let mut pending = vec![source];
+    pub(crate) fn parse(source: &'a str) -> Result<Self, ParseError> {
+        let mut parser = TemplateParser::new(source, SectionPolicy::Nested);
+        if let Err(error) = parser.parse() {
+            if !parser.saw_adjacent_sections {
+                return Err(error);
+            }
+            parser = TemplateParser::new(source, SectionPolicy::Declarations);
+            parser.parse()?;
+        }
+        Ok(Self {
+            source,
+            tree: parser.tree,
+            boundaries: parser.boundaries,
+            fragments: parser.inline.fragments,
+        })
+    }
+}
+
+struct TemplateParser<'a> {
+    source: &'a str,
+    source_lines: SourceLines<'a>,
+    tree: Directives<'a, BodyPart<'a>>,
+    boundaries: Vec<SyntaxBoundary<'a>>,
+    inline: InlineParser<'a>,
+    custom_ends: CustomEnds<'a>,
+    policy: SectionPolicy,
+    saw_adjacent_sections: bool,
+}
+
+impl<'a> TemplateParser<'a> {
+    fn new(source: &'a str, policy: SectionPolicy) -> Self {
+        Self {
+            source,
+            source_lines: SourceLines::new(source),
+            tree: Directives::default(),
+            boundaries: Vec::new(),
+            inline: InlineParser::default(),
+            custom_ends: CustomEnds::from_source(source),
+            policy,
+            saw_adjacent_sections: false,
+        }
+    }
+
+    fn parse(&mut self) -> Result<(), ParseError> {
+        let mut pending = vec![self.source];
         let mut tag = OpenTag::default();
         while let Some(mut unprocessed) = pending.pop() {
             while !unprocessed.is_empty() {
-                let (line, next_line) = if has_cr {
-                    split_line(unprocessed)
-                } else {
-                    split_line_lf(unprocessed)
-                };
-                let line_ptr = line.as_ptr() as usize;
-                let location = if line_ptr == line_cursor_ptr {
-                    let loc = Some(line_cursor_num);
-                    if !next_line.is_empty() {
-                        line_cursor_ptr = next_line.as_ptr() as usize;
-                        line_cursor_num += 1;
-                    } else {
-                        line_cursor_ptr = source_end_ptr;
-                    }
-                    loc
-                } else if line_ptr > line_cursor_ptr && line_ptr <= source_end_ptr {
-                    let skipped = &source[line_cursor_ptr - base_ptr..line_ptr - base_ptr];
-                    line_cursor_num += count_newlines(skipped);
-                    line_cursor_ptr = if !next_line.is_empty() {
-                        line_cursor_num += 1;
-                        next_line.as_ptr() as usize
-                    } else {
-                        source_end_ptr
-                    };
-                    Some(line_cursor_num - usize::from(!next_line.is_empty()))
-                } else {
-                    source_lines
-                        .get_or_insert_with(|| SourceLines::new(source))
-                        .line(line)
-                };
-                if memchr::memchr3(b'{', b'?', b'@', line.as_bytes()).is_none()
-                    && (!may_have_html_ignore || !is_html_ignored_directive(line))
-                {
-                    tag.consume(line);
-                    tree.content(BodyPart::Chunk {
-                        source: &unprocessed[..unprocessed.len() - next_line.len()],
-                        line: location,
-                        kind: ChunkKind::Opaque,
-                    });
-                    unprocessed = next_line;
-                    continue;
-                }
-                let content = trim_ascii_ws(line);
+                let (line, next_line) = split_line(unprocessed);
+                let location = self.source_lines.line(line);
+                let content = line.trim();
                 let issue = |message: String| ParseError {
                     message,
                     line: location,
                 };
-                if tree.current().is_some_and(|chain| chain.name == "case")
+                if self
+                    .tree
+                    .current()
+                    .is_some_and(|chain| chain.name == "case")
                     && starts_case_boundary(content)
                 {
-                    let related = tree
+                    let related = self
+                        .tree
                         .close(DirectiveHeader {
                             source: &content[..0],
-                            boundary: boundaries.len(),
+                            boundary: self.boundaries.len(),
                         })
                         .ok_or_else(|| issue("unexpected case boundary".into()))?;
-                    boundaries.push(SyntaxBoundary {
+                    self.boundaries.push(SyntaxBoundary {
                         line: None,
                         kind: BoundaryKind::Close(related),
                         text: BoundaryText::Omitted,
@@ -183,8 +179,12 @@ impl<'a> ParsedTemplate<'a> {
                     });
                 }
                 if tag.inside
-                    && let Some((prefix, after)) =
-                        split_closed_tag_shorthand(line, tag, tree.current(), &custom_ends)
+                    && let Some((prefix, after)) = split_closed_tag_shorthand(
+                        line,
+                        tag,
+                        self.tree.current(),
+                        &self.custom_ends,
+                    )
                 {
                     pending.push(next_line);
                     pending.push(after);
@@ -192,17 +192,18 @@ impl<'a> ParsedTemplate<'a> {
                     break;
                 }
                 if !tag.inside
-                    && let Some(parts) = shorthand_parts(content, tree.current(), &custom_ends)
+                    && let Some(parts) =
+                        shorthand_parts(content, self.tree.current(), &self.custom_ends)
                 {
                     pending.push(next_line);
                     pending.extend(parts.into_iter().rev());
                     break;
                 }
-                let html_ignore = may_have_html_ignore && is_html_ignored_directive(content);
-                let has_custom_block = !tag.inside && custom_ends.closing(content).is_some();
+                let html_ignore = is_html_ignored_directive(content);
+                let has_custom_block = !tag.inside && self.custom_ends.closing(content).is_some();
                 if !has_blade_syntax_with_tag(line, tag) && !html_ignore && !has_custom_block {
                     tag.consume(line);
-                    tree.content(BodyPart::Chunk {
+                    self.tree.content(BodyPart::Chunk {
                         source: &unprocessed[..unprocessed.len() - next_line.len()],
                         line: location,
                         kind: ChunkKind::Opaque,
@@ -211,11 +212,11 @@ impl<'a> ParsedTemplate<'a> {
                     continue;
                 }
 
-                if (tag.raw_text == Some("style") || custom_ends.closing(content).is_none())
+                if (tag.raw_text == Some("style") || self.custom_ends.closing(content).is_none())
                     && let Some(rules) = style_rules(line)
                 {
                     tag.consume(line);
-                    tree.content(BodyPart::Chunk {
+                    self.tree.content(BodyPart::Chunk {
                         source: &unprocessed[..unprocessed.len() - next_line.len()],
                         line: location,
                         kind: ChunkKind::Style(rules),
@@ -224,254 +225,299 @@ impl<'a> ParsedTemplate<'a> {
                     continue;
                 }
 
-            if !tag.inside
-                && let Some(block) = standalone_verbatim(unprocessed)
-            {
-                let opening = boundaries.len();
-                tree.open(
-                    "verbatim".into(),
-                    vec!["endverbatim".into()],
-                    DirectiveHeader {
-                        source: block.opening,
-                        boundary: opening,
-                    },
-                );
-                boundaries.push(SyntaxBoundary {
-                    line: location,
-                    kind: BoundaryKind::Open,
-                    text: BoundaryText::Line(block.opening),
-                    followed_by_case: false,
-                });
-                let mut body = block.body;
-                while !body.is_empty() {
-                    let (line, rest) = split_line(body);
-                    tag.consume(line);
-                    tree.content(BodyPart::Chunk {
-                        source: &body[..body.len() - rest.len()],
-                        line: source_lines
-                            .get_or_insert_with(|| SourceLines::new(source))
-                            .line(trim_ascii_ws(line)),
-                        kind: ChunkKind::Opaque,
-                    });
-                    body = rest;
+                if !tag.inside
+                    && let Some(block) = standalone_verbatim(unprocessed)
+                {
+                    self.verbatim(&block, &mut tag, location)?;
+                    unprocessed = block.remaining;
+                    continue;
                 }
-                let related = tree
-                    .close(DirectiveHeader {
-                        source: block.closing,
-                        boundary: boundaries.len(),
-                    })
-                    .ok_or_else(|| issue("unmatched @endverbatim".into()))?;
-                boundaries.push(SyntaxBoundary {
-                    line: source_lines
-                        .get_or_insert_with(|| SourceLines::new(source))
-                        .line(block.closing),
-                    kind: BoundaryKind::Close(related),
-                    text: BoundaryText::Line(block.closing),
+                let text = if !tag.inside
+                    && let Some((tags, remainder)) = adjacent_php(unprocessed)
+                {
+                    unprocessed = remainder;
+                    BoundaryText::AdjacentPhp(tags)
+                } else if !tag.inside
+                    && let Some((text, remainder)) = standalone_php(unprocessed)
+                {
+                    unprocessed = remainder;
+                    text
+                } else if !tag.inside
+                    && tag.raw_text != Some("title")
+                    && let Some((echo, remainder)) = standalone_echo(unprocessed)
+                {
+                    unprocessed = remainder;
+                    BoundaryText::Echo(echo)
+                } else if !tag.inside
+                    && ((tag.raw_text != Some("script")
+                        && content.starts_with("@@")
+                        && escaped_directive(content))
+                        || opaque_inline_directive(content))
+                {
+                    unprocessed = next_line;
+                    BoundaryText::Line(content)
+                } else if !tag.inside
+                    && (content.starts_with("{{--") || html_ignore)
+                    && let Some((text, remaining)) = standalone_comment(unprocessed)
+                {
+                    unprocessed = remaining;
+                    text
+                } else if html_ignore
+                    || content.starts_with("{{--")
+                        && content
+                            .strip_prefix("{{--")
+                            .and_then(|comment| comment.split_once("--}}"))
+                            .is_some_and(|(body, _)| mentions_ignore_marker(body))
+                {
+                    return Err(issue(
+                        "unterminated or unsupported Blade comment or ignore region".into(),
+                    ));
+                } else if !tag.inside
+                    && content.starts_with('@')
+                    && !content.starts_with("@@")
+                    && !(tag.in_style_body() && starts_css_at_rule(content))
+                    && verbatim_end(unprocessed.trim_start_matches([' ', '\t'])).is_none()
+                    && (!starts_inline_directive(content) || leading_directive(content).is_some())
+                {
+                    let (content, remainder) =
+                        multiline_directive(unprocessed).unwrap_or((content, next_line));
+                    unprocessed = remainder;
+
+                    self.directive(content, unprocessed, &pending, location)?;
+                    continue;
+                } else {
+                    let (chunk, remaining) = self
+                        .inline
+                        .parse_line(unprocessed, &mut tag)
+                        .ok_or_else(|| {
+                            let (fragment, message) = self.inline.failure.unwrap_or((
+                                unprocessed,
+                                "unterminated or unsupported inline Blade syntax",
+                            ));
+                            ParseError {
+                                message: message.into(),
+                                line: self.source_lines.line(fragment),
+                            }
+                        })?;
+                    self.tree.content(BodyPart::Chunk {
+                        source: &unprocessed[..unprocessed.len() - remaining.len()],
+                        line: location,
+                        kind: ChunkKind::Inline(chunk),
+                    });
+                    unprocessed = remaining;
+                    continue;
+                };
+
+                self.push_boundary(SyntaxBoundary {
+                    line: location,
+                    kind: BoundaryKind::Literal,
+                    text,
                     followed_by_case: false,
                 });
-                unprocessed = block.remaining;
-                continue;
-            }
-
-            let index = boundaries.len();
-            let mut followed_by_case = false;
-            let (kind, text) = if !tag.inside
-                && let Some((tags, remainder)) = adjacent_php(unprocessed)
-            {
-                unprocessed = remainder;
-                (BoundaryKind::Literal, BoundaryText::AdjacentPhp(tags))
-            } else if !tag.inside
-                && let Some((text, remainder)) = standalone_php(unprocessed)
-            {
-                unprocessed = remainder;
-                (BoundaryKind::Literal, text)
-            } else if !tag.inside
-                && tag.raw_text != Some("title")
-                && let Some((echo, remainder)) = standalone_echo(unprocessed)
-            {
-                unprocessed = remainder;
-                (BoundaryKind::Literal, BoundaryText::Echo(echo))
-            } else if !tag.inside
-                && ((tag.raw_text != Some("script")
-                    && content.starts_with("@@")
-                    && escaped_directive(content))
-                    || opaque_inline_directive(content))
-            {
-                unprocessed = next_line;
-                (BoundaryKind::Literal, BoundaryText::Line(content))
-            } else if !tag.inside
-                && (content.starts_with("{{--") || html_ignore)
-                && let Some((text, remaining)) = standalone_comment(unprocessed)
-            {
-                unprocessed = remaining;
-                (BoundaryKind::Literal, text)
-            } else if html_ignore
-                || content.starts_with("{{--")
-                    && content
-                        .strip_prefix("{{--")
-                        .and_then(|comment| comment.split_once("--}}"))
-                        .is_some_and(|(body, _)| mentions_ignore_marker(body))
-            {
-                return Err(issue(
-                    "unterminated or unsupported Blade comment or ignore region".into(),
-                ));
-            } else if !tag.inside
-                && content.starts_with('@')
-                && !content.starts_with("@@")
-                && !(tag.in_style_body() && starts_css_at_rule(content))
-                && verbatim_end(unprocessed.trim_start_matches([' ', '\t'])).is_none()
-                && (!starts_inline_directive(content) || leading_directive(content).is_some())
-            {
-                let (content, remainder) =
-                    multiline_directive(unprocessed).unwrap_or((content, next_line));
-                unprocessed = remainder;
-                let (leading, content) = leading_directive(content)
-                    .map_or((None, content), |(leading, rest)| (Some(leading), rest));
-                let (head, suffix) = inline_section_text(content).unwrap_or((
-                    closing_directive_with_text(content, tree.current()).unwrap_or(content),
-                    "",
-                ));
-                let directive = Directive::parse(head).ok_or_else(|| {
-                    issue("malformed Blade directive or unterminated arguments".into())
-                })?;
-                let name = directive.name;
-                let keyword = &directive.keyword;
-                let arguments = directive.arguments;
-                let section_declaration = adjacent_sections_are_declarations
-                    && keyword == "section"
-                    && is_condition(arguments)
-                    && starts_section(unprocessed);
-                let mut bare_custom = false;
-                let kind = if keyword == "case" || keyword == "default" {
-                    let chain = tree
-                        .current_mut()
-                        .ok_or_else(|| issue(format!("@{name} has no matching @switch")))?;
-                    let valid = match keyword.as_str() {
-                        "case" => is_condition(arguments),
-                        _ => arguments.is_empty() && !chain.saw_else,
-                    };
-                    if chain.name != "switch" || !valid {
-                        return Err(issue(format!(
-                            "unexpected @{name} in @{} block",
-                            chain.name
-                        )));
-                    }
-                    if keyword == "default" {
-                        chain.saw_else = true;
-                    }
-                    let switch = chain.opening().boundary;
-                    tree.open(
-                        "case".into(),
-                        vec!["break".into()],
-                        DirectiveHeader {
-                            source: head,
-                            boundary: index,
-                        },
-                    );
-                    BoundaryKind::OpenCase { switch }
-                } else if keyword == "break"
-                    && arguments.is_empty()
-                    && tree.current().is_some_and(|chain| chain.name == "case")
-                {
-                    let related = tree
-                        .close(DirectiveHeader {
-                            source: head,
-                            boundary: index,
-                        })
-                        .ok_or_else(|| issue("unexpected case boundary".into()))?;
-                    let after = following(unprocessed, &pending);
-                    followed_by_case = starts_case_label(after.trim_start())
-                        && !split_line(after).0.trim().is_empty();
-                    BoundaryKind::Close(related)
-                } else if is_leaf(keyword, arguments) || section_declaration {
-                    BoundaryKind::Literal
-                } else if let Some((ends, optional)) = block_opener(keyword, arguments)
-                    .map(|(ends, optional)| {
-                        (ends.iter().map(|end| (*end).into()).collect(), optional)
-                    })
-                    .or_else(|| {
-                        custom_ends
-                            .closing(head)
-                            .map(|end| (vec![end.to_owned()], true))
-                    })
-                {
-                    if !(optional && arguments.is_empty() || is_condition(arguments)) {
-                        return Err(issue(format!("invalid or missing arguments for @{name}")));
-                    }
-                    tree.open(
-                        keyword.clone(),
-                        ends,
-                        DirectiveHeader {
-                            source: head,
-                            boundary: index,
-                        },
-                    );
-                    BoundaryKind::Open
-                } else if let Some(transition) = tree.transition(&directive, index) {
-                    match transition {
-                        DirectiveTransition::Close(related) => BoundaryKind::Close(related),
-                        DirectiveTransition::Alternate(related) => BoundaryKind::Switch(related),
-                    }
-                } else if is_custom_leaf(keyword, arguments) {
-                    BoundaryKind::Literal
-                } else if arguments.is_empty() && is_custom_name(keyword) {
-                    bare_custom = true;
-                    BoundaryKind::Literal
-                } else {
-                    return Err(issue(unmatched_directive_message(
-                        name,
-                        keyword,
-                        tree.current(),
-                        &boundaries,
-                    )));
-                };
-                let text = if bare_custom {
-                    BoundaryText::BareCustomDirective(content)
-                } else {
-                    BoundaryText::Directive {
-                        leading,
-                        source: content,
-                        directive,
-                        suffix,
-                    }
-                };
-                (kind, text)
-            } else {
-                let (chunk, remaining) =
-                    inline.parse_line(unprocessed, &mut tag).ok_or_else(|| {
-                        let (fragment, message) = inline.failure.unwrap_or((
-                            unprocessed,
-                            "unterminated or unsupported inline Blade syntax",
-                        ));
-                        ParseError {
-                            message: message.into(),
-                            line: source_lines
-                                .get_or_insert_with(|| SourceLines::new(source))
-                                .line(fragment),
-                        }
-                    })?;
-                tree.content(BodyPart::Chunk {
-                    source: &unprocessed[..unprocessed.len() - remaining.len()],
-                    line: location,
-                    kind: ChunkKind::Inline(chunk),
-                });
-                unprocessed = remaining;
-                continue;
-            };
-
-            if matches!(kind, BoundaryKind::Literal) {
-                tree.content(BodyPart::Literal(index));
-            }
-            boundaries.push(SyntaxBoundary {
-                line: location,
-                kind,
-                text,
-                followed_by_case,
-            });
             }
         }
+        self.check_closed()
+    }
 
-        if let Some(chain) = tree.first_unclosed() {
+    fn push_boundary(&mut self, boundary: SyntaxBoundary<'a>) {
+        if matches!(boundary.kind, BoundaryKind::Literal) {
+            self.tree.content(BodyPart::Literal(self.boundaries.len()));
+        }
+        self.boundaries.push(boundary);
+    }
+
+    fn verbatim(
+        &mut self,
+        block: &VerbatimBlock<'a>,
+        tag: &mut OpenTag,
+        location: Option<usize>,
+    ) -> Result<(), ParseError> {
+        let issue = |message| ParseError {
+            message,
+            line: location,
+        };
+        let opening = self.boundaries.len();
+        self.tree.open(
+            "verbatim".into(),
+            vec!["endverbatim".into()],
+            DirectiveHeader {
+                source: block.opening,
+                boundary: opening,
+            },
+        );
+        self.boundaries.push(SyntaxBoundary {
+            line: location,
+            kind: BoundaryKind::Open,
+            text: BoundaryText::Line(block.opening),
+            followed_by_case: false,
+        });
+        let mut body = block.body;
+        while !body.is_empty() {
+            let (line, rest) = split_line(body);
+            tag.consume(line);
+            self.tree.content(BodyPart::Chunk {
+                source: &body[..body.len() - rest.len()],
+                line: self.source_lines.line(line.trim()),
+                kind: ChunkKind::Opaque,
+            });
+            body = rest;
+        }
+        let related = self
+            .tree
+            .close(DirectiveHeader {
+                source: block.closing,
+                boundary: self.boundaries.len(),
+            })
+            .ok_or_else(|| issue("unmatched @endverbatim".into()))?;
+        self.boundaries.push(SyntaxBoundary {
+            line: self.source_lines.line(block.closing),
+            kind: BoundaryKind::Close(related),
+            text: BoundaryText::Line(block.closing),
+            followed_by_case: false,
+        });
+
+        Ok(())
+    }
+
+    fn directive(
+        &mut self,
+        content: &'a str,
+        unprocessed: &'a str,
+        pending: &[&'a str],
+        location: Option<usize>,
+    ) -> Result<(), ParseError> {
+        let issue = |message| ParseError {
+            message,
+            line: location,
+        };
+        let index = self.boundaries.len();
+        let mut followed_by_case = false;
+        let (leading, content) = leading_directive(content)
+            .map_or((None, content), |(leading, rest)| (Some(leading), rest));
+        let (head, suffix) = inline_section_text(content).unwrap_or((
+            closing_directive_with_text(content, self.tree.current()).unwrap_or(content),
+            "",
+        ));
+        let directive = Directive::parse(head)
+            .ok_or_else(|| issue("malformed Blade directive or unterminated arguments".into()))?;
+        let name = directive.name;
+        let keyword = &directive.keyword;
+        let arguments = directive.arguments;
+        let consecutive = keyword == "section"
+            && is_condition(arguments)
+            && !has_multiple_arguments(arguments)
+            && starts_section(unprocessed);
+        self.saw_adjacent_sections |= consecutive;
+        let section_declaration = consecutive && self.policy == SectionPolicy::Declarations;
+        let mut bare_custom = false;
+        let kind = if keyword == "case" || keyword == "default" {
+            let chain = self
+                .tree
+                .current_mut()
+                .ok_or_else(|| issue(format!("@{name} has no matching @switch")))?;
+            let valid = match keyword.as_str() {
+                "case" => is_condition(arguments),
+                _ => arguments.is_empty() && !chain.saw_else,
+            };
+            if chain.name != "switch" || !valid {
+                return Err(issue(format!(
+                    "unexpected @{name} in @{} block",
+                    chain.name
+                )));
+            }
+            if keyword == "default" {
+                chain.saw_else = true;
+            }
+            let switch = chain.opening().boundary;
+            self.tree.open(
+                "case".into(),
+                vec!["break".into()],
+                DirectiveHeader {
+                    source: head,
+                    boundary: index,
+                },
+            );
+            BoundaryKind::OpenCase { switch }
+        } else if keyword == "break"
+            && arguments.is_empty()
+            && self
+                .tree
+                .current()
+                .is_some_and(|chain| chain.name == "case")
+        {
+            let related = self
+                .tree
+                .close(DirectiveHeader {
+                    source: head,
+                    boundary: index,
+                })
+                .ok_or_else(|| issue("unexpected case boundary".into()))?;
+            let after = following(unprocessed, pending);
+            followed_by_case =
+                starts_case_label(after.trim_start()) && !split_line(after).0.trim().is_empty();
+            BoundaryKind::Close(related)
+        } else if is_leaf(keyword, arguments) || section_declaration {
+            BoundaryKind::Literal
+        } else if let Some((ends, accepts_arguments)) = block_opener(keyword, arguments)
+            .map(|spec| (spec.closers(), spec.accepts(arguments)))
+            .or_else(|| {
+                self.custom_ends
+                    .closing(head)
+                    .map(|end| (vec![end.to_owned()], true))
+            })
+        {
+            if !accepts_arguments || !(arguments.is_empty() || is_condition(arguments)) {
+                return Err(issue(format!("invalid or missing arguments for @{name}")));
+            }
+            self.tree.open(
+                keyword.clone(),
+                ends,
+                DirectiveHeader {
+                    source: head,
+                    boundary: index,
+                },
+            );
+            BoundaryKind::Open
+        } else if let Some(transition) = self.tree.transition(&directive, index) {
+            match transition {
+                DirectiveTransition::Close(related) => BoundaryKind::Close(related),
+                DirectiveTransition::Alternate(related) => BoundaryKind::Switch(related),
+            }
+        } else if is_custom_leaf(keyword, arguments) {
+            BoundaryKind::Literal
+        } else if arguments.is_empty() && is_custom_name(keyword) {
+            bare_custom = true;
+            BoundaryKind::Literal
+        } else {
+            return Err(issue(unmatched_directive_message(
+                name,
+                keyword,
+                self.tree.current(),
+                &self.boundaries,
+            )));
+        };
+        let text = if bare_custom {
+            BoundaryText::BareCustomDirective(content)
+        } else {
+            BoundaryText::Directive {
+                leading,
+                source: content,
+                directive,
+                suffix,
+            }
+        };
+
+        self.push_boundary(SyntaxBoundary {
+            line: location,
+            kind,
+            text,
+            followed_by_case,
+        });
+        Ok(())
+    }
+
+    fn check_closed(&self) -> Result<(), ParseError> {
+        if let Some(chain) = self.tree.first_unclosed() {
             let opening = chain.opening().source;
             let mut message = format!(
                 "unclosed @{} block; expected {}",
@@ -483,11 +529,9 @@ impl<'a> ParsedTemplate<'a> {
                     .collect::<Vec<_>>()
                     .join(" or ")
             );
-            let lines = source_lines.get_or_insert_with(|| SourceLines::new(source));
-            if let Some(after) = lines
-                .offset(opening)
-                .map(|start| start + opening.len())
-                && let Some(hidden) = hidden_closer(source, after, &chain.ends)
+            let lines = &self.source_lines;
+            if let Some(after) = lines.offset(opening).map(|start| start + opening.len())
+                && let Some(hidden) = hidden_closer(self.source, after, &chain.ends)
             {
                 message.push_str(&format!(
                     "; @{} on line {} is inside a tag or quoted value that starts on line {}",
@@ -501,12 +545,8 @@ impl<'a> ParsedTemplate<'a> {
                 line: lines.line(opening),
             });
         }
-        Ok(Self {
-            source,
-            tree,
-            boundaries,
-            fragments: inline.fragments,
-        })
+
+        Ok(())
     }
 }
 
@@ -519,20 +559,13 @@ fn unmatched_directive_message(
     let Some(chain) = active else {
         return format!("unmatched or unsupported directive @{name}");
     };
-    let is_branch_or_closer = keyword == "else"
-        || keyword.starts_with("else")
-        || keyword.starts_with("end")
-        || matches!(
-            keyword,
-            "empty" | "show" | "stop" | "append" | "overwrite"
-        );
-    if !is_branch_or_closer {
+    if !is_branch_or_closer(keyword) {
         return format!("unmatched or unsupported directive @{name}");
     }
     let open_line = boundaries
         .get(chain.opening().boundary)
         .and_then(|boundary| boundary.line);
-    if chain.saw_else && (keyword == "else" || keyword.starts_with("else")) {
+    if chain.saw_else && keyword.starts_with("else") {
         return match open_line {
             Some(line) => format!(
                 "unexpected @{name} after @else in @{} block (opened on line {line})",
@@ -556,49 +589,6 @@ fn unmatched_directive_message(
             "unexpected @{name} inside @{} block (expected {expected} first)",
             chain.name
         ),
-    }
-}
-
-// Syntax slices borrow the original source. Synthetic boundaries (such as
-// an implicit @break) have no source location. Index once for large templates.
-pub(crate) struct SourceLines<'a> {
-    source: &'a str,
-    starts: Vec<usize>,
-}
-
-impl<'a> SourceLines<'a> {
-    pub(crate) fn new(source: &'a str) -> Self {
-        let bytes = source.as_bytes();
-        let mut starts = vec![0];
-        let mut offset = 0;
-        while let Some(pos) = memchr::memchr2(b'\n', b'\r', &bytes[offset..]) {
-            let index = offset + pos;
-            if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-                starts.push(index + 2);
-                offset = index + 2;
-            } else {
-                starts.push(index + 1);
-                offset = index + 1;
-            }
-        }
-        Self { source, starts }
-    }
-
-    pub(crate) fn offset(&self, fragment: &str) -> Option<usize> {
-        let offset = (fragment.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
-        (offset.checked_add(fragment.len())? <= self.source.len()).then_some(offset)
-    }
-
-    pub(crate) fn line_at(&self, offset: usize) -> usize {
-        self.starts.partition_point(|start| *start <= offset)
-    }
-
-    pub(crate) fn line(&self, fragment: &str) -> Option<usize> {
-        let offset = (fragment.as_ptr() as usize).checked_sub(self.source.as_ptr() as usize)?;
-        if offset.checked_add(fragment.len())? > self.source.len() {
-            return None;
-        }
-        Some(self.starts.partition_point(|start| *start <= offset))
     }
 }
 
@@ -638,59 +628,21 @@ pub(crate) fn has_blade_syntax(source: &str) -> bool {
     has_blade_syntax_with_tag(source, OpenTag::default())
 }
 
-fn has_echo_or_php_opener(bytes: &[u8]) -> bool {
-    let mut offset = 0;
-    while let Some(pos) = memchr::memchr2(b'{', b'?', &bytes[offset..]) {
-        let index = offset + pos;
-        if bytes[index] == b'{' {
-            if bytes.get(index + 1) == Some(&b'{') || bytes[index..].starts_with(b"{!!") {
-                return true;
-            }
-        } else if index > 0 && bytes[index - 1] == b'<' {
-            return true;
-        }
-        offset = index + 1;
-    }
-    false
-}
-
-/// Like [`has_blade_syntax`] for embedded code, where CSS at-rules are text.
 pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
-        return false;
-    }
-    if has_echo_or_php_opener(bytes) {
-        return true;
-    }
-    let mut tag = OpenTag {
-        raw_text: Some("script"),
-        ..OpenTag::default()
-    };
-    let mut consumed = 0;
-    let mut offset = 0;
-    while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
-        let index = offset + pos;
-        offset = index + 1;
-        if !starts_css_at_rule(&source[index..]) && is_statement_start(source, index) {
-            tag.consume(&source[consumed..index]);
-            consumed = index;
-            if directive_with_tag(source, index, tag) {
-                return true;
-            }
-        }
-    }
-    false
+    has_blade_syntax_with_tag(
+        source,
+        OpenTag {
+            raw_text: Some("script"),
+            ..OpenTag::default()
+        },
+    )
 }
 
 pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool {
-    let bytes = source.as_bytes();
-    if memchr::memchr3(b'{', b'?', b'@', bytes).is_none() {
-        return false;
-    }
-    if has_echo_or_php_opener(bytes) {
+    if source.contains("{{") || source.contains("{!!") || source.contains("<?") {
         return true;
     }
+    let bytes = source.as_bytes();
     let mut consumed = 0;
     let mut offset = 0;
     while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
@@ -768,110 +720,30 @@ pub(super) fn directive_with_tag(source: &str, index: usize, tag: OpenTag) -> bo
         // can still be recognized by their arguments or matching boundaries.
         if after_name.starts_with(['.', ':', '-'])
             || after_name.trim_start().starts_with('=')
-            || is_bare_unknown_directive(directive)
+            || directive_head(directive).is_some_and(|head| head.is_unknown_bare())
         {
             return false;
         }
     } else if tag.in_script_body() {
         let directive = &source[index..];
-        let after_name = split_directive(directive).map_or(tail, |(name, _)| &tail[name.len()..]);
-        if in_js_comment_or_string(source, index)
-            && (after_name.starts_with(['-', '/']) || is_bare_unknown_directive(directive))
+        let line = split_line(directive).0;
+        // Bare custom directives can stand alone in scripts. Leave scoped
+        // imports and documentation tags to the JavaScript parser.
+        if directive_head(directive).is_some_and(|head| head.is_unknown_bare()) {
+            let prefix = source[..index]
+                .rsplit(['\r', '\n'])
+                .next()
+                .unwrap_or_default();
+            return prefix.trim().is_empty()
+                && directive_head(line).is_some_and(|head| head.source == line.trim_end());
+        }
+        if split_directive(directive)
+            .is_some_and(|(name, _)| tail[name.len()..].starts_with(['-', '/']))
         {
             return false;
         }
     }
     true
-}
-
-fn in_js_comment_or_string(source: &str, index: usize) -> bool {
-    let prefix = &source[..index];
-    let line = prefix.rsplit(['\r', '\n']).next().unwrap_or(prefix);
-    if line.trim_start().starts_with('*') {
-        return true;
-    }
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    let mut in_block_comment = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        if in_block_comment {
-            if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                in_block_comment = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if escaped {
-                escaped = false;
-            } else if bytes[i] == b'\\' {
-                escaped = true;
-            } else if bytes[i] == delimiter {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return true;
-        }
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            quote = Some(bytes[i]);
-        }
-        i += 1;
-    }
-    in_block_comment || quote.is_some()
-}
-
-fn is_bare_unknown_directive(directive: &str) -> bool {
-    directive_head(directive).is_some_and(|directive| {
-        let name = &directive.keyword;
-        directive.arguments.is_empty()
-            && !is_leaf(name, "")
-            && block_opener(name, "").is_none()
-            && !name.starts_with("end")
-            && !name.starts_with("else")
-            && !matches!(
-                name.as_str(),
-                "php"
-                    | "verbatim"
-                    | "case"
-                    | "default"
-                    | "empty"
-                    | "show"
-                    | "stop"
-                    | "append"
-                    | "overwrite"
-            )
-    })
-}
-
-fn split_line_lf(source: &str) -> (&str, &str) {
-    match memchr::memchr(b'\n', source.as_bytes()) {
-        Some(end) => (&source[..end], &source[end + 1..]),
-        None => (source, ""),
-    }
-}
-
-fn may_contain_html_ignore(source: &str) -> bool {
-    static COMMENT: LazyLock<memmem::Finder<'static>> =
-        LazyLock::new(|| memmem::Finder::new("<!--"));
-    static IGNORE: LazyLock<memmem::Finder<'static>> =
-        LazyLock::new(|| memmem::Finder::new("ignore"));
-    static DISABLE: LazyLock<memmem::Finder<'static>> =
-        LazyLock::new(|| memmem::Finder::new("blade-formatter-disable"));
-    let bytes = source.as_bytes();
-    COMMENT.find(bytes).is_some()
-        && (IGNORE.find(bytes).is_some() || DISABLE.find(bytes).is_some())
 }
 
 pub(crate) fn split_line(source: &str) -> (&str, &str) {
@@ -1013,43 +885,6 @@ fn line_has_unclosed_paren(line: &str) -> bool {
     depth > 0 || quote.is_some()
 }
 
-#[inline]
-fn trim_ascii_ws(text: &str) -> &str {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
-        start += 1;
-    }
-    let mut end = bytes.len();
-    while end > start && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let trimmed = &text[start..end];
-    if trimmed.as_bytes().first().is_some_and(|b| !b.is_ascii())
-        || trimmed.as_bytes().last().is_some_and(|b| !b.is_ascii())
-    {
-        trimmed.trim()
-    } else {
-        trimmed
-    }
-}
-
-fn count_newlines(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut count = 0;
-    let mut offset = 0;
-    while let Some(pos) = memchr::memchr2(b'\n', b'\r', &bytes[offset..]) {
-        let index = offset + pos;
-        count += 1;
-        offset = if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
-            index + 2
-        } else {
-            index + 1
-        };
-    }
-    count
-}
-
 fn standalone_echo(source: &str) -> Option<(Echo<'_>, &str)> {
     let source = source.trim_start_matches([' ', '\t']);
     let (echo, end) = Echo::parse(source)?;
@@ -1112,7 +947,7 @@ fn split_closed_tag_shorthand<'a>(
     }
     let close_end = tag_close_end(line, tag)?;
     let (prefix, after) = line.split_at(close_end);
-    let after_trimmed = trim_ascii_ws(after);
+    let after_trimmed = after.trim();
     if after_trimmed.is_empty() {
         return None;
     }
@@ -1192,9 +1027,14 @@ fn starts_standalone_block_boundary(
     let Some(directive) = directive_head(text) else {
         return false;
     };
-    if directive.source.len() != text.len() {
-        return false;
-    }
+    directive.source.len() == text.len() && is_block_boundary(&directive, active, custom_ends)
+}
+
+fn is_block_boundary(
+    directive: &Directive<'_>,
+    active: Option<&DirectiveBlock<'_, BodyPart<'_>>>,
+    custom_ends: &CustomEnds,
+) -> bool {
     let name = &directive.keyword;
     let arguments = directive.arguments;
     let active_boundary = active.is_some_and(|chain| {
@@ -1203,9 +1043,8 @@ fn starts_standalone_block_boundary(
             || is_switch_shorthand(&chain.name, name, arguments)
     });
     let opens = !is_leaf(name, arguments)
-        && (block_opener(name, arguments)
-            .is_some_and(|(_, optional)| optional || !arguments.is_empty())
-            || custom_ends.closing(text).is_some());
+        && (block_opener(name, arguments).is_some_and(|spec| spec.accepts(arguments))
+            || custom_ends.closing(directive.source).is_some());
     opens || active_boundary
 }
 
@@ -1217,9 +1056,7 @@ fn shorthand_parts<'a>(
     active: Option<&DirectiveBlock<'_, BodyPart<'_>>>,
     custom_ends: &CustomEnds,
 ) -> Option<Vec<&'a str>> {
-    if memchr::memchr(b'@', line.as_bytes()).is_none() {
-        return None;
-    }
+    memchr::memchr(b'@', line.as_bytes())?;
     if line.starts_with("<?")
         || inline_section_text(line).is_some()
         || closing_directive_with_text(line, active).is_some()
@@ -1232,7 +1069,7 @@ fn shorthand_parts<'a>(
     }
     let mut cursor = 0;
     let leading = leading_directive(line);
-    while let Some(offset) = memchr::memchr3(b'@', b'{', b'<', line[cursor..].as_bytes()) {
+    while let Some(offset) = memchr::memchr3(b'@', b'{', b'<', &line.as_bytes()[cursor..]) {
         let offset = cursor + offset;
         let token = &line[offset..];
         if let Some(comment) = token.strip_prefix("{{--") {
@@ -1268,20 +1105,9 @@ fn shorthand_parts<'a>(
         let Some(directive) = directive_head(token) else {
             continue;
         };
-        let name = &directive.keyword;
-        let arguments = directive.arguments;
         let end = directive.source.len();
         cursor = offset + end;
-        let active_boundary = active.is_some_and(|chain| {
-            (arguments.is_empty() && chain.ends.contains(name))
-                || is_alternate(&chain.name, name, arguments)
-                || is_switch_shorthand(&chain.name, name, arguments)
-        });
-        let opens = !is_leaf(name, arguments)
-            && (block_opener(name, arguments)
-                .is_some_and(|(_, optional)| optional || !arguments.is_empty())
-                || custom_ends.closing(token).is_some());
-        if opens || active_boundary {
+        if is_block_boundary(&directive, active, custom_ends) {
             let after = &token[end..];
             if leading.is_some_and(|(_, rest)| rest.len() == token.len()) {
                 return (!after.trim().is_empty()).then(|| vec![&line[..offset + end], after]);
@@ -1358,8 +1184,6 @@ impl OpenTag {
     // This cursor only selects candidates. The HTML tree checks the actual
     // attribute spans and rejects a chain that crosses an element or value.
     pub(super) fn consume(&mut self, mut text: &str) {
-        static CLOSE_TAG_FINDER: LazyLock<memmem::Finder<'static>> =
-            LazyLock::new(|| memmem::Finder::new("</"));
         while !text.is_empty() {
             if self.comment {
                 let Some((_, after)) = text.split_once("-->") else {
@@ -1372,24 +1196,7 @@ impl OpenTag {
             if !self.inside
                 && let Some(raw) = self.raw_text
             {
-                let bytes = text.as_bytes();
-                let mut offset = 0;
-                let mut found_end = None;
-                while let Some(pos) = CLOSE_TAG_FINDER.find(&bytes[offset..]) {
-                    let start = offset + pos + 2;
-                    if bytes
-                        .get(start..start + raw.len())
-                        .is_some_and(|name| name.eq_ignore_ascii_case(raw.as_bytes()))
-                        && bytes
-                            .get(start + raw.len())
-                            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
-                    {
-                        found_end = Some(&text[start + raw.len()..]);
-                        break;
-                    }
-                    offset = start;
-                }
-                let Some(end) = found_end else {
+                let Some(end) = super::markup::after_close_name(text, raw) else {
                     return;
                 };
                 self.raw_text = None;
@@ -1412,23 +1219,10 @@ impl OpenTag {
                     && first.is_ascii_alphabetic()
                 {
                     self.inside = true;
-                    self.raw_text = match first | 0x20 {
-                        b's' | b't' => {
-                            let name_end = bytes
-                                .iter()
-                                .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
-                                .unwrap_or(bytes.len());
-                            let name = &bytes[..name_end];
-                            match name.len() {
-                                5 if name.eq_ignore_ascii_case(b"style") => Some("style"),
-                                5 if name.eq_ignore_ascii_case(b"title") => Some("title"),
-                                6 if name.eq_ignore_ascii_case(b"script") => Some("script"),
-                                8 if name.eq_ignore_ascii_case(b"textarea") => Some("textarea"),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    };
+                    let name = super::markup::tag_name(after_lt);
+                    self.raw_text = ["style", "title", "script", "textarea"]
+                        .into_iter()
+                        .find(|tag| tag.eq_ignore_ascii_case(name));
                 }
                 text = after_lt;
                 continue;
@@ -1441,55 +1235,19 @@ impl OpenTag {
                 text = &text[offset + 1..];
                 continue;
             }
-            let bytes = text.as_bytes();
-            let mut i = 0;
-            if self.raw_text.is_some() {
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\'' => {
-                            self.quote = Some('\'');
-                            i += 1;
-                            break;
-                        }
-                        b'"' => {
-                            self.quote = Some('"');
-                            i += 1;
-                            break;
-                        }
-                        b'/' if bytes.get(i + 1) == Some(&b'>') => {
-                            self.raw_text = None;
-                            i += 1;
-                        }
-                        b'>' => {
-                            self.inside = false;
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
+            let Some(index) = text.find(['\'', '"', '>']) else {
+                return;
+            };
+            match text.as_bytes()[index] {
+                b'>' => {
+                    self.inside = false;
+                    if text[..index].ends_with('/') {
+                        self.raw_text = None;
                     }
                 }
-            } else {
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\'' => {
-                            self.quote = Some('\'');
-                            i += 1;
-                            break;
-                        }
-                        b'"' => {
-                            self.quote = Some('"');
-                            i += 1;
-                            break;
-                        }
-                        b'>' => {
-                            self.inside = false;
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
+                quote => self.quote = Some(quote as char),
             }
+            let i = index + 1;
             text = &text[i..];
         }
     }
@@ -1522,18 +1280,6 @@ fn inline_section_text(line: &str) -> Option<(&str, &str)> {
 }
 
 fn leading_directive(line: &str) -> Option<(Directive<'_>, &str)> {
-    let (name, rest_args) = split_directive(line)?;
-    if !rest_args.starts_with('(')
-        || !(name.eq_ignore_ascii_case("class")
-            || name.eq_ignore_ascii_case("style")
-            || name.eq_ignore_ascii_case("checked")
-            || name.eq_ignore_ascii_case("selected")
-            || name.eq_ignore_ascii_case("disabled")
-            || name.eq_ignore_ascii_case("readonly")
-            || name.eq_ignore_ascii_case("required"))
-    {
-        return None;
-    }
     let leading = directive_head(line)?;
     if !is_attribute_directive(&leading.keyword) || leading.arguments.is_empty() {
         return None;
@@ -1542,7 +1288,7 @@ fn leading_directive(line: &str) -> Option<(Directive<'_>, &str)> {
     let opener = directive_head(rest)?;
     if !is_leaf(&opener.keyword, opener.arguments)
         && block_opener(&opener.keyword, opener.arguments)
-            .is_some_and(|(_, optional)| optional || !opener.arguments.is_empty())
+            .is_some_and(|spec| spec.accepts(opener.arguments))
     {
         Some((leading, rest))
     } else {
@@ -1562,7 +1308,7 @@ fn closing_directive_with_text<'a>(
 
 // Consecutive section declarations share an indentation level. The last
 // declaration in the run owns the body and its closing directive.
-pub(crate) fn starts_section(source: &str) -> bool {
+fn starts_section(source: &str) -> bool {
     let (line, _) = split_line(source);
     split_directive(line.trim()).is_some_and(|(name, arguments)| {
         name.eq_ignore_ascii_case("section")
@@ -1602,7 +1348,9 @@ fn opaque_inline_directive(source: &str) -> bool {
         return false;
     }
     let name = name.to_ascii_lowercase();
-    let Some((ends, false)) = block_opener(&name, body) else {
+    let Some(spec) =
+        block_opener(&name, body).filter(|spec| spec.arguments == ArgumentPolicy::Required)
+    else {
         return false;
     };
     let Some((text, close)) = body.rsplit_once('@') else {
@@ -1610,7 +1358,7 @@ fn opaque_inline_directive(source: &str) -> bool {
     };
     !text.trim().is_empty()
         && !has_blade_syntax(text)
-        && ends.iter().any(|end| close.eq_ignore_ascii_case(end))
+        && spec.ends.iter().any(|end| close.eq_ignore_ascii_case(end))
 }
 
 fn style_rules(line: &str) -> Option<Vec<(usize, &str)>> {
@@ -1639,29 +1387,50 @@ fn css_at_rule_name_len(rule: &str) -> Option<usize> {
         .bytes()
         .take_while(|byte| byte.is_ascii_alphabetic() || *byte == b'-')
         .count();
-    let is_css_at_rule = matches!(
-        rule[..name_len].to_ascii_lowercase().as_str(),
-        "charset"
-            | "container"
-            | "counter-style"
-            | "font-face"
-            | "font-feature-values"
-            | "font-palette-values"
-            | "import"
-            | "keyframes"
-            | "-webkit-keyframes"
+    let name = rule.get(..name_len)?;
+    let tail = &rule[name_len..];
+    if name.is_empty() || tail.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    // Bare rules and interpolated or multiline preludes can lack a parseable
+    // header until their Blade fragments have been projected.
+    let known = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "font-face"
+            | "page"
+            | "starting-style"
+            | "view-transition"
             | "layer"
             | "media"
-            | "namespace"
-            | "page"
-            | "property"
-            | "scope"
-            | "starting-style"
             | "supports"
-            | "view-transition"
+            | "container"
+            | "scope"
+            | "keyframes"
+            | "-webkit-keyframes"
     );
-    (is_css_at_rule && !rule[name_len..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
-        .then_some(name_len)
+    (known || has_css_prelude(rule)).then_some(name_len)
+}
+
+fn has_css_prelude(rule: &str) -> bool {
+    use oxc_css_parser::{
+        Allocator, Parser, Syntax,
+        ast::{AtRule, AtRulePrelude},
+    };
+
+    let Some(end) = rule.find(['{', ';']) else {
+        return false;
+    };
+    let terminator = if rule.as_bytes()[end] == b';' {
+        ";"
+    } else {
+        "{}"
+    };
+    let header = format!("@{}{terminator}", &rule[..end]);
+    let allocator = Allocator::default();
+    let mut parser = Parser::new(&allocator, &header, Syntax::Css);
+    parser
+        .parse::<AtRule>()
+        .is_ok_and(|rule| !matches!(rule.prelude, None | Some(AtRulePrelude::Unknown(_))))
 }
 
 pub(super) fn starts_css_at_rule(source: &str) -> bool {
@@ -1672,14 +1441,20 @@ pub(super) fn starts_css_at_rule(source: &str) -> bool {
 
 pub(crate) fn mask_blade(source: &str) -> Option<std::borrow::Cow<'_, str>> {
     let (_, fragments) = markup_chunks(source)?;
+    mask_fragments(source, &fragments)
+}
+
+pub(crate) fn mask_fragments<'a>(
+    source: &'a str,
+    fragments: &[Fragment<'a>],
+) -> Option<std::borrow::Cow<'a, str>> {
     if fragments.is_empty() {
         return Some(std::borrow::Cow::Borrowed(source));
     }
     let mut masked = source.as_bytes().to_vec();
     for fragment in fragments {
         let text = fragment.source();
-        let start = (text.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
-        masked.get_mut(start..start + text.len())?.fill(b'_');
+        masked[span_in(source, text)?].fill(b'_');
     }
     String::from_utf8(masked).ok().map(std::borrow::Cow::Owned)
 }

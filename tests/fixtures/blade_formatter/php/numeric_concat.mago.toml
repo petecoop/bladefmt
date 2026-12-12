@@ -1,0 +1,2 @@
+[formatter]
+space-around-concatenation-binary-operator = false

@@ -7,6 +7,7 @@ mod directives;
 mod echo;
 pub(crate) mod grammar;
 pub(crate) mod inline;
+pub(crate) mod markup;
 pub(crate) mod template;
 
 pub(crate) use attributes::{Alpine, AlpineFor, AttributeKind, ElementKind};

@@ -58,7 +58,7 @@ fn independent_protected_body(source: &str) -> bool {
             return true;
         }
     }
-    let Ok(parsed) = ParsedTemplate::parse(source, false) else {
+    let Ok(parsed) = ParsedTemplate::parse(source) else {
         return false;
     };
     let inline = InlineProjection::new(&parsed.fragments);

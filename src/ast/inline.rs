@@ -4,9 +4,7 @@ use super::{
     Echo,
     comments::mentions_ignore_marker,
     grammar::{Directive, directive_head},
-    template::{
-        OpenTag, directive_with_tag, is_statement_start, split_line, verbatim_end,
-    },
+    template::{OpenTag, directive_with_tag, is_statement_start, split_line, verbatim_end},
 };
 use crate::php::{block_end, is_script_setup};
 
@@ -228,7 +226,7 @@ fn escapes_client_echo(source: &str) -> bool {
         .is_some_and(|rest| rest.starts_with("@{{") || rest.starts_with("@{!!"))
 }
 
-pub(super) fn raw_php_end(source: &str) -> Option<usize> {
+pub(crate) fn raw_php_end(source: &str) -> Option<usize> {
     let source = source.strip_prefix("<?")?;
     let open = if source.starts_with('=') {
         1

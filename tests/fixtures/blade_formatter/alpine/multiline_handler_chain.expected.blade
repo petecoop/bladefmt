@@ -1,0 +1,9 @@
+<div
+    @click="
+        document.getElementById(this.monacoId).dispatchEvent(
+            new CustomEvent('monaco-editor-focused', {
+                detail: { monacoId: this.monacoId },
+            }),
+        );
+    "
+></div>

@@ -1,32 +1,25 @@
 //! Alpine values are JS fragments. Insert their IR before the HTML document is
 //! printed so width, indentation and group IDs belong to the shared session.
 use std::borrow::Cow;
-use std::sync::LazyLock;
 
-use memchr::memmem;
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
     ProgramSemicolons,
 };
-use oxc_formatter_core::{FormatElement, FormatSession, Group, Tag, map_text_in_ir};
+use oxc_formatter_core::{
+    Document, FormatElement, FormatOptions, FormatSession, Group, Tag, map_text_in_ir,
+};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::{NodeKind, Quote};
 use oxc_span::SourceType;
 
+use crate::ast::grammar::BlockRole;
 use crate::ast::{Alpine, AlpineFor, AttributeKind, ElementKind};
-use crate::format::script::{self, BlockRole, CodeFragment};
+use crate::format::script::{self, CodeFragment};
 use crate::format::{INLINE_MARKER, fragment_index};
 
 const MARKER: &str = "bladefmt-alpine-value-";
-static MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new(MARKER));
-static INLINE_MARKER_FINDER: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new(INLINE_MARKER));
-
-pub(crate) fn contains_marker(text: &str) -> bool {
-    text.len() >= MARKER.len() && MARKER_FINDER.find(text.as_bytes()).is_some()
-}
 
 pub(crate) struct Projection<'a> {
     pub source: String,
@@ -41,7 +34,7 @@ impl<'a> Projection<'a> {
         js: &JsFormatOptions,
         fragments: &[(usize, CodeFragment)],
     ) -> Option<Self> {
-        if MARKER_FINDER.find(source.as_bytes()).is_some() || !has_potential_alpine(source) {
+        if source.contains(MARKER) || !has_potential_alpine(source) {
             return None;
         }
         let allocator = session.allocator();
@@ -68,14 +61,11 @@ impl<'a> Projection<'a> {
                 if value.quote == Quote::None {
                     continue;
                 }
-                if kind != Alpine::For && is_canonical_simple_js_expr(raw) {
-                    continue;
-                }
                 let Some(mut code) = code_of(raw) else {
                     continue;
                 };
                 let mut blade_strings = Vec::new();
-                let has_inline_marker = INLINE_MARKER_FINDER.find(code.as_bytes()).is_some();
+                let has_inline_marker = code.contains(INLINE_MARKER);
                 if has_inline_marker {
                     if !all_validated(&code, fragments) {
                         continue;
@@ -88,33 +78,30 @@ impl<'a> Projection<'a> {
                     code = Cow::Owned(wrapped.code);
                     blade_strings = strings_with_blade(&code, kind);
                 }
-                let Some(ir) = format_value(session, &code, js, kind) else {
+                let depth = crate::format::element_depth(parsed.root, node.parent) + 1;
+                let Some(ir) = attribute_ir(session, &code, js, kind, depth) else {
                     continue;
                 };
                 let mut delimiters_kept = true;
                 // HTML attributes use double delimiters; JS strings use single
                 // quotes, with any remaining double quotes escaped like Oxc Vue.
-                let ir = if !has_inline_marker && !ir_contains_double_quote(&ir) {
-                    ir
-                } else {
-                    map_text_in_ir(ir, allocator, &mut |text, out| {
-                        if has_inline_marker
-                            && text.starts_with(['\'', '"'])
-                            && INLINE_MARKER_FINDER.find(text.as_bytes()).is_some()
-                            && !blade_strings.iter().any(|original| original == text)
-                        {
-                            delimiters_kept = false;
-                        }
-                        if memchr::memchr(b'"', text.as_bytes()).is_none() {
-                            return false;
-                        }
-                        out.push(FormatElement::text(
-                            allocator.alloc_str(&text.replace('"', "&quot;")),
-                            html.indent_width,
-                        ));
-                        true
-                    })
-                };
+                let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
+                    if has_inline_marker
+                        && text.starts_with(['\'', '"'])
+                        && text.contains(INLINE_MARKER)
+                        && !blade_strings.iter().any(|original| original == text)
+                    {
+                        delimiters_kept = false;
+                    }
+                    if memchr::memchr(b'"', text.as_bytes()).is_none() {
+                        return false;
+                    }
+                    out.push(FormatElement::text(
+                        allocator.alloc_str(&text.replace('"', "&quot;")),
+                        html.indent_width,
+                    ));
+                    true
+                });
                 if !delimiters_kept {
                     continue;
                 }
@@ -130,23 +117,16 @@ impl<'a> Projection<'a> {
         if values.is_empty() {
             return None;
         }
-        // Spans index Oxc's normalized source. Restore its envelope below.
-        let mut projected = String::with_capacity(source.len() + usize::from(has_bom) * 3);
+        let edits = replacements
+            .into_iter()
+            .map(|(start, end, marker)| (start..end, marker));
+        let mut projected = crate::source::EditedSource::apply(source, edits)?.text;
+        if let Some(header) = parsed.front_matter {
+            projected.replace_range(..header.raw.len(), header.raw);
+        }
         if has_bom {
-            projected.push('\u{feff}');
+            projected.insert(0, '\u{feff}');
         }
-        let mut copied = if let Some(front_matter) = parsed.front_matter {
-            projected.push_str(front_matter.raw);
-            front_matter.raw.len()
-        } else {
-            0
-        };
-        for (start, end, marker) in replacements {
-            projected.push_str(&source[copied..start]);
-            projected.push_str(&marker);
-            copied = end;
-        }
-        projected.push_str(&source[copied..]);
         Some(Self {
             source: projected,
             values,
@@ -174,7 +154,7 @@ impl<'a> Projection<'a> {
         }
         // An ignored attribute or element is emitted as one text run.
         // Restore its raw value without formatting it.
-        if MARKER_FINDER.find(text.as_bytes()).is_none() {
+        if !text.contains(MARKER) {
             return false;
         }
         let mut restored = text.to_owned();
@@ -192,8 +172,6 @@ impl<'a> Projection<'a> {
 /// Attribute text as Alpine code. Other character references stay opaque, as
 /// in Oxc's HTML embedder, since they may change how JS tokens are read.
 pub(crate) fn code_of(raw: &str) -> Option<Cow<'_, str>> {
-    static BOUNDARY_FINDER: LazyLock<memmem::Finder<'static>> =
-        LazyLock::new(|| memmem::Finder::new("blade-oxc-boundary"));
     let code = if memchr::memchr(b'&', raw.as_bytes()).is_some() {
         let replaced = raw.replace("&quot;", "\"").replace("&apos;", "'");
         if holds_character_reference(&replaced) {
@@ -205,82 +183,8 @@ pub(crate) fn code_of(raw: &str) -> Option<Cow<'_, str>> {
     };
     (!code.trim().is_empty()
         && !crate::ast::template::has_blade_syntax_in_code(&code)
-        && BOUNDARY_FINDER.find(code.as_bytes()).is_none())
+        && !code.contains(crate::format::MARKER))
     .then_some(code)
-}
-
-pub(crate) fn is_canonical_simple_js_expr(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > 64 {
-        return false;
-    }
-    let bytes = raw.as_bytes();
-    if bytes[0].is_ascii_digit() {
-        return raw == "0" || (bytes[0] != b'0' && bytes.iter().all(u8::is_ascii_digit));
-    }
-    let body = raw.strip_prefix('!').unwrap_or(raw);
-    let expr = body.strip_suffix("()").unwrap_or(body);
-    if !is_simple_js_ident_or_member(expr) {
-        return false;
-    }
-    INLINE_MARKER_FINDER.find(bytes).is_none() && !crate::format::layout::contains_anchor(raw)
-}
-
-fn is_simple_js_ident_or_member(text: &str) -> bool {
-    if let Some((left, right)) = text.split_once('.') {
-        !right.contains('.') && is_simple_js_ident(left) && is_simple_js_property(right)
-    } else {
-        is_simple_js_ident(text)
-    }
-}
-
-fn is_simple_js_property(text: &str) -> bool {
-    let mut bytes = text.bytes();
-    bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_' || b == b'$')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-}
-
-fn is_simple_js_ident(text: &str) -> bool {
-    is_simple_js_property(text)
-        && !matches!(
-            text,
-            "await"
-                | "break"
-                | "case"
-                | "catch"
-                | "class"
-                | "const"
-                | "continue"
-                | "debugger"
-                | "default"
-                | "delete"
-                | "do"
-                | "else"
-                | "enum"
-                | "export"
-                | "extends"
-                | "finally"
-                | "for"
-                | "function"
-                | "if"
-                | "import"
-                | "in"
-                | "instanceof"
-                | "let"
-                | "new"
-                | "return"
-                | "super"
-                | "switch"
-                | "throw"
-                | "try"
-                | "typeof"
-                | "var"
-                | "void"
-                | "while"
-                | "with"
-                | "yield"
-        )
 }
 
 fn validated(marker: &str, fragments: &[(usize, CodeFragment)]) -> Option<CodeFragment> {
@@ -334,6 +238,33 @@ fn strings_with_blade(code: &str, kind: Alpine) -> Vec<String> {
         .into_iter()
         .map(|(start, end)| source[start..end].to_owned())
         .collect()
+}
+
+// Oxc chooses member-chain breaks using the existing layout of nested calls.
+// Resolve multiline code at attribute depth before inserting their IR.
+fn attribute_ir<'a>(
+    session: &FormatSession<'a>,
+    source: &str,
+    options: &JsFormatOptions,
+    kind: Alpine,
+    depth: usize,
+) -> Option<ArenaVec<'a, FormatElement<'a>>> {
+    let ir = format_value(session, source, options, kind)?;
+    let elements = ArenaVec::from_iter_in(ir.iter().cloned(), &session.allocator());
+    let printed = Document::new(elements, Vec::new())
+        .print_with_indent(
+            source.len(),
+            options.as_print_options(),
+            depth.try_into().ok()?,
+        )
+        .ok()?
+        .into_code();
+    let normalized = printed.trim();
+    if normalized.contains(['\r', '\n']) && normalized != source.trim() {
+        format_value(session, normalized, options, kind)
+    } else {
+        Some(ir)
+    }
 }
 
 fn format_value<'a>(
@@ -408,41 +339,8 @@ fn format_value<'a>(
     .map(|formatted| formatted.ir)
 }
 
-fn ir_contains_double_quote(elements: &[FormatElement<'_>]) -> bool {
-    for element in elements {
-        match element {
-            FormatElement::Text { text, .. } | FormatElement::Token { text } => {
-                if memchr::memchr(b'"', text.as_bytes()).is_some() {
-                    return true;
-                }
-            }
-            FormatElement::Interned(interned) => {
-                if ir_contains_double_quote(interned) {
-                    return true;
-                }
-            }
-            FormatElement::BestFitting(best_fitting) => {
-                if best_fitting
-                    .variants()
-                    .iter()
-                    .any(|variant| ir_contains_double_quote(variant))
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn has_potential_alpine(source: &str) -> bool {
-    static X_LOWER: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("x-"));
-    static X_UPPER: LazyLock<memmem::Finder<'static>> = LazyLock::new(|| memmem::Finder::new("X-"));
-    let bytes = source.as_bytes();
-    memchr::memchr2(b'@', b':', bytes).is_some()
-        || X_LOWER.find(bytes).is_some()
-        || X_UPPER.find(bytes).is_some()
+    source.contains(['@', ':']) || source.contains("x-")
 }
 
 fn holds_character_reference(value: &str) -> bool {

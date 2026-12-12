@@ -14,7 +14,7 @@ fn parsed_template_keeps_each_branch_body_in_source_order() {
         "@endif\r\n",
         "</main>\r\n",
     );
-    let parsed = ParsedTemplate::parse(source, false).unwrap();
+    let parsed = ParsedTemplate::parse(source).unwrap();
     let events: Vec<_> = parsed
         .tree
         .events()
@@ -86,8 +86,8 @@ fn recognizes_builtin_blocks_and_their_closing_directives() {
         ("@lang", "@endlang"),
     ] {
         let source = format!("{opening}\n<p>Hello</p>\n{closing}");
-        let parsed = ParsedTemplate::parse(&source, false)
-            .unwrap_or_else(|error| panic!("{opening}: {error:?}"));
+        let parsed =
+            ParsedTemplate::parse(&source).unwrap_or_else(|error| panic!("{opening}: {error:?}"));
         assert!(
             matches!(parsed.boundaries.as_slice(), [
             SyntaxBoundary { kind: BoundaryKind::Open, text: BoundaryText::Directive { source: open, .. }, .. },
@@ -146,8 +146,8 @@ fn recognizes_builtin_leaf_directives_and_overloads() {
         "@break($flag)",
         "@continue",
     ] {
-        let parsed = ParsedTemplate::parse(source, false)
-            .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        let parsed =
+            ParsedTemplate::parse(source).unwrap_or_else(|error| panic!("{source}: {error:?}"));
         if let [Fragment::Directive(directive)] = parsed.fragments.as_slice() {
             assert_eq!(directive.source, source);
         } else {
@@ -168,7 +168,7 @@ fn branches_track_forelse_and_push_if_alternatives() {
         "@pushIf($ready, 'scripts')\nReady\n@elsePushIf($loading, 'scripts')\nLoading\n",
         "@elsePush('scripts')\nOther\n@endPushIf",
     );
-    let parsed = ParsedTemplate::parse(source, false).unwrap();
+    let parsed = ParsedTemplate::parse(source).unwrap();
     let switches: Vec<_> = parsed
         .boundaries
         .iter()
@@ -208,7 +208,7 @@ fn detects_local_custom_pairs_and_ignores_opaque_closers() {
         "{{-- @endnotice --}}\n",
         "@@endnotice\n",
     );
-    let parsed = ParsedTemplate::parse(source, false).unwrap();
+    let parsed = ParsedTemplate::parse(source).unwrap();
     let kinds: Vec<_> = parsed
         .boundaries
         .iter()
@@ -244,7 +244,7 @@ fn detects_local_custom_pairs_and_ignores_opaque_closers() {
     );
 
     let source = "<x-input @ended = \"reset()\" :label=\"$label\" ::class=\"{ active }\" wire:click=\"save\">{{ $value }}</x-input>";
-    let parsed = ParsedTemplate::parse(source, false).unwrap();
+    let parsed = ParsedTemplate::parse(source).unwrap();
     assert!(matches!(
         parsed.fragments.as_slice(),
         [Fragment::Echo(Echo {
@@ -258,7 +258,7 @@ fn detects_local_custom_pairs_and_ignores_opaque_closers() {
 #[test]
 fn lexes_verbatim_and_escaped_echoes_as_source_backed_nodes() {
     let source = r#"<p>@verbatim @if($example) {{ raw }} @endverbatim @{{ user.name }} @{!! raw !!} {!! $trusted !!}</p>"#;
-    let parsed = ParsedTemplate::parse(source, false).unwrap();
+    let parsed = ParsedTemplate::parse(source).unwrap();
     assert!(matches!(
         parsed.fragments.as_slice(),
         [
@@ -292,7 +292,7 @@ fn errors_report_the_source_line_for_unmatched_or_unclosed_blocks() {
             4,
         ),
     ] {
-        let error = ParsedTemplate::parse(source, false).err().unwrap();
+        let error = ParsedTemplate::parse(source).err().unwrap();
         assert_eq!(error.line, Some(expected_line), "{source}: {error:?}");
     }
 }
@@ -308,7 +308,7 @@ fn recognizes_scoped_custom_names_and_owns_switch_cases() {
         "@endpackage::panel\n",
         "@package::icon('home')",
     );
-    let parsed = ParsedTemplate::parse(source, false).unwrap();
+    let parsed = ParsedTemplate::parse(source).unwrap();
     assert!(matches!(parsed.boundaries[0].kind, BoundaryKind::Open));
     assert!(matches!(parsed.boundaries[1].kind, BoundaryKind::Open));
     assert!(matches!(

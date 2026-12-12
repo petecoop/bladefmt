@@ -1,23 +1,17 @@
+use super::{FormatResult, SkipReason, format_template, split_line};
+use crate::ast::{
+    grammar::{directive_head, is_setup_directive, space_before_arguments},
+    ignored_spans,
+    inline::{Fragment, blade_php_end, raw_php_end},
+    markup::after_comment,
+    template::markup_chunks,
+};
+use crate::engine::Engine;
+use crate::source::{source_newline, span_in};
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
 use std::path::{Component, Path};
-use std::sync::LazyLock;
-
-use memchr::memmem;
-use regex::Regex;
-
-use super::{FormatResult, SkipReason, format_template, split_line};
-use crate::ast::{
-    grammar::space_before_arguments, ignored_spans, inline::Fragment, template::markup_chunks,
-};
-use crate::engine::Engine;
-
-// These templates render to Markdown, shell scripts or other text, so only Blade syntax and
-// complete Markdown HTML blocks are formatted; every other byte keeps its place.
-static MARKDOWN_MAIL_LAYOUT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"<x-mail::message[\s/>]|@component\s*\(\s*['"]mail::message['"]"#).unwrap()
-});
 
 // CommonMark HTML block type 6: these tags open a raw HTML block that ends at a blank line.
 const HTML_BLOCK_TAGS: [&str; 62] = [
@@ -91,15 +85,45 @@ pub(crate) enum TextTemplate {
     Markdown,
 }
 
-static MAIL_MESSAGE_FINDER: LazyLock<memmem::Finder<'static>> =
-    LazyLock::new(|| memmem::Finder::new("mail::message"));
-
 pub(super) fn detect(source: &str, engine: &Engine) -> Option<TextTemplate> {
     engine.text_template.or_else(|| {
-        (MAIL_MESSAGE_FINDER.find(source.as_bytes()).is_some()
-            && MARKDOWN_MAIL_LAYOUT.is_match(source))
-        .then_some(TextTemplate::Markdown)
+        (source.contains("mail::message") && has_mail_layout(source))
+            .then_some(TextTemplate::Markdown)
     })
+}
+
+fn after_setup(source: &str) -> Option<&str> {
+    if let Some(rest) = after_comment(source) {
+        return Some(rest);
+    }
+    if let Some(end) = blade_php_end(source).or_else(|| raw_php_end(source)) {
+        return source.get(end..);
+    }
+    let directive = directive_head(source)?;
+    (!directive.arguments.is_empty() && is_setup_directive(&directive.keyword))
+        .then(|| &source[directive.source.len()..])
+}
+
+fn has_mail_layout(source: &str) -> bool {
+    let (_, body) = super::front_matter_prefix(source).unwrap_or(("", source));
+    let mut body = body.trim_start_matches('\u{feff}').trim_start();
+    while let Some(rest) = after_setup(body) {
+        body = rest.trim_start();
+    }
+    if let Some(tail) = body.strip_prefix("<x-mail::message") {
+        return tail.starts_with(char::is_whitespace) || tail.starts_with(['/', '>']);
+    }
+    let Some(layout) = directive_head(body) else {
+        return false;
+    };
+    layout.keyword == "component"
+        && layout.arguments.strip_prefix('(').is_some_and(|args| {
+            let args = args.trim_start();
+            ["'mail::message'", "\"mail::message\""].iter().any(|name| {
+                args.strip_prefix(name)
+                    .is_some_and(|rest| rest.trim_start().starts_with([',', ')']))
+            })
+        })
 }
 
 pub(crate) fn text_template_for_path(path: &Path) -> Option<TextTemplate> {
@@ -141,7 +165,13 @@ pub(super) fn format(
     let newline = source_newline(source);
     let fragments: Vec<(Range<usize>, &Fragment<'_>)> = fragments
         .iter()
-        .map(|fragment| (span_in(source, fragment.source()), fragment))
+        .map(|fragment| {
+            (
+                span_in(source, fragment.source())
+                    .expect("inline fragments borrow the masked source"),
+                fragment,
+            )
+        })
         .collect();
     let mut edits = Vec::new();
     let html_blocks = match kind {
@@ -175,14 +205,13 @@ pub(super) fn format(
     }
     edits.sort_by_key(|(span, _)| span.start);
 
-    let mut output = String::with_capacity(original.len());
-    let mut copied = 0;
-    for (span, formatted) in edits {
-        output.push_str(&original[copied..span.start]);
-        output.push_str(&formatted);
-        copied = span.end;
-    }
-    output.push_str(&original[copied..]);
+    let Some(edited) = crate::source::EditedSource::apply(original, edits) else {
+        return Ok(FormatResult::Skipped(SkipReason::new(
+            "overlapping Blade fragments in text template",
+            None,
+        )));
+    };
+    let mut output = edited.text;
     if !output.ends_with(['\r', '\n']) {
         output.push_str(newline);
     }
@@ -199,21 +228,6 @@ fn mask(source: &str, spans: &[Range<usize>]) -> String {
         }
     }
     String::from_utf8(bytes).expect("masking replaces whole characters with spaces")
-}
-
-fn source_newline(source: &str) -> &'static str {
-    if source.contains("\r\n") {
-        "\r\n"
-    } else if source.contains('\r') {
-        "\r"
-    } else {
-        "\n"
-    }
-}
-
-fn span_in(source: &str, part: &str) -> Range<usize> {
-    let start = part.as_ptr() as usize - source.as_ptr() as usize;
-    start..start + part.len()
 }
 
 fn component_tags(source: &str, fragments: &[(Range<usize>, &Fragment<'_>)]) -> Vec<Range<usize>> {
