@@ -49,6 +49,7 @@ pub struct Sorter {
 
 static NEXT_SORTER_ID: AtomicUsize = AtomicUsize::new(0);
 const SORTED_CACHE_CAPACITY: usize = 4096;
+const MAX_CACHED_CLASS_LIST_BYTES: usize = 512;
 
 thread_local! {
     // Templates repeat the same class lists, so remember each sorter's recent results.
@@ -107,15 +108,23 @@ impl Sorter {
         if !value.contains(char::is_whitespace) {
             return value.to_owned();
         }
+        if value.len() > MAX_CACHED_CLASS_LIST_BYTES {
+            return self.sort_uncached(value);
+        }
         SORTED.with_borrow_mut(|(sorter_id, sorted)| {
-            if *sorter_id != self.id || sorted.len() >= SORTED_CACHE_CAPACITY {
+            if *sorter_id != self.id {
                 *sorter_id = self.id;
                 sorted.clear();
             }
-            sorted
-                .entry(value.to_owned())
-                .or_insert_with(|| self.sort_uncached(value))
-                .clone()
+            if let Some(hit) = sorted.get(value) {
+                return hit.clone();
+            }
+            let result = self.sort_uncached(value);
+            if sorted.len() >= SORTED_CACHE_CAPACITY {
+                sorted.clear();
+            }
+            sorted.insert(value.to_owned(), result.clone());
+            result
         })
     }
 
@@ -343,7 +352,7 @@ fn property<'a, 'b>(object: &'b ObjectExpression<'a>, name: &str) -> Option<&'b 
         let ObjectPropertyKind::ObjectProperty(entry) = entry else {
             return None;
         };
-        (!entry.computed && entry.key.static_name().is_some_and(|key| key == name))
+        (!entry.key.is_computed() && entry.key.static_name().is_some_and(|key| key == name))
             .then_some(&entry.value)
     })
 }
@@ -357,7 +366,7 @@ fn screen_properties(theme: &ObjectExpression<'_>) -> HashMap<String, Screen> {
             let ObjectPropertyKind::ObjectProperty(entry) = entry else {
                 return None;
             };
-            if entry.computed {
+            if entry.key.is_computed() {
                 return None;
             }
             let width = string_literal(&entry.value).or_else(|| {
@@ -374,6 +383,14 @@ fn screen_properties(theme: &ObjectExpression<'_>) -> HashMap<String, Screen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_class_lists_are_sorted_without_caching() {
+        let sorter = Sorter::new(None);
+        let value = "md:block flex ".repeat(50);
+        assert_eq!(sorter.sort_static(&value), sorter.sort_uncached(&value));
+        SORTED.with_borrow(|(_, sorted)| assert!(!sorted.contains_key(&value)));
+    }
 
     #[test]
     fn legacy_order_keeps_arbitrary_values_intact() {

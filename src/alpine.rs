@@ -7,9 +7,7 @@ use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
     ProgramSemicolons,
 };
-use oxc_formatter_core::{
-    Document, FormatElement, FormatOptions, FormatSession, Group, Tag, map_text_in_ir,
-};
+use oxc_formatter_core::{FormatElement, FormatSession, Group, Tag, map_text_in_ir};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::{NodeKind, Quote};
 use oxc_span::SourceType;
@@ -29,7 +27,7 @@ pub(crate) struct Projection<'a> {
 impl<'a> Projection<'a> {
     pub fn new(
         session: &FormatSession<'a>,
-        source: &str,
+        source: &'a str,
         html: &HtmlishFormatOptions,
         js: &JsFormatOptions,
         fragments: &[(usize, CodeFragment)],
@@ -143,13 +141,20 @@ impl<'a> Projection<'a> {
         if text.len() < MARKER.len() {
             return false;
         }
-        if let Some(rest) = text.strip_prefix(MARKER)
+        let quoted = text.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        if let Some(rest) = quoted.unwrap_or(text).strip_prefix(MARKER)
             && let Ok(index) = rest.parse::<usize>()
             && let Some((_, _, child)) = self.values.get(index)
         {
+            if quoted.is_some() {
+                out.push(FormatElement::text("\"", html.indent_width));
+            }
             out.push(FormatElement::Tag(Tag::StartGroup(Group::new())));
             out.extend(child.iter().cloned());
             out.push(FormatElement::Tag(Tag::EndGroup));
+            if quoted.is_some() {
+                out.push(FormatElement::text("\"", html.indent_width));
+            }
             return true;
         }
         // An ignored attribute or element is emitted as one text run.
@@ -250,15 +255,7 @@ fn attribute_ir<'a>(
     depth: usize,
 ) -> Option<ArenaVec<'a, FormatElement<'a>>> {
     let ir = format_value(session, source, options, kind)?;
-    let elements = ArenaVec::from_iter_in(ir.iter().cloned(), &session.allocator());
-    let printed = Document::new(elements, Vec::new())
-        .print_with_indent(
-            source.len(),
-            options.as_print_options(),
-            depth.try_into().ok()?,
-        )
-        .ok()?
-        .into_code();
+    let printed = crate::engine::print_nested_js(session, &ir, source.len(), options, depth)?;
     let normalized = printed.trim();
     if normalized.contains(['\r', '\n']) && normalized != source.trim() {
         format_value(session, normalized, options, kind)
@@ -283,12 +280,14 @@ fn format_value<'a>(
             JsEmbeddedIn {
                 in_html_attribute: true,
                 inlines_code: true,
+                ..JsEmbeddedIn::default()
             },
         )
     };
     let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
     let expression = |layout| {
         JsRoot::Expression(ExpressionRoot {
+            host_suffix: 0,
             layout,
             tailwind_classes: false,
             ends_at_double_brace: false,

@@ -191,20 +191,13 @@ impl PhpFormatter {
             return self.format_indented_uncached(source, depth);
         }
         let style = (self.version, self.settings);
-        let cached = FORMAT_CACHE
-            .with_borrow(|cache| cache.results(&style)?.get(&source)?.at_depth(self, depth));
-        if let Some(formatted) = cached {
-            return formatted;
-        }
-        let formatted = self.format_indented_uncached(source.clone(), depth);
         FORMAT_CACHE.with_borrow_mut(|cache| {
-            cache.results_mut(style).entry(source).or_default().insert(
-                self,
-                depth,
-                formatted.clone(),
-            );
-        });
-        formatted
+            let results = cache.results_mut(style);
+            results
+                .entry((depth, source))
+                .or_insert_with_key(|(_, code)| self.format_indented_uncached(code.clone(), depth))
+                .clone()
+        })
     }
 
     fn fits_at_depth(&self, width: usize, depth: usize) -> bool {
@@ -250,22 +243,16 @@ const CACHED_SOURCE_LIMIT: usize = 512;
 const CACHE_CAPACITY: usize = 4096;
 
 type Style = (PHPVersion, FormatSettings);
+type FormatResults = FxHashMap<(usize, String), Option<String>>;
 
 // Keyed by style first: hashing every setting on each lookup costs more than a short scan.
 #[derive(Default)]
 struct FormatCache {
-    by_style: Vec<(Style, FxHashMap<String, CachedResults>)>,
+    by_style: Vec<(Style, FormatResults)>,
 }
 
 impl FormatCache {
-    fn results(&self, style: &Style) -> Option<&FxHashMap<String, CachedResults>> {
-        self.by_style
-            .iter()
-            .find(|(cached, _)| cached == style)
-            .map(|(_, results)| results)
-    }
-
-    fn results_mut(&mut self, style: Style) -> &mut FxHashMap<String, CachedResults> {
+    fn results_mut(&mut self, style: Style) -> &mut FormatResults {
         let len: usize = self.by_style.iter().map(|(_, results)| results.len()).sum();
         if len >= CACHE_CAPACITY {
             self.by_style.clear();
@@ -285,46 +272,9 @@ impl FormatCache {
     }
 }
 
-#[derive(Default)]
-struct CachedResults {
-    // Parse failures and output that fits on one line do not depend on indentation.
-    depth_independent: Option<Option<String>>,
-    by_depth: FxHashMap<usize, Option<String>>,
-}
-
-impl CachedResults {
-    fn at_depth(&self, php: &PhpFormatter, depth: usize) -> Option<Option<String>> {
-        if let Some(formatted) = self.by_depth.get(&depth) {
-            return Some(formatted.clone());
-        }
-        match self.depth_independent.as_ref()? {
-            None => Some(None),
-            Some(line) if php.fits_at_depth(line.len(), depth) => {
-                Some(Some(format!("{}{line}", php.indent(depth))))
-            }
-            Some(_) => None,
-        }
-    }
-
-    fn insert(&mut self, php: &PhpFormatter, depth: usize, formatted: Option<String>) {
-        match &formatted {
-            None => self.depth_independent = Some(None),
-            Some(formatted) => {
-                let line = formatted
-                    .strip_prefix(&php.indent(depth))
-                    .unwrap_or(formatted);
-                if line.is_ascii() && !line.contains(['\r', '\n', '\t']) {
-                    self.depth_independent = Some(Some(line.to_owned()));
-                }
-            }
-        }
-        self.by_depth.insert(depth, formatted);
-    }
-}
-
 thread_local! {
     static ARENA: RefCell<LocalArena> = const { RefCell::new(LocalArena::new()) };
-    // Layout previews and restoration format the same Blade expressions at several depths.
+    // Reuse results only when source, style and indentation match.
     static FORMAT_CACHE: RefCell<FormatCache> = RefCell::default();
 }
 
@@ -504,9 +454,13 @@ mod tests {
         let mut php = Engine::with_defaults().php;
         for spaces in [false, true] {
             php.settings.space_around_concatenation_binary_operator = spaces;
+            php.settings.space_after_logical_not_unary_prefix_operator = spaces;
             for single in [true, false] {
                 php.settings.single_quote = single;
                 for expression in [
+                    "$user",
+                    "$user->profile->name",
+                    "!$user->active",
                     "1 . 2",
                     "$x . 2",
                     "1 . $x",
@@ -517,7 +471,7 @@ mod tests {
                 ] {
                     for depth in [0, 2] {
                         let statement = format!("<?php\n$result = {expression};\n");
-                        let formatted = php.format_indented(statement, depth).unwrap();
+                        let formatted = php.format_indented_uncached(statement, depth).unwrap();
                         let expected = formatted
                             .trim()
                             .strip_prefix("$result = ")

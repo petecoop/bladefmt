@@ -16,7 +16,8 @@ use oxc_formatter::{
 };
 use oxc_formatter_core::{
     CoreFormatOptions, DispatchRequest, DispatchResponse, Document, FormatDispatcher,
-    FormatOptions, FormatSession, InputKind, SessionServices, map_text_in_ir,
+    FormatElement, FormatOptions, FormatSession, InputKind, LineMode, SessionServices, Tag,
+    map_text_in_ir,
 };
 use oxc_formatter_css::{CssEmbeddedIn, CssFormatOptions, CssVariant};
 use oxc_formatter_htmlish::{
@@ -237,6 +238,7 @@ impl Engine {
             },
         );
         let request = DispatchRequest {
+            host_language: false,
             language: "javascript",
             text: source,
             input_kind: InputKind::Fragment,
@@ -245,18 +247,19 @@ impl Engine {
         let DispatchResponse::Formatted(formatted) = session.dispatch(request).ok()? else {
             return None;
         };
-        let depth = self.php.depth(indent).try_into().ok()?;
-        let output = Document::new(formatted.ir, Vec::new())
-            .print_with_indent(source.len(), self.js.as_print_options(), depth)
-            .ok()?
-            .into_code();
-        Some(output.trim_start_matches([' ', '\t']).to_owned())
+        print_nested_js(
+            &session,
+            &formatted.ir,
+            source.len(),
+            &self.js,
+            self.php.depth(indent),
+        )
     }
 
     fn dispatch<'a>(
         &self,
         session: &FormatSession<'a>,
-        request: &DispatchRequest<'_>,
+        request: &DispatchRequest<'a, '_>,
     ) -> DispatchResponse<'a> {
         let source = request.text;
         let language = request.language;
@@ -275,6 +278,7 @@ impl Engine {
                 source_type,
                 self.js.clone(),
                 JsRoot::Expression(ExpressionRoot {
+                    host_suffix: 0,
                     layout: ExpressionLayout::Bare,
                     tailwind_classes: false,
                     ends_at_double_brace: true,
@@ -284,6 +288,7 @@ impl Engine {
                 JsEmbeddedIn {
                     in_html_attribute: false,
                     inlines_code: true,
+                    ..JsEmbeddedIn::default()
                 },
             )
         } else if let Ok(source_type) = source_type {
@@ -307,6 +312,7 @@ impl Engine {
                 JsEmbeddedIn {
                     in_html_attribute: in_attribute,
                     inlines_code: false,
+                    ..JsEmbeddedIn::default()
                 },
             )
         } else {
@@ -316,7 +322,12 @@ impl Engine {
                         .parent_context_as::<oxc_formatter::CssInJsTemplate>()
                         .is_some()
                     {
-                        (CssVariant::Scss, Some(CssEmbeddedIn::CssInJsTemplate))
+                        (
+                            CssVariant::Scss,
+                            Some(CssEmbeddedIn::CssInJsTemplate(
+                                oxc_formatter::CssInJsTemplate::PLACEHOLDER,
+                            )),
+                        )
                     } else {
                         let variant = match language {
                             "scss" => CssVariant::Scss,
@@ -363,7 +374,7 @@ impl Engine {
                         HtmlishEmbeddedIn::default,
                         |part| HtmlishEmbeddedIn {
                             indent_multiple_roots: part.indent_multiple_roots,
-                            placeholder: Some(part.placeholder),
+                            placeholder: Some(HtmlInJsTemplate::PLACEHOLDER),
                         },
                     );
                     let variant = if language == "xhtml" {
@@ -379,6 +390,7 @@ impl Engine {
                 }
                 _ => return DispatchResponse::PreserveOriginal,
             }
+            .map_err(Into::into)
         };
         formatted.map_or(
             DispatchResponse::PreserveOriginal,
@@ -640,4 +652,34 @@ impl OxfmtConfig {
             text_template: None,
         }
     }
+}
+
+pub(crate) fn print_nested_js<'a>(
+    session: &FormatSession<'a>,
+    ir: &[FormatElement<'a>],
+    source_len: usize,
+    options: &JsFormatOptions,
+    depth: usize,
+) -> Option<String> {
+    // A hard line applies the enclosing HTML indentation before measuring the JS.
+    let mut elements = ArenaVec::with_capacity_in(ir.len() + depth * 2 + 1, &session.allocator());
+    for _ in 0..depth {
+        elements.push(FormatElement::Tag(Tag::StartIndent));
+    }
+    if depth > 0 {
+        elements.push(FormatElement::Line(LineMode::Hard));
+    }
+    elements.extend(ir.iter().cloned());
+    for _ in 0..depth {
+        elements.push(FormatElement::Tag(Tag::EndIndent));
+    }
+    let printed = Document::new(elements, Vec::new())
+        .print(source_len, options.as_print_options())
+        .ok()?
+        .into_code();
+    Some(
+        printed
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .to_owned(),
+    )
 }

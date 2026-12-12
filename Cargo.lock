@@ -1096,9 +1096,9 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mago-allocator"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "994ab6b66d7cb104758ef824edb66d2c4d92dd2d3bec24bcbdb9196799dd75dd"
+checksum = "c1e57cbbb54b5946765e464bfd181c0921214ac792849d733b7efdc16a9a1540"
 dependencies = [
  "allocator-api2",
  "blink-alloc",
@@ -1107,9 +1107,9 @@ dependencies = [
 
 [[package]]
 name = "mago-database"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad87455632548a9099d6da5a161b4685849789c72121f588a740a9bff10fd218"
+checksum = "e32680eb34e163736277d37f95c45af0c18a73d8517aedec7cba5b1b18a2fb11"
 dependencies = [
  "foldhash",
  "glob",
@@ -1124,9 +1124,9 @@ dependencies = [
 
 [[package]]
 name = "mago-formatter"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9f8ac9d139f39c5e80f70ef60bf355a112d11ec48ff55eb469d2c433d119857"
+checksum = "3b091f4321b714ef51c47c572058211e196097641ac79950ba4652999775777e"
 dependencies = [
  "foldhash",
  "mago-allocator",
@@ -1142,9 +1142,9 @@ dependencies = [
 
 [[package]]
 name = "mago-formatter-core"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc5d179251e6b6e751361c65cd2fdeebb4b4e7a32126592f92c511e5c2e25705"
+checksum = "3ca44947158bd5e521185faac5d65909e3e1ba2b4778eec378d6ab83b090f1f8"
 dependencies = [
  "mago-allocator",
  "memchr",
@@ -1155,9 +1155,9 @@ dependencies = [
 
 [[package]]
 name = "mago-php-version"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09915d7a8f8832beaf92ee60a452abf0d4274f65c1e289fbd5c5d631092b12ae"
+checksum = "dbc3475b6f3f560d4fcf872319549fbbef39ddb9429ecae5631864959654ee40"
 dependencies = [
  "schemars",
  "serde",
@@ -1165,9 +1165,9 @@ dependencies = [
 
 [[package]]
 name = "mago-reporting"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de61a0eb8346c357e94d1060ef8f4d78048edc2ff570d4a29d589a0dfe6db9b1"
+checksum = "5228aaa2f68105e89a98b16f022e502b757f8bb9cea01698fba66f808bfbfc0b"
 dependencies = [
  "ariadne",
  "blake3",
@@ -1188,18 +1188,18 @@ dependencies = [
 
 [[package]]
 name = "mago-span"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec06f77b81e982a557b3c6c8fe1ffdf8ae86d21982683304f21836ea6505030b"
+checksum = "7b2a9557f883238642a7af6b248fe412352e7e172616597ec7b052caddc7329d"
 dependencies = [
  "mago-database",
 ]
 
 [[package]]
 name = "mago-syntax"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16c140f687755e7e1b0f8ed92315178a2b6a3383023a673c9ccad4f8fe8ebd74"
+checksum = "67cef2003b38eb86ab72a8528cfcec2e5a4355b9ad3ec6a6c6b69d03a591b3c1"
 dependencies = [
  "mago-allocator",
  "mago-database",
@@ -1215,9 +1215,9 @@ dependencies = [
 
 [[package]]
 name = "mago-syntax-core"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a2a1407c47a4dc83f35e98d020ef6e2d38887d732938977916d4c7a1ccae2eb"
+checksum = "c8af8e631bfd92be7eda74bddfdfcc18ca50c8bd2a93eaa552b0ed955c374672"
 dependencies = [
  "mago-allocator",
  "mago-database",
@@ -1227,9 +1227,9 @@ dependencies = [
 
 [[package]]
 name = "mago-text-edit"
-version = "1.61.0"
+version = "1.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a12b5c73c3ce43a918d49c18e67ee63f1d7b8739cd278729c6d77fb7d4b5fef"
+checksum = "04aed40943a7a9296cf5fa2d635b7fb09403aff67458b1f69a868c6695ec79c2"
 
 [[package]]
 name = "markdown"
@@ -1425,9 +1425,9 @@ dependencies = [
 
 [[package]]
 name = "oxc-css-parser"
-version = "0.0.22"
+version = "0.0.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e5e8f4fcfe5796d4e23bec581cf049823c9303cb27bbcbbaa31342bce0d48bd"
+checksum = "0e665326c7a9f9c26c92b5facc9f842bea18a0693fc730ceee860c9082f9e468"
 dependencies = [
  "oxc_allocator",
 ]
@@ -1445,9 +1445,9 @@ dependencies = [
 
 [[package]]
 name = "oxc-htmlish-parser"
-version = "0.0.5"
+version = "0.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa5deb88dc699ca84aa7e100296adc2246fbc4303350242f0d3c70ffe2badb1"
+checksum = "1e42853a884e3d457f26d9f98e0d6b91d45873671ff05e29cf2cfda4c0a4cf03"
 dependencies = [
  "memchr",
  "oxc_allocator",
@@ -1467,8 +1467,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_allocator"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "allocator-api2",
  "hashbrown",
@@ -1478,8 +1478,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "bitflags",
  "oxc_allocator",
@@ -1495,8 +1495,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_macros"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "phf",
  "proc-macro2",
@@ -1506,8 +1506,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_visit"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1518,7 +1518,7 @@ dependencies = [
 [[package]]
 name = "oxc_config"
 version = "0.0.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "fast-glob",
  "ignore",
@@ -1530,13 +1530,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_data_structures"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 
 [[package]]
 name = "oxc_diagnostics"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "bytecount",
  "cow-utils",
@@ -1552,14 +1552,15 @@ dependencies = [
 
 [[package]]
 name = "oxc_ecmascript"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "itoa",
  "memchr",
  "num-bigint",
  "num-traits",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_data_structures",
  "oxc_span",
  "oxc_str",
@@ -1569,19 +1570,18 @@ dependencies = [
 
 [[package]]
 name = "oxc_estree"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 
 [[package]]
 name = "oxc_formatter"
-version = "0.79.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.82.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "cow-utils",
  "fast-glob",
  "itoa",
  "markdown",
- "memchr",
  "natord",
  "nodejs-built-in-modules",
  "oxc_allocator",
@@ -1602,13 +1602,14 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_core"
-version = "0.79.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.82.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "cow-utils",
  "memchr",
  "oxc_allocator",
  "oxc_data_structures",
+ "oxc_diagnostics",
  "oxc_span",
  "rustc-hash",
  "unicode-width 0.2.3",
@@ -1616,8 +1617,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_css"
-version = "0.79.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.82.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "cow-utils",
  "oxc-css-parser",
@@ -1632,8 +1633,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_graphql"
-version = "0.79.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.82.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "cow-utils",
  "memchr",
@@ -1647,8 +1648,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_htmlish"
-version = "0.79.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.82.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "cow-utils",
  "memchr",
@@ -1663,8 +1664,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_json"
-version = "0.79.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.82.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1681,7 +1682,7 @@ dependencies = [
 [[package]]
 name = "oxc_formatter_tests"
 version = "0.62.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "cow-utils",
  "oxc_formatter_core",
@@ -1700,8 +1701,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_jsdoc"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "oxc_ast",
  "oxc_span",
@@ -1711,8 +1712,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_parser"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "bitflags",
  "cow-utils",
@@ -1730,12 +1731,13 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "seq-macro",
+ "simdutf8",
 ]
 
 [[package]]
 name = "oxc_regular_expression"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "bitflags",
  "oxc_allocator",
@@ -1763,8 +1765,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_span"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "oxc_allocator",
  "oxc_ast_macros",
@@ -1773,8 +1775,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_str"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "compact_str",
  "hashbrown",
@@ -1786,8 +1788,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_syntax"
-version = "0.159.0"
-source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.79.0#229b69bf10a9c876f84287123fdf9d5e0747c96b"
+version = "0.162.0"
+source = "git+https://github.com/oxc-project/oxc.git?tag=oxfmt_v0.82.0#574b02ecbd6084c438b4b07d73afa7cae43c514c"
 dependencies = [
  "bitflags",
  "cow-utils",

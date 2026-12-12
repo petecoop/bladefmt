@@ -153,7 +153,7 @@ impl<'a> TemplateParser<'a> {
             while !unprocessed.is_empty() {
                 let (line, next_line) = split_line(unprocessed);
                 let location = self.source_lines.line(line);
-                let content = trim_line(line);
+                let content = line.trim();
                 let issue = |message: String| ParseError {
                     message,
                     line: location,
@@ -657,20 +657,6 @@ pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool 
         }
     }
     false
-}
-
-// `str::trim` decodes every character it inspects, and most lines are ASCII.
-fn trim_line(line: &str) -> &str {
-    let trimmed = line.trim_ascii();
-    let may_be_unicode_space =
-        |byte: Option<&u8>| byte.is_some_and(|byte| !byte.is_ascii() || *byte == 0x0b);
-    if may_be_unicode_space(trimmed.as_bytes().first())
-        || may_be_unicode_space(trimmed.as_bytes().last())
-    {
-        trimmed.trim()
-    } else {
-        trimmed
-    }
 }
 
 fn has_echo_or_php_opener(bytes: &[u8]) -> bool {

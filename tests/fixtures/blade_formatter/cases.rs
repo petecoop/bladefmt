@@ -375,6 +375,7 @@ fixture_cases! {
         (extra_liners_option, r#"{"extraLiners":[]}"#),
     }
     php {
+        (empty_php_at_different_depths),
         (numeric_concat),
         (php_block_without_final_semicolon),
         (template_depth_with_mago_preset, r#"{"indentSize":2,"singleAttributePerLine":true}"#),
