@@ -165,11 +165,11 @@ Checking the formatting of 1,073 Blade templates (5.5 MB) from [Coolify](https:/
 
 | Tool | Time | Peak memory |
 |:--|--:|--:|
-| bladefmt (14 threads) | 48 ms | 53 MB |
-| bladefmt (1 thread) | 330 ms (×6.9) | 28 MB (×0.5) |
-| [prettier-plugin-laravel-blade](https://www.npmjs.com/package/prettier-plugin-laravel-blade) 1.6.0 | 5.84 s (×122) | 374 MB (×7.1) |
-| [prettier-plugin-blade](https://www.npmjs.com/package/prettier-plugin-blade) 3.3.3 | 9.11 s (×190) | 430 MB (×8.2) |
-| [@shufo/prettier-plugin-blade](https://github.com/shufo/prettier-plugin-blade) 1.16.3 | 18.83 s (×393) | 950 MB (×18) |
+| bladefmt (14 threads) | 45 ms | 50 MB |
+| bladefmt (1 thread) | 302 ms (×6.7) | 26 MB (×0.5) |
+| [prettier-plugin-laravel-blade](https://www.npmjs.com/package/prettier-plugin-laravel-blade) 1.6.0 | 5.59 s (×124) | 374 MB (×7.5) |
+| [prettier-plugin-blade](https://www.npmjs.com/package/prettier-plugin-blade) 3.3.3 | 8.73 s (×194) | 430 MB (×8.7) |
+| [@shufo/prettier-plugin-blade](https://github.com/shufo/prettier-plugin-blade) 1.16.3 | 19.46 s (×433) | 950 MB (×19) |
 
 ## Acknowledgements
 
