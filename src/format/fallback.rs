@@ -78,13 +78,39 @@ impl Pipeline<'_> {
 pub(super) fn format(
     original: &str,
     engine: &Engine,
-    mut reason: SkipReason,
+    reason: SkipReason,
 ) -> io::Result<FormatResult> {
-    let mut pipeline = Pipeline {
+    let pipeline = Pipeline {
         original,
         steps: Vec::new(),
     };
-    for transform in TRANSFORMS {
+    run_transforms(pipeline, TRANSFORMS, engine, reason)
+}
+
+pub(super) fn format_after_slot_tags(
+    original: &str,
+    engine: &Engine,
+    slot_tags: Projection,
+    failure: SkipReason,
+) -> io::Result<FormatResult> {
+    let line = failure
+        .line
+        .and_then(|line| slot_tags.source.original_line(original, line));
+    let reason = SkipReason::new(failure.message, line);
+    let pipeline = Pipeline {
+        original,
+        steps: vec![slot_tags],
+    };
+    run_transforms(pipeline, &TRANSFORMS[1..], engine, reason)
+}
+
+fn run_transforms(
+    mut pipeline: Pipeline<'_>,
+    transforms: &[Transform],
+    engine: &Engine,
+    mut reason: SkipReason,
+) -> io::Result<FormatResult> {
+    for transform in transforms {
         let Some(step) = transform(pipeline.source(), engine) else {
             continue;
         };

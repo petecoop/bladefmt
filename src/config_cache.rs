@@ -30,6 +30,7 @@ pub(crate) struct ParsedEditorConfig {
 pub(crate) struct DirectoryConfigs {
     pub(crate) oxfmt: Option<PathBuf>,
     pub(crate) mago: Option<PathBuf>,
+    pub(crate) editorconfig: Option<PathBuf>,
     pub(crate) tailwind: Arc<tailwind::Sorter>,
 }
 
@@ -64,10 +65,12 @@ impl ConfigCache {
         }
         let oxfmt = self.nearest(path, OXFMT_CONFIGS)?;
         let mago = self.nearest(path, MAGO_CONFIGS)?;
+        let editorconfig = self.nearest(path, EDITORCONFIGS)?;
         let tailwind = self.tailwind_sorter(path)?;
         let resolved = Arc::new(DirectoryConfigs {
             oxfmt,
             mago,
+            editorconfig,
             tailwind,
         });
         if let Some(parent) = path.parent() {
@@ -136,12 +139,16 @@ impl ConfigCache {
         Ok(sorter)
     }
 
-    pub(crate) fn editorconfig_properties(&self, path: &Path) -> io::Result<Option<Properties>> {
-        let Some(first) = self.nearest(path, EDITORCONFIGS)? else {
+    pub(crate) fn editorconfig_properties_from(
+        &self,
+        path: &Path,
+        first: Option<&Path>,
+    ) -> io::Result<Option<Properties>> {
+        let Some(first) = first else {
             return Ok(None);
         };
         let mut chain = Vec::new();
-        let mut current = Some(first);
+        let mut current = Some(first.to_path_buf());
         while let Some(config_path) = current {
             let parsed = self.parse_editorconfig(&config_path)?;
             let is_root = parsed.is_root;

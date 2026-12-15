@@ -18,7 +18,8 @@ const STRING_PREFIX: &str = "__bFs";
 const JSON_PREFIX: &str = "__bFj";
 const ATTRIBUTE_PREFIX: &str = "__bladefmt_attribute_";
 
-pub(super) static MARKERS: Needle = Needle::new(MARKER);
+pub(crate) static MARKERS: Needle = Needle::new(MARKER);
+static IGNORE_SUFFIX: Needle = Needle::new("-ignore");
 
 pub(super) fn contains_marker(text: &str) -> bool {
     MARKERS.contains(text)
@@ -30,9 +31,10 @@ fn split_once_marker(text: &str) -> Option<(&str, &str)> {
 }
 
 fn has_ignore_marker(text: &str) -> bool {
-    ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
-        .iter()
-        .any(|marker| source::contains(text, marker))
+    IGNORE_SUFFIX.contains(text)
+        && ["bladefmt-ignore", "prettier-ignore", "oxfmt-ignore"]
+            .iter()
+            .any(|marker| source::contains(text, marker))
 }
 
 pub(super) struct InlineProjection<'parsed, 'a> {

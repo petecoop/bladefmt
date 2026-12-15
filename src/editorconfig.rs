@@ -23,8 +23,12 @@ impl Default for LayoutSettings {
 }
 
 impl LayoutSettings {
-    pub fn for_path_cached(path: &Path, cache: &ConfigCache) -> io::Result<Option<Self>> {
-        let Some(properties) = cache.editorconfig_properties(path)? else {
+    pub fn for_path_with_first(
+        path: &Path,
+        first: Option<&Path>,
+        cache: &ConfigCache,
+    ) -> io::Result<Option<Self>> {
+        let Some(properties) = cache.editorconfig_properties_from(path, first)? else {
             return Ok(None);
         };
         Ok(Some(Self::from_properties(&properties)))

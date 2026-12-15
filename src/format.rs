@@ -33,7 +33,7 @@ pub(crate) use blade_only::{TextTemplate, text_template_for_path};
 use component::{BindingPass, SlotTags, format_bindings};
 use embedded::Layout;
 use inline::InlineProjection;
-pub(crate) use inline::{MARKER as INLINE_MARKER, fragment_index};
+pub(crate) use inline::{MARKER as INLINE_MARKER, MARKERS as INLINE_MARKERS, fragment_index};
 use prepare::MaskedMarkup;
 
 /// The result of formatting a template with [`crate::Formatter::format_with_outcome`].
@@ -79,11 +79,17 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
     if let Some(kind) = blade_only::detect(source, engine) {
         return blade_only::format(source, kind, engine);
     }
-    if let Some(projected) = SlotTags::project_if_unmatched(source)
-        && let FormatResult::Formatted(formatted) = format_template(&projected.source.text, engine)?
-        && let Some(restored) = projected.restoration.restore(&formatted)
-    {
-        return Ok(FormatResult::Formatted(restored));
+    if let Some(projected) = SlotTags::project_if_unmatched(source) {
+        match format_template(&projected.source.text, engine)? {
+            FormatResult::Formatted(formatted) => {
+                if let Some(restored) = projected.restoration.restore(&formatted) {
+                    return Ok(FormatResult::Formatted(restored));
+                }
+            }
+            FormatResult::Skipped(reason) => {
+                return fallback::format_after_slot_tags(source, engine, projected, reason);
+            }
+        }
     }
     match format_template(source, engine)? {
         FormatResult::Skipped(reason) => fallback::format(source, engine, reason),
@@ -92,8 +98,11 @@ pub fn format(source: &str, engine: &Engine) -> io::Result<FormatResult> {
 }
 
 fn has_component_tag(text: &str) -> bool {
-    let self_closing = crate::source::contains(text, "/>");
-    text.split('<').skip(1).any(|tail| {
+    static SELF_CLOSING: crate::source::Needle = crate::source::Needle::new("/>");
+    let self_closing = SELF_CLOSING.contains(text);
+    let bytes = text.as_bytes();
+    memchr::memchr_iter(b'<', bytes).any(|pos| {
+        let tail = &text[pos + 1..];
         let tag = crate::ast::markup::tag_name(tail.trim_start_matches('/'));
         let kind = ElementKind::classify(tag);
         kind.may_bind_php(self_closing)
@@ -101,7 +110,8 @@ fn has_component_tag(text: &str) -> bool {
 }
 
 fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
-    if !has_blade_syntax(source) && !has_component_tag(source) {
+    let component = has_component_tag(source);
+    if !has_blade_syntax(source) && !component {
         return engine.format_html(source).map(FormatResult::Formatted);
     }
 
@@ -113,7 +123,11 @@ fn format_template(source: &str, engine: &Engine) -> io::Result<FormatResult> {
             FormatResult::Formatted(format!("{preamble}{body}"))
         }
     };
-    let component = has_component_tag(source);
+    let component = if preamble.is_empty() {
+        component
+    } else {
+        has_component_tag(source)
+    };
     if !preamble.is_empty() && !has_blade_syntax(source) && !component {
         return engine.format_html(source).map(with_preamble);
     }
@@ -227,6 +241,10 @@ pub(crate) const MARKER: &str = "blade-oxc-boundary";
 const STYLE_RULE_MARKER: &str = "<!--blade-oxc-boundary-css-";
 const SCRIPT_SOURCE_MARKER: &str = "data-bladefmt-src-";
 
+static BOUNDARY_MARKERS: crate::source::Needle = crate::source::Needle::new(MARKER);
+static SCRIPT_SOURCE_MARKERS: crate::source::Needle =
+    crate::source::Needle::new(SCRIPT_SOURCE_MARKER);
+
 struct Boundary<'parsed, 'a> {
     line: Option<usize>,
     kind: BoundaryKind,
@@ -270,7 +288,7 @@ impl<'parsed, 'a> TemplateProjection<'parsed, 'a> {
         component: bool,
     ) -> Result<Self, SkipReason> {
         let (lowered, markup) = LoweredTemplate::from_parsed(parsed, component)?;
-        lowered.validate(markup, engine)?.prepare_layout(engine)
+        lowered.validate_and_prepare(markup, engine)
     }
 }
 
@@ -280,9 +298,9 @@ impl<'parsed, 'a> LoweredTemplate<'parsed, 'a> {
         component: bool,
     ) -> Result<(Self, MaskedMarkup), SkipReason> {
         let source = parsed.source;
-        if let Some(offset) = [MARKER, inline::MARKER, SCRIPT_SOURCE_MARKER]
+        if let Some(offset) = [&BOUNDARY_MARKERS, &inline::MARKERS, &SCRIPT_SOURCE_MARKERS]
             .into_iter()
-            .filter_map(|marker| crate::source::find(source, marker))
+            .filter_map(|needle| needle.find(source))
             .min()
         {
             return Err(SkipReason::new(

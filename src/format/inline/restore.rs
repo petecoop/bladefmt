@@ -4,8 +4,7 @@ use super::{
 };
 use crate::ast::grammar::space_before_arguments;
 use crate::ast::inline::Fragment;
-use crate::engine::Engine;
-use oxc_allocator::Allocator;
+use crate::engine::{Engine, with_allocator};
 use oxc_htmlish_parser::ast::{NodeKind, Quote};
 use oxc_htmlish_parser::{Dialect, Parser as HtmlParser};
 use std::borrow::Cow;
@@ -164,93 +163,95 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         }
         // Inspect values after restoring PHP, before committing to the HTML
         // printer's delimiter. A placeholder alone cannot inform this choice.
-        let allocator = Allocator::default();
-        let parsed = HtmlParser::new(&allocator, html, Dialect::Xhtml)
-            .parse()
-            .ok()?;
-        let mut by_fragment = vec![None; self.fragments.len()];
-        for item in &self.attributes {
-            by_fragment[*item.fragments.first()?] = Some(item);
-        }
-        let mut quotes = Vec::new();
-        for node in &parsed.nodes {
-            let NodeKind::Element(element) = &node.kind else {
-                continue;
-            };
-            if !contains_marker(element.start_tag.slice(html)) {
-                continue;
+        let quotes = with_allocator(|allocator| {
+            let parsed = HtmlParser::new(allocator, html, Dialect::Xhtml)
+                .parse()
+                .ok()?;
+            let mut by_fragment = vec![None; self.fragments.len()];
+            for item in &self.attributes {
+                by_fragment[*item.fragments.first()?] = Some(item);
             }
-            for attribute in &element.attributes {
-                let Some(value) = attribute.value else {
+            let mut quotes = Vec::new();
+            for node in &parsed.nodes {
+                let NodeKind::Element(element) = &node.kind else {
                     continue;
                 };
-                let text = value.span.slice(html);
-                if value.quote == Quote::None || !contains_marker(text) {
+                if !contains_marker(element.start_tag.slice(html)) {
                     continue;
                 }
-                let preserved_attr = self
-                    .preserve(attribute.span().slice(html), String::new())
-                    .and_then(|value| {
-                        by_fragment[*value.fragments.first()?]
-                            .filter(|item| item.fragments == value.fragments)
-                    });
-                // Quoting an unquoted echo can change how its output splits into attributes.
-                if let Some(original) = preserved_attr
-                    && original.unquoted
-                {
+                for attribute in &element.attributes {
+                    let Some(value) = attribute.value else {
+                        continue;
+                    };
+                    let text = value.span.slice(html);
+                    if value.quote == Quote::None || !contains_marker(text) {
+                        continue;
+                    }
+                    let preserved_attr = self
+                        .preserve(attribute.span().slice(html), String::new())
+                        .and_then(|value| {
+                            by_fragment[*value.fragments.first()?]
+                                .filter(|item| item.fragments == value.fragments)
+                        });
+                    // Quoting an unquoted echo can change how its output splits into attributes.
+                    if let Some(original) = preserved_attr
+                        && original.unquoted
+                    {
+                        quotes.push((
+                            attribute.span().start as usize,
+                            attribute.span().end as usize,
+                            Cow::Borrowed(original.marker.as_str()),
+                        ));
+                        continue;
+                    }
+                    let restored = self.restore_fragments(text, engine, newline, false, &[])?;
+                    let preferred = if value.quote == Quote::Single {
+                        '\''
+                    } else {
+                        '"'
+                    };
+                    let alternate = if preferred == '"' { '\'' } else { '"' };
+                    let keep_single_for_json = preferred == '"'
+                        && !restored.contains('\'')
+                        && preserved_attr.is_some_and(|original| {
+                            original.single_quoted
+                                && original.fragments.iter().any(|&fragment| {
+                                    matches!(
+                                        &self.fragments[fragment],
+                                        Fragment::Directive(directive) if directive.keyword == "json"
+                                    )
+                                })
+                        });
+                    let quote = if keep_single_for_json {
+                        alternate
+                    } else if !restored.contains(preferred) {
+                        continue;
+                    } else if !restored.contains(alternate) {
+                        alternate
+                    } else {
+                        let item = preserved_attr?;
+                        quotes.push((
+                            attribute.span().start as usize,
+                            attribute.span().end as usize,
+                            Cow::Borrowed(item.marker.as_str()),
+                        ));
+                        continue;
+                    };
+                    let quote_str = if quote == '"' { "\"" } else { "'" };
                     quotes.push((
-                        attribute.span().start as usize,
-                        attribute.span().end as usize,
-                        Cow::Borrowed(original.marker.as_str()),
+                        value.span.start as usize - 1,
+                        value.span.start as usize,
+                        Cow::Borrowed(quote_str),
                     ));
-                    continue;
+                    quotes.push((
+                        value.span.end as usize,
+                        value.span.end as usize + 1,
+                        Cow::Borrowed(quote_str),
+                    ));
                 }
-                let restored = self.restore_fragments(text, engine, newline, false, &[])?;
-                let preferred = if value.quote == Quote::Single {
-                    '\''
-                } else {
-                    '"'
-                };
-                let alternate = if preferred == '"' { '\'' } else { '"' };
-                let keep_single_for_json = preferred == '"'
-                    && !restored.contains('\'')
-                    && preserved_attr.is_some_and(|original| {
-                        original.single_quoted
-                            && original.fragments.iter().any(|&fragment| {
-                                matches!(
-                                    &self.fragments[fragment],
-                                    Fragment::Directive(directive) if directive.keyword == "json"
-                                )
-                            })
-                    });
-                let quote = if keep_single_for_json {
-                    alternate
-                } else if !restored.contains(preferred) {
-                    continue;
-                } else if !restored.contains(alternate) {
-                    alternate
-                } else {
-                    let item = preserved_attr?;
-                    quotes.push((
-                        attribute.span().start as usize,
-                        attribute.span().end as usize,
-                        Cow::Borrowed(item.marker.as_str()),
-                    ));
-                    continue;
-                };
-                let quote_str = if quote == '"' { "\"" } else { "'" };
-                quotes.push((
-                    value.span.start as usize - 1,
-                    value.span.start as usize,
-                    Cow::Borrowed(quote_str),
-                ));
-                quotes.push((
-                    value.span.end as usize,
-                    value.span.end as usize + 1,
-                    Cow::Borrowed(quote_str),
-                ));
             }
-        }
+            Some(quotes)
+        })?;
         if quotes.is_empty() {
             return Some(Cow::Borrowed(html));
         }

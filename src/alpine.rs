@@ -7,17 +7,21 @@ use oxc_formatter::{
     ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
     ProgramSemicolons,
 };
-use oxc_formatter_core::{FormatElement, FormatSession, Group, Tag, map_text_in_ir};
+use oxc_formatter_core::{
+    FormatElement, FormatSession, Group, GroupMode, LineMode, Tag, map_text_in_ir,
+};
 use oxc_formatter_htmlish::{HtmlishFormatOptions, parse_for_format};
 use oxc_htmlish_parser::ast::{NodeKind, Quote};
 use oxc_span::SourceType;
 
 use crate::ast::grammar::BlockRole;
 use crate::ast::{Alpine, AlpineFor, AttributeKind, ElementKind};
+use crate::engine::with_allocator;
 use crate::format::script::{self, CodeFragment};
 use crate::format::{INLINE_MARKER, fragment_index};
 
 const MARKER: &str = "bladefmt-alpine-value-";
+static MARKERS: crate::source::Needle = crate::source::Needle::new(MARKER);
 
 pub(crate) struct Projection<'a> {
     pub source: String,
@@ -32,7 +36,7 @@ impl<'a> Projection<'a> {
         js: &JsFormatOptions,
         fragments: &[(usize, CodeFragment)],
     ) -> Option<Self> {
-        if source.contains(MARKER) || !has_potential_alpine(source) {
+        if MARKERS.contains(source) || !has_potential_alpine(source) {
             return None;
         }
         let allocator = session.allocator();
@@ -159,7 +163,7 @@ impl<'a> Projection<'a> {
         }
         // An ignored attribute or element is emitted as one text run.
         // Restore its raw value without formatting it.
-        if !text.contains(MARKER) {
+        if !MARKERS.contains(text) {
             return false;
         }
         let mut restored = text.to_owned();
@@ -234,15 +238,16 @@ pub(crate) fn unwrap_blade_blocks(
 }
 
 fn strings_with_blade(code: &str, kind: Alpine) -> Vec<String> {
-    let allocator = Allocator::default();
-    let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
-    let Some((source, program, _)) = script::parse_alpine(&allocator, code, statements) else {
-        return Vec::new();
-    };
-    script::marker_strings(&program)
-        .into_iter()
-        .map(|(start, end)| source[start..end].to_owned())
-        .collect()
+    with_allocator(|allocator| {
+        let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
+        let Some((source, program, _)) = script::parse_alpine(allocator, code, statements) else {
+            return Vec::new();
+        };
+        script::marker_strings(&program)
+            .into_iter()
+            .map(|(start, end)| source[start..end].to_owned())
+            .collect()
+    })
 }
 
 // Oxc chooses member-chain breaks using the existing layout of nested calls.
@@ -254,14 +259,173 @@ fn attribute_ir<'a>(
     kind: Alpine,
     depth: usize,
 ) -> Option<ArenaVec<'a, FormatElement<'a>>> {
+    let trimmed = source.trim();
+    if kind != Alpine::For && is_trivial_js_expression(trimmed) {
+        let mut ir = ArenaVec::with_capacity_in(5, &session.allocator());
+        ir.push(FormatElement::Tag(Tag::StartIndent));
+        ir.push(FormatElement::Line(LineMode::Soft));
+        ir.push(FormatElement::text(
+            session.allocator().alloc_str(trimmed),
+            options.indent_width,
+        ));
+        ir.push(FormatElement::Tag(Tag::EndIndent));
+        ir.push(FormatElement::Line(LineMode::Soft));
+        return Some(ir);
+    }
     let ir = format_value(session, source, options, kind)?;
+    let indent_cols = depth * usize::from(options.indent_width.value());
+    let remaining = usize::from(options.line_width.value()).saturating_sub(indent_cols);
+    if ir_fits_on_one_line(&ir, remaining) {
+        return Some(ir);
+    }
     let printed = crate::engine::print_nested_js(session, &ir, source.len(), options, depth)?;
     let normalized = printed.trim();
-    if normalized.contains(['\r', '\n']) && normalized != source.trim() {
+    if normalized.contains(['\r', '\n']) && normalized != trimmed {
         format_value(session, normalized, options, kind)
     } else {
         Some(ir)
     }
+}
+
+fn ir_fits_on_one_line(ir: &[FormatElement<'_>], remaining: usize) -> bool {
+    let mut width = 0usize;
+    ir_slice_fits_on_one_line(ir, remaining, &mut width)
+}
+
+fn ir_slice_fits_on_one_line(
+    ir: &[FormatElement<'_>],
+    remaining: usize,
+    width: &mut usize,
+) -> bool {
+    let mut cond_mask = 0u32;
+    let mut cond_depth = 0u32;
+    let mut skip_depth = 0u32;
+    for element in ir {
+        match element {
+            FormatElement::Tag(Tag::StartConditionalContent(condition)) => {
+                if condition.group_id().is_some() || cond_depth >= 32 {
+                    return false;
+                }
+                let skips = !condition.mode().is_flat();
+                if skips {
+                    cond_mask |= 1 << cond_depth;
+                    skip_depth += 1;
+                } else {
+                    cond_mask &= !(1 << cond_depth);
+                }
+                cond_depth += 1;
+                continue;
+            }
+            FormatElement::Tag(Tag::EndConditionalContent) => {
+                let Some(prev) = cond_depth.checked_sub(1) else {
+                    return false;
+                };
+                cond_depth = prev;
+                if (cond_mask & (1 << cond_depth)) != 0 {
+                    skip_depth -= 1;
+                }
+                continue;
+            }
+            _ if skip_depth > 0 => continue,
+            _ => {}
+        }
+        match element {
+            FormatElement::Space | FormatElement::Line(LineMode::SoftOrSpace) => *width += 1,
+            FormatElement::Line(LineMode::Soft) => {}
+            FormatElement::Token { text } => *width += text.len(),
+            FormatElement::Text { text, .. } => {
+                let text = text.as_str();
+                if !text.is_ascii() || text.contains(['\r', '\n', '\t']) {
+                    return false;
+                }
+                *width += text.len();
+            }
+            FormatElement::Interned(interned) => {
+                if !ir_slice_fits_on_one_line(interned, remaining, width) {
+                    return false;
+                }
+            }
+            FormatElement::Tag(Tag::StartGroup(group)) => {
+                if group.mode() != GroupMode::Flat {
+                    return false;
+                }
+            }
+            FormatElement::Tag(
+                Tag::StartLineSuffix
+                | Tag::EndLineSuffix
+                | Tag::StartFill
+                | Tag::EndFill
+                | Tag::StartEntry
+                | Tag::EndEntry,
+            ) => return false,
+            FormatElement::Tag(_) => {}
+            _ => return false,
+        }
+        if *width > remaining {
+            return false;
+        }
+    }
+    cond_depth == 0
+}
+
+fn is_trivial_js_expression(text: &str) -> bool {
+    let ident = text.strip_prefix('!').unwrap_or(text);
+    let bytes = ident.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || matches!(first, b'_' | b'$'))
+        || !rest
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+    {
+        return false;
+    }
+    !matches!(
+        ident,
+        "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "implements"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "let"
+            | "new"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "static"
+            | "super"
+            | "switch"
+            | "throw"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+    )
 }
 
 fn format_value<'a>(
@@ -347,4 +511,51 @@ fn holds_character_reference(value: &str) -> bool {
         let name = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
         rest.starts_with('#') || (name > 0 && rest.as_bytes().get(name) == Some(&b';'))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxc_formatter_core::{Document, FormatOptions, InputKind, SessionServices};
+
+    #[test]
+    fn trivial_alpine_expressions_match_oxc_ir() {
+        let options = JsFormatOptions::default();
+        for kind in [
+            Alpine::Expression,
+            Alpine::Binding,
+            Alpine::Handler,
+            Alpine::Statements,
+        ] {
+            for expr in [
+                "open",
+                "!open",
+                "$target",
+                "true",
+                "false",
+                "null",
+                "this",
+                "veryLongIdentifierNameThatExceedsTheDefaultPrintWidthWhenNestedDeeplyInMarkup",
+            ] {
+                with_allocator(|allocator| {
+                    let session = FormatSession::with_services(
+                        allocator,
+                        InputKind::Fragment,
+                        SessionServices::default(),
+                    );
+                    let fast = attribute_ir(&session, expr, &options, kind, 2).unwrap();
+                    let full = format_value(&session, expr, &options, kind).unwrap();
+                    let fast_printed = Document::new(fast, Vec::new())
+                        .print(expr.len(), options.as_print_options())
+                        .unwrap()
+                        .into_code();
+                    let full_printed = Document::new(full, Vec::new())
+                        .print(expr.len(), options.as_print_options())
+                        .unwrap()
+                        .into_code();
+                    assert_eq!(fast_printed, full_printed, "{expr} ({kind:?})");
+                });
+            }
+        }
+    }
 }

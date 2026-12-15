@@ -8,9 +8,9 @@ use crate::ast::grammar::{
 };
 use crate::ast::inline::Fragment;
 use crate::ast::{Alpine, AttributeKind, DirectiveHeader, Directives, ElementKind};
+use crate::engine::with_allocator;
 use crate::format::script::{self, CodeFragment};
 use crate::format::{embedded, normal_markup_context};
-use oxc_allocator::Allocator;
 use oxc_css_parser::ast::Statement;
 use oxc_formatter_css::{CssFormatOptions, CssRoot, CssVariant};
 use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
@@ -236,14 +236,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         source_type: SourceType,
         checks: &mut FragmentChecks,
     ) -> bool {
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, source, source_type).parse();
-        parsed.diagnostics.is_empty()
-            && self.validate_script_markers(
-                source,
-                script::markers(&parsed.program, source),
-                checks,
-            )
+        with_allocator(|allocator| {
+            let parsed = Parser::new(allocator, source, source_type).parse();
+            parsed.diagnostics.is_empty()
+                && self.validate_script_markers(
+                    source,
+                    script::markers(&parsed.program, source),
+                    checks,
+                )
+        })
     }
 
     /// The start of an unquoted attribute value whose Blade block the HTML parser splits.
@@ -281,78 +282,79 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         let Some(wrapped) = script::wrap_blocks(&code, |marker| self.block_role(marker)) else {
             return false;
         };
-        let allocator = Allocator::default();
-        let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
-        let Some((source, program, offset)) =
-            script::parse_alpine(&allocator, &wrapped.code, statements)
-        else {
-            return false;
-        };
-        let spans: Vec<_> = wrapped
-            .spans
-            .iter()
-            .map(|(start, end)| (start + offset, end + offset))
-            .collect();
-        let comments = source.matches(&format!("/*{MARKER}")).count();
-        if !spans.is_empty()
-            && !script::wrappers_are_blocks(
-                source,
-                SourceType::mjs(),
-                &spans,
-                (MARKER, comments),
-                false,
-            )
-        {
-            return false;
-        }
-        let block_comments: Vec<_> = wrapped
-            .blocks
-            .iter()
-            .map(|marker| script::comment(marker))
-            .collect();
-        let mut markers: Vec<_> = script::markers(&program, source)
-            .into_iter()
-            .filter(|(text, _)| !block_comments.iter().any(|comment| comment == text))
-            .collect();
-        markers.extend(
-            wrapped
-                .blocks
-                .iter()
-                .map(|marker| (marker.as_str(), Site::ScriptBlock)),
-        );
-        if markers
-            .iter()
-            .map(|(marker, _)| marker.matches(MARKER).count())
-            .sum::<usize>()
-            != super::MARKERS.count(&code)
-        {
-            return false;
-        }
-        let mut trial = checks.clone();
-        let mut blocks = Directives::default();
-        if !markers.iter().all(|(marker, site)| {
-            self.record_fragments_in(marker, *site, &mut trial, &mut blocks, || true)
-        }) || blocks.current().is_some()
-        {
-            return false;
-        }
-        for marker in code.split(MARKER).skip(1) {
-            let Some((index, _)) = fragment_index(marker) else {
+        with_allocator(|allocator| {
+            let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
+            let Some((source, program, offset)) =
+                script::parse_alpine(allocator, &wrapped.code, statements)
+            else {
                 return false;
             };
-            let end = marker
-                .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-                .unwrap_or(marker.len());
-            let role = self.block_role(&format!("{MARKER}{}", &marker[..end]));
-            if matches!(self.fragments[index], Fragment::Directive(_)) {
-                trial.arguments_on_one_line[index] = true;
+            let spans: Vec<_> = wrapped
+                .spans
+                .iter()
+                .map(|(start, end)| (start + offset, end + offset))
+                .collect();
+            let comments = source.matches(&format!("/*{MARKER}")).count();
+            if !spans.is_empty()
+                && !script::wrappers_are_blocks(
+                    source,
+                    SourceType::mjs(),
+                    &spans,
+                    (MARKER, comments),
+                    false,
+                )
+            {
+                return false;
             }
-            trial
-                .alpine
-                .push((index, role.map_or(CodeFragment::Value, CodeFragment::Block)));
-        }
-        *checks = trial;
-        true
+            let block_comments: Vec<_> = wrapped
+                .blocks
+                .iter()
+                .map(|marker| script::comment(marker))
+                .collect();
+            let mut markers: Vec<_> = script::markers(&program, source)
+                .into_iter()
+                .filter(|(text, _)| !block_comments.iter().any(|comment| comment == text))
+                .collect();
+            markers.extend(
+                wrapped
+                    .blocks
+                    .iter()
+                    .map(|marker| (marker.as_str(), Site::ScriptBlock)),
+            );
+            if markers
+                .iter()
+                .map(|(marker, _)| marker.matches(MARKER).count())
+                .sum::<usize>()
+                != super::MARKERS.count(&code)
+            {
+                return false;
+            }
+            let mut trial = checks.clone();
+            let mut blocks = Directives::default();
+            if !markers.iter().all(|(marker, site)| {
+                self.record_fragments_in(marker, *site, &mut trial, &mut blocks, || true)
+            }) || blocks.current().is_some()
+            {
+                return false;
+            }
+            for marker in code.split(MARKER).skip(1) {
+                let Some((index, _)) = fragment_index(marker) else {
+                    return false;
+                };
+                let end = marker
+                    .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+                    .unwrap_or(marker.len());
+                let role = self.block_role(&format!("{MARKER}{}", &marker[..end]));
+                if matches!(self.fragments[index], Fragment::Directive(_)) {
+                    trial.arguments_on_one_line[index] = true;
+                }
+                trial
+                    .alpine
+                    .push((index, role.map_or(CodeFragment::Value, CodeFragment::Block)));
+            }
+            *checks = trial;
+            true
+        })
     }
 
     fn block_role(&self, marker: &str) -> Option<BlockRole> {
@@ -453,36 +455,38 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             wrapped_source = out;
             &wrapped_source
         };
-        let allocator = Allocator::default();
-        let options = JsonFormatOptions {
-            variant,
-            ..JsonFormatOptions::default()
-        };
-        let Ok(parsed) = oxc_formatter_json::parse_for_format(&allocator, parse_source, options)
-        else {
-            return false;
-        };
-        let Some(expression) = parsed.expression else {
-            return false;
-        };
-        let mut markers = Vec::new();
-        for (value, in_object_key) in script::json_expression_markers(expression) {
-            let is_wrapped = value
-                .strip_prefix(MARKER)
-                .and_then(fragment_index)
-                .is_some_and(|(index, rest)| {
-                    wrapped_indices.contains(&index) && rest.len() == self.padding[index]
-                });
-            if is_wrapped {
-                if in_object_key {
-                    return false;
+        with_allocator(|allocator| {
+            let options = JsonFormatOptions {
+                variant,
+                ..JsonFormatOptions::default()
+            };
+            let Ok(parsed) =
+                oxc_formatter_json::parse_for_format(allocator, parse_source, options)
+            else {
+                return false;
+            };
+            let Some(expression) = parsed.expression else {
+                return false;
+            };
+            let mut markers = Vec::new();
+            for (value, in_object_key) in script::json_expression_markers(expression) {
+                let is_wrapped = value
+                    .strip_prefix(MARKER)
+                    .and_then(fragment_index)
+                    .is_some_and(|(index, rest)| {
+                        wrapped_indices.contains(&index) && rest.len() == self.padding[index]
+                    });
+                if is_wrapped {
+                    if in_object_key {
+                        return false;
+                    }
+                    markers.push((value, Site::JsonValue));
+                } else {
+                    markers.push((value, Site::JsonString));
                 }
-                markers.push((value, Site::JsonValue));
-            } else {
-                markers.push((value, Site::JsonString));
             }
-        }
-        self.validate_script_markers(parse_source, markers, checks)
+            self.validate_script_markers(parse_source, markers, checks)
+        })
     }
 
     fn validate_script_markers(
@@ -507,50 +511,51 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
         variant: CssVariant,
         checks: &mut FragmentChecks,
     ) -> bool {
-        let allocator = Allocator::default();
-        let options = CssFormatOptions {
-            variant,
-            ..CssFormatOptions::default()
-        };
-        let Ok(parsed) =
-            oxc_formatter_css::parse_for_format(&allocator, source, options, CssRoot::Fragment)
-        else {
-            return false;
-        };
-        let mut count = 0;
-        let mut pending = vec![parsed.stylesheet.statements.as_slice()];
-        while let Some(statements) = pending.pop() {
-            for statement in statements {
-                match statement {
-                    Statement::AtRule(rule) => {
-                        let prelude_end = rule
-                            .block
-                            .as_ref()
-                            .map_or(rule.span.end, |block| block.span.start);
-                        let prelude = &source[rule.name.span.end as usize..prelude_end as usize];
-                        count += prelude.matches(MARKER).count();
-                        if !self.record_fragments(prelude, Site::StyleValue, checks, || true) {
-                            return false;
+        with_allocator(|allocator| {
+            let options = CssFormatOptions {
+                variant,
+                ..CssFormatOptions::default()
+            };
+            let Ok(parsed) =
+                oxc_formatter_css::parse_for_format(allocator, source, options, CssRoot::Fragment)
+            else {
+                return false;
+            };
+            let mut count = 0;
+            let mut pending = vec![parsed.stylesheet.statements.as_slice()];
+            while let Some(statements) = pending.pop() {
+                for statement in statements {
+                    match statement {
+                        Statement::AtRule(rule) => {
+                            let prelude_end = rule
+                                .block
+                                .as_ref()
+                                .map_or(rule.span.end, |block| block.span.start);
+                            let prelude = &source[rule.name.span.end as usize..prelude_end as usize];
+                            count += prelude.matches(MARKER).count();
+                            if !self.record_fragments(prelude, Site::StyleValue, checks, || true) {
+                                return false;
+                            }
+                            if let Some(block) = &rule.block {
+                                pending.push(&block.statements);
+                            }
                         }
-                        if let Some(block) = &rule.block {
-                            pending.push(&block.statements);
+                        Statement::QualifiedRule(rule) => pending.push(&rule.block.statements),
+                        Statement::KeyframeBlock(rule) => pending.push(&rule.block.statements),
+                        Statement::Declaration(declaration) => {
+                            let value = &source[declaration.colon_span.end as usize
+                                ..declaration.span.end as usize];
+                            count += value.matches(MARKER).count();
+                            if !self.record_fragments(value, Site::StyleValue, checks, || true) {
+                                return false;
+                            }
                         }
+                        _ => {}
                     }
-                    Statement::QualifiedRule(rule) => pending.push(&rule.block.statements),
-                    Statement::KeyframeBlock(rule) => pending.push(&rule.block.statements),
-                    Statement::Declaration(declaration) => {
-                        let value = &source
-                            [declaration.colon_span.end as usize..declaration.span.end as usize];
-                        count += value.matches(MARKER).count();
-                        if !self.record_fragments(value, Site::StyleValue, checks, || true) {
-                            return false;
-                        }
-                    }
-                    _ => {}
                 }
             }
-        }
-        count == super::MARKERS.count(source)
+            count == super::MARKERS.count(source)
+        })
     }
 
     fn record_fragments(

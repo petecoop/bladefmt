@@ -2,7 +2,7 @@
 
 use super::{
     DirectiveBlock, DirectiveHeader, DirectiveTransition, Directives, Echo, RelatedDirective,
-    comments::{is_html_ignored_directive, mentions_ignore_marker, standalone_comment},
+    comments::{is_trimmed_html_ignored_directive, mentions_ignore_marker, standalone_comment},
     custom::CustomEnds,
     grammar::{
         ArgumentPolicy, Directive, block_opener, directive_head, is_alternate,
@@ -123,7 +123,6 @@ impl<'a> ParsedTemplate<'a> {
 
 struct TemplateParser<'a> {
     source: &'a str,
-    source_lines: SourceLines<'a>,
     tree: Directives<'a, BodyPart<'a>>,
     boundaries: Vec<SyntaxBoundary<'a>>,
     inline: InlineParser<'a>,
@@ -136,7 +135,6 @@ impl<'a> TemplateParser<'a> {
     fn new(source: &'a str, policy: SectionPolicy) -> Self {
         Self {
             source,
-            source_lines: SourceLines::new(source),
             tree: Directives::default(),
             boundaries: Vec::new(),
             inline: InlineParser::default(),
@@ -147,13 +145,14 @@ impl<'a> TemplateParser<'a> {
     }
 
     fn parse(&mut self) -> Result<(), ParseError> {
-        let mut pending = vec![self.source];
+        let mut pending = vec![(self.source, 1usize)];
         let mut tag = OpenTag::default();
-        while let Some(mut unprocessed) = pending.pop() {
+        while let Some((mut unprocessed, mut line_number)) = pending.pop() {
             while !unprocessed.is_empty() {
                 let (line, next_line) = split_line(unprocessed);
-                let location = self.source_lines.line(line);
-                let content = line.trim();
+                let location = Some(line_number);
+                let content = trim_fast(line);
+                let has_at = memchr::memchr(b'@', line.as_bytes()).is_some();
                 let issue = |message: String| ParseError {
                     message,
                     line: location,
@@ -162,6 +161,7 @@ impl<'a> TemplateParser<'a> {
                     .tree
                     .current()
                     .is_some_and(|chain| chain.name == "case")
+                    && has_at
                     && starts_case_boundary(content)
                 {
                     let related = self
@@ -179,6 +179,7 @@ impl<'a> TemplateParser<'a> {
                     });
                 }
                 if tag.inside
+                    && has_at
                     && let Some((prefix, after)) = split_closed_tag_shorthand(
                         line,
                         tag,
@@ -186,22 +187,26 @@ impl<'a> TemplateParser<'a> {
                         &self.custom_ends,
                     )
                 {
-                    pending.push(next_line);
-                    pending.push(after);
-                    pending.push(prefix);
+                    pending.push((next_line, line_number + 1));
+                    pending.push((after, line_number));
+                    pending.push((prefix, line_number));
                     break;
                 }
                 if !tag.inside
+                    && has_at
                     && let Some(parts) =
                         shorthand_parts(content, self.tree.current(), &self.custom_ends)
                 {
-                    pending.push(next_line);
-                    pending.extend(parts.into_iter().rev());
+                    pending.push((next_line, line_number + 1));
+                    pending.extend(parts.into_iter().rev().map(|part| (part, line_number)));
                     break;
                 }
-                let html_ignore = is_html_ignored_directive(content);
-                let has_custom_block = !tag.inside && self.custom_ends.closing(content).is_some();
-                if !has_blade_syntax_with_tag(line, tag) && !html_ignore && !has_custom_block {
+                let html_ignore = is_trimmed_html_ignored_directive(content);
+                let has_custom_block =
+                    !tag.inside && has_at && self.custom_ends.closing(content).is_some();
+                let has_blade = has_echo_or_php_opener(line.as_bytes())
+                    || (has_at && has_at_directive_with_tag(line, tag));
+                if !has_blade && !html_ignore && !has_custom_block {
                     tag.consume(line);
                     self.tree.content(BodyPart::Chunk {
                         source: &unprocessed[..unprocessed.len() - next_line.len()],
@@ -209,10 +214,12 @@ impl<'a> TemplateParser<'a> {
                         kind: ChunkKind::Opaque,
                     });
                     unprocessed = next_line;
+                    line_number += 1;
                     continue;
                 }
 
-                if (tag.raw_text == Some("style") || self.custom_ends.closing(content).is_none())
+                if has_at
+                    && (tag.raw_text == Some("style") || self.custom_ends.closing(content).is_none())
                     && let Some(rules) = style_rules(line)
                 {
                     tag.consume(line);
@@ -222,30 +229,39 @@ impl<'a> TemplateParser<'a> {
                         kind: ChunkKind::Style(rules),
                     });
                     unprocessed = next_line;
+                    line_number += 1;
                     continue;
                 }
 
                 if !tag.inside
                     && let Some(block) = standalone_verbatim(unprocessed)
                 {
-                    self.verbatim(&block, &mut tag, location)?;
+                    let consumed = &unprocessed[..unprocessed.len() - block.remaining.len()];
+                    self.verbatim(&block, &mut tag, line_number)?;
                     unprocessed = block.remaining;
+                    line_number += count_line_breaks(consumed);
                     continue;
                 }
                 let text = if !tag.inside
                     && let Some((tags, remainder)) = adjacent_php(unprocessed)
                 {
+                    line_number +=
+                        count_line_breaks(&unprocessed[..unprocessed.len() - remainder.len()]);
                     unprocessed = remainder;
                     BoundaryText::AdjacentPhp(tags)
                 } else if !tag.inside
                     && let Some((text, remainder)) = standalone_php(unprocessed)
                 {
+                    line_number +=
+                        count_line_breaks(&unprocessed[..unprocessed.len() - remainder.len()]);
                     unprocessed = remainder;
                     text
                 } else if !tag.inside
                     && tag.raw_text != Some("title")
                     && let Some((echo, remainder)) = standalone_echo(unprocessed)
                 {
+                    line_number +=
+                        count_line_breaks(&unprocessed[..unprocessed.len() - remainder.len()]);
                     unprocessed = remainder;
                     BoundaryText::Echo(echo)
                 } else if !tag.inside
@@ -255,11 +271,14 @@ impl<'a> TemplateParser<'a> {
                         || opaque_inline_directive(content))
                 {
                     unprocessed = next_line;
+                    line_number += 1;
                     BoundaryText::Line(content)
                 } else if !tag.inside
                     && (content.starts_with("{{--") || html_ignore)
                     && let Some((text, remaining)) = standalone_comment(unprocessed)
                 {
+                    line_number +=
+                        count_line_breaks(&unprocessed[..unprocessed.len() - remaining.len()]);
                     unprocessed = remaining;
                     text
                 } else if html_ignore
@@ -281,6 +300,8 @@ impl<'a> TemplateParser<'a> {
                 {
                     let (content, remainder) =
                         multiline_directive(unprocessed).unwrap_or((content, next_line));
+                    line_number +=
+                        count_line_breaks(&unprocessed[..unprocessed.len() - remainder.len()]);
                     unprocessed = remainder;
 
                     self.directive(content, unprocessed, &pending, location)?;
@@ -296,14 +317,16 @@ impl<'a> TemplateParser<'a> {
                             ));
                             ParseError {
                                 message: message.into(),
-                                line: self.source_lines.line(fragment),
+                                line: SourceLines::new(self.source).line(fragment),
                             }
                         })?;
+                    let consumed = &unprocessed[..unprocessed.len() - remaining.len()];
                     self.tree.content(BodyPart::Chunk {
-                        source: &unprocessed[..unprocessed.len() - remaining.len()],
+                        source: consumed,
                         line: location,
                         kind: ChunkKind::Inline(chunk),
                     });
+                    line_number += count_line_breaks(consumed);
                     unprocessed = remaining;
                     continue;
                 };
@@ -330,8 +353,9 @@ impl<'a> TemplateParser<'a> {
         &mut self,
         block: &VerbatimBlock<'a>,
         tag: &mut OpenTag,
-        location: Option<usize>,
+        opening_line: usize,
     ) -> Result<(), ParseError> {
+        let location = Some(opening_line);
         let issue = |message| ParseError {
             message,
             line: location,
@@ -352,15 +376,17 @@ impl<'a> TemplateParser<'a> {
             followed_by_case: false,
         });
         let mut body = block.body;
+        let mut body_line = opening_line + 1;
         while !body.is_empty() {
             let (line, rest) = split_line(body);
             tag.consume(line);
             self.tree.content(BodyPart::Chunk {
                 source: &body[..body.len() - rest.len()],
-                line: self.source_lines.line(line.trim()),
+                line: Some(body_line),
                 kind: ChunkKind::Opaque,
             });
             body = rest;
+            body_line += 1;
         }
         let related = self
             .tree
@@ -370,7 +396,7 @@ impl<'a> TemplateParser<'a> {
             })
             .ok_or_else(|| issue("unmatched @endverbatim".into()))?;
         self.boundaries.push(SyntaxBoundary {
-            line: self.source_lines.line(block.closing),
+            line: Some(body_line),
             kind: BoundaryKind::Close(related),
             text: BoundaryText::Line(block.closing),
             followed_by_case: false,
@@ -383,7 +409,7 @@ impl<'a> TemplateParser<'a> {
         &mut self,
         content: &'a str,
         unprocessed: &'a str,
-        pending: &[&'a str],
+        pending: &[(&'a str, usize)],
         location: Option<usize>,
     ) -> Result<(), ParseError> {
         let issue = |message| ParseError {
@@ -529,7 +555,7 @@ impl<'a> TemplateParser<'a> {
                     .collect::<Vec<_>>()
                     .join(" or ")
             );
-            let lines = &self.source_lines;
+            let lines = SourceLines::new(self.source);
             if let Some(after) = lines.offset(opening).map(|start| start + opening.len())
                 && let Some(hidden) = hidden_closer(self.source, after, &chain.ends)
             {
@@ -638,11 +664,12 @@ pub(crate) fn has_blade_syntax_in_code(source: &str) -> bool {
     )
 }
 
-pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool {
+pub(super) fn has_blade_syntax_with_tag(source: &str, tag: OpenTag) -> bool {
+    has_echo_or_php_opener(source.as_bytes()) || has_at_directive_with_tag(source, tag)
+}
+
+fn has_at_directive_with_tag(source: &str, mut tag: OpenTag) -> bool {
     let bytes = source.as_bytes();
-    if has_echo_or_php_opener(bytes) {
-        return true;
-    }
     let mut consumed = 0;
     let mut offset = 0;
     while let Some(pos) = memchr::memchr(b'@', &bytes[offset..]) {
@@ -659,13 +686,24 @@ pub(super) fn has_blade_syntax_with_tag(source: &str, mut tag: OpenTag) -> bool 
     false
 }
 
+fn trim_fast(s: &str) -> &str {
+    let trimmed = s.trim_ascii();
+    if trimmed.as_bytes().first().is_some_and(|b| !b.is_ascii())
+        || trimmed.as_bytes().last().is_some_and(|b| !b.is_ascii())
+    {
+        trimmed.trim()
+    } else {
+        trimmed
+    }
+}
+
 fn has_echo_or_php_opener(bytes: &[u8]) -> bool {
-    memchr::memchr2_iter(b'{', b'<', bytes).any(|index| {
-        let next = &bytes[index + 1..];
-        match bytes[index] {
-            b'{' => next.starts_with(b"{") || next.starts_with(b"!!"),
-            _ => next.starts_with(b"?"),
+    memchr::memchr2_iter(b'{', b'?', bytes).any(|index| match bytes[index] {
+        b'{' => {
+            let next = &bytes[index + 1..];
+            next.starts_with(b"{") || next.starts_with(b"!!")
         }
+        _ => index > 0 && bytes[index - 1] == b'<',
     })
 }
 
@@ -768,12 +806,24 @@ pub(crate) fn split_line(source: &str) -> (&str, &str) {
     (&source[..end], &source[end + separator..])
 }
 
-fn following<'a>(remainder: &'a str, pending: &[&'a str]) -> &'a str {
+fn count_line_breaks(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    for index in memchr::memchr2_iter(b'\n', b'\r', bytes) {
+        let ends_crlf = bytes[index] == b'\n' && index > 0 && bytes[index - 1] == b'\r';
+        if !ends_crlf {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn following<'a>(remainder: &'a str, pending: &[(&'a str, usize)]) -> &'a str {
     if remainder.is_empty() {
         pending
             .iter()
             .rev()
-            .copied()
+            .map(|&(part, _)| part)
             .find(|part| !part.is_empty())
             .unwrap_or("")
     } else {
@@ -1245,7 +1295,7 @@ impl OpenTag {
                 text = &text[offset + 1..];
                 continue;
             }
-            let Some(index) = text.find(['\'', '"', '>']) else {
+            let Some(index) = memchr::memchr3(b'\'', b'"', b'>', text.as_bytes()) else {
                 return;
             };
             match text.as_bytes()[index] {
@@ -1378,7 +1428,7 @@ fn opaque_inline_directive(source: &str) -> bool {
 fn style_rules(line: &str) -> Option<Vec<(usize, &str)>> {
     let mut rules = Vec::new();
     let mut copied = 0;
-    for (offset, _) in line.match_indices('@') {
+    for offset in memchr::memchr_iter(b'@', line.as_bytes()) {
         let rule = &line[offset + 1..];
         if !rule
             .as_bytes()
@@ -1408,26 +1458,28 @@ fn css_at_rule_name_len(rule: &str) -> Option<usize> {
     }
     // Bare rules and interpolated or multiline preludes can lack a parseable
     // header until their Blade fragments have been projected.
-    let known = matches!(
-        name.to_ascii_lowercase().as_str(),
-        "font-face"
-            | "page"
-            | "starting-style"
-            | "view-transition"
-            | "layer"
-            | "media"
-            | "supports"
-            | "container"
-            | "scope"
-            | "keyframes"
-            | "-webkit-keyframes"
-    );
+    const KNOWN_AT_RULES: [&str; 11] = [
+        "font-face",
+        "page",
+        "starting-style",
+        "view-transition",
+        "layer",
+        "media",
+        "supports",
+        "container",
+        "scope",
+        "keyframes",
+        "-webkit-keyframes",
+    ];
+    let known = KNOWN_AT_RULES
+        .iter()
+        .any(|rule| name.eq_ignore_ascii_case(rule));
     (known || has_css_prelude(rule)).then_some(name_len)
 }
 
 fn has_css_prelude(rule: &str) -> bool {
     use oxc_css_parser::{
-        Allocator, Parser, Syntax,
+        Parser, Syntax,
         ast::{AtRule, AtRulePrelude},
     };
 
@@ -1440,11 +1492,12 @@ fn has_css_prelude(rule: &str) -> bool {
         "{}"
     };
     let header = format!("@{}{terminator}", &rule[..end]);
-    let allocator = Allocator::default();
-    let mut parser = Parser::new(&allocator, &header, Syntax::Css);
-    parser
-        .parse::<AtRule>()
-        .is_ok_and(|rule| !matches!(rule.prelude, None | Some(AtRulePrelude::Unknown(_))))
+    crate::engine::with_allocator(|allocator| {
+        let mut parser = Parser::new(allocator, &header, Syntax::Css);
+        parser
+            .parse::<AtRule>()
+            .is_ok_and(|rule| !matches!(rule.prelude, None | Some(AtRulePrelude::Unknown(_))))
+    })
 }
 
 pub(super) fn starts_css_at_rule(source: &str) -> bool {

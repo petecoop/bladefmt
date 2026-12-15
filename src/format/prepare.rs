@@ -7,7 +7,7 @@ use super::{
     normal_markup_context, record_parent, related_opening,
 };
 use crate::ast::{AttributeKind, ElementKind, template::BoundaryKind};
-use crate::engine::Engine;
+use crate::engine::{Engine, with_allocator};
 use oxc_allocator::Allocator;
 use oxc_formatter_htmlish::{
     HtmlishFormatOptions, HtmlishVariant, ParsedHtmlish, parse_for_format,
@@ -53,144 +53,154 @@ fn unsupported(line: Option<usize>) -> SkipReason {
 }
 
 impl<'parsed, 'a> LoweredTemplate<'parsed, 'a> {
-    pub(super) fn validate(
+    pub(super) fn validate_and_prepare(
         mut self,
         markup: MaskedMarkup,
         engine: &Engine,
-    ) -> Result<ValidatedTemplate<'parsed, 'a>, SkipReason> {
-        let allocator = Allocator::default();
-        let masked = markup.text.as_str();
-        let location = |offset| markup.location(offset);
-        let parsed = parse_for_format(
-            &allocator,
-            masked,
-            &HtmlishFormatOptions {
-                variant: HtmlishVariant::Xhtml,
-                ..HtmlishFormatOptions::default()
-            },
-        )
-        .map_err(|error| {
-            let label = error
-                .labels
-                .first()
-                .map(|label| (label.offset() as usize, label.len() as usize));
-            let snippet = label
-                .and_then(|(offset, len)| masked.get(offset..offset + len))
-                .filter(|text| !text.contains(MARKER))
-                .map(|text| {
-                    if text.contains(inline::MARKER) {
-                        Cow::Owned(self.inline.restore_raw(text))
-                    } else {
-                        Cow::Borrowed(text)
-                    }
-                })
-                .filter(|text| {
-                    text.len() <= 80
-                        && !text.contains(['\r', '\n'])
-                        && !text.contains(inline::MARKER)
-                });
-            let mut message = html_error_message(&error.to_string(), snippet.as_deref());
-            if let Some((offset, _)) = label
-                && error.to_string().contains("unexpected end tag")
-                && let Some(hint) = self.unclosed_element_hint(masked, offset, location)
-            {
-                write!(message, ": {hint}").unwrap();
-            }
-            SkipReason::new(message, label.and_then(|(offset, _)| location(offset)))
-        })?;
-
-        let mut contexts = Contexts::default();
-        for node in &parsed.root.nodes {
-            match &node.kind {
-                NodeKind::Element(element) => {
-                    contexts.inspect_element(element, parsed.source, location)?
-                }
-                NodeKind::Text(_) => {
-                    self.inspect_embedded(&parsed, node, &mut contexts, location)?
-                }
-                NodeKind::Comment(_) => {
-                    self.inspect_boundary(&parsed, node, &mut contexts, location)?
-                }
-                _ => {}
-            }
-        }
-        let Contexts {
-            parents,
-            style_rules,
-            embedded_bodies,
-            replacements,
-            boundary_deltas,
-            has_self_closing_html,
-            has_alpine,
-            has_component_bindings,
-            script_sources,
-        } = contexts;
-        let validated = match self
-            .inline
-            .validate(parsed.root, parsed.source, &embedded_bodies)
-        {
-            Ok(validated)
-                if parents.len() == self.boundaries.len() && style_rules == self.style_rules =>
-            {
-                validated
-            }
-            Ok(_) => {
-                let line = self
-                    .boundaries
-                    .get(parents.len())
-                    .and_then(|boundary| boundary.line);
-                return Err(unsupported(line));
-            }
-            Err((offset, message)) => {
-                if let Some(offset) = self
-                    .inline
-                    .unquoted_block_directive(parsed.root, parsed.source)
+    ) -> Result<TemplateProjection<'parsed, 'a>, SkipReason> {
+        with_allocator(|allocator| {
+            let masked = markup.text.as_str();
+            let location = |offset| markup.location(offset);
+            let parsed = parse_for_format(
+                allocator,
+                masked,
+                &HtmlishFormatOptions {
+                    variant: HtmlishVariant::Xhtml,
+                    ..HtmlishFormatOptions::default()
+                },
+            )
+            .map_err(|error| {
+                let label = error
+                    .labels
+                    .first()
+                    .map(|label| (label.offset() as usize, label.len() as usize));
+                let snippet = label
+                    .and_then(|(offset, len)| masked.get(offset..offset + len))
+                    .filter(|text| !text.contains(MARKER))
+                    .map(|text| {
+                        if text.contains(inline::MARKER) {
+                            Cow::Owned(self.inline.restore_raw(text))
+                        } else {
+                            Cow::Borrowed(text)
+                        }
+                    })
+                    .filter(|text| {
+                        text.len() <= 80
+                            && !text.contains(['\r', '\n'])
+                            && !text.contains(inline::MARKER)
+                    });
+                let mut message = html_error_message(&error.to_string(), snippet.as_deref());
+                if let Some((offset, _)) = label
+                    && error.to_string().contains("unexpected end tag")
+                    && let Some(hint) = self.unclosed_element_hint(masked, offset, location)
                 {
-                    return Err(SkipReason::new(
-                        "Blade block directive in an unquoted attribute value; quote the value",
-                        location(offset),
-                    ));
+                    write!(message, ": {hint}").unwrap();
                 }
-                return Err(SkipReason::new(message, offset.and_then(location)));
-            }
-        };
+                SkipReason::new(message, label.and_then(|(offset, _)| location(offset)))
+            })?;
 
-        self.inline.use_validated(validated);
-        if !replacements.is_empty() {
-            let mut html = String::with_capacity(self.html.len());
-            let mut remaining = self.html.as_str();
-            for (markup, script) in replacements {
-                let Some((before, after)) = remaining.split_once(&markup) else {
-                    return Err(unsupported(None));
-                };
-                html.push_str(before);
-                html.push_str(&script);
-                remaining = after;
+            let mut contexts = Contexts::default();
+            for node in &parsed.root.nodes {
+                match &node.kind {
+                    NodeKind::Element(element) => {
+                        contexts.inspect_element(element, parsed.source, location)?
+                    }
+                    NodeKind::Text(_) => {
+                        self.inspect_embedded(&parsed, node, &mut contexts, location)?
+                    }
+                    NodeKind::Comment(_) => {
+                        self.inspect_boundary(&parsed, node, &mut contexts, location)?
+                    }
+                    _ => {}
+                }
             }
-            html.push_str(remaining);
-            self.html = html;
-        }
-        if let Some(html) = self.inline.measure_at_depth(
-            &self.html,
-            parsed.source,
-            parsed.root,
-            &boundary_deltas,
-            &engine.php,
-        ) {
-            self.html = html;
-        }
-        Ok(ValidatedTemplate {
-            html: self.html,
-            boundaries: self.boundaries,
-            inline: self.inline,
-            script_sources,
-            variant: if has_self_closing_html {
-                HtmlishVariant::Xhtml
-            } else {
-                HtmlishVariant::Html
-            },
-            has_alpine,
-            has_component_bindings,
+            let Contexts {
+                parents,
+                style_rules,
+                embedded_bodies,
+                replacements,
+                boundary_deltas,
+                has_self_closing_html,
+                has_alpine,
+                has_component_bindings,
+                script_sources,
+            } = contexts;
+            let validated = match self
+                .inline
+                .validate(parsed.root, parsed.source, &embedded_bodies)
+            {
+                Ok(validated)
+                    if parents.len() == self.boundaries.len()
+                        && style_rules == self.style_rules =>
+                {
+                    validated
+                }
+                Ok(_) => {
+                    let line = self
+                        .boundaries
+                        .get(parents.len())
+                        .and_then(|boundary| boundary.line);
+                    return Err(unsupported(line));
+                }
+                Err((offset, message)) => {
+                    if let Some(offset) = self
+                        .inline
+                        .unquoted_block_directive(parsed.root, parsed.source)
+                    {
+                        return Err(SkipReason::new(
+                            "Blade block directive in an unquoted attribute value; quote the value",
+                            location(offset),
+                        ));
+                    }
+                    return Err(SkipReason::new(message, offset.and_then(location)));
+                }
+            };
+
+            self.inline.use_validated(validated);
+            let mut html_changed = !replacements.is_empty();
+            if !replacements.is_empty() {
+                let mut html = String::with_capacity(self.html.len());
+                let mut remaining = self.html.as_str();
+                for (markup, script) in replacements {
+                    let Some((before, after)) = remaining.split_once(&markup) else {
+                        return Err(unsupported(None));
+                    };
+                    html.push_str(before);
+                    html.push_str(&script);
+                    remaining = after;
+                }
+                html.push_str(remaining);
+                self.html = html;
+            }
+            if let Some(html) = self.inline.measure_at_depth(
+                &self.html,
+                parsed.source,
+                parsed.root,
+                &boundary_deltas,
+                &engine.php,
+            ) {
+                self.html = html;
+                html_changed = true;
+            }
+            let reusable_root = (!html_changed
+                && self.boundaries.is_empty()
+                && self.style_rules == 0
+                && parsed.source.len() == masked.len())
+            .then_some(parsed.root);
+            let validated = ValidatedTemplate {
+                html: self.html,
+                boundaries: self.boundaries,
+                inline: self.inline,
+                script_sources,
+                variant: if has_self_closing_html {
+                    HtmlishVariant::Xhtml
+                } else {
+                    HtmlishVariant::Html
+                },
+                has_alpine,
+                has_component_bindings,
+            };
+            validated.prepare_layout(allocator, reusable_root, engine)
         })
     }
 }
@@ -621,7 +631,7 @@ fn crossing_element_note(
 struct LayoutMarkup<'h> {
     allocator: &'h Allocator,
     html: &'h str,
-    parsed: std::cell::OnceCell<Option<Root<'h>>>,
+    parsed: std::cell::OnceCell<Option<&'h Root<'h>>>,
 }
 
 impl<'h> LayoutMarkup<'h> {
@@ -633,13 +643,26 @@ impl<'h> LayoutMarkup<'h> {
         }
     }
 
-    fn with_root<T>(&self, apply: impl FnOnce(&'h str, &Root<'h>) -> Option<T>) -> Option<T> {
-        let root = self
+    fn with_parsed(allocator: &'h Allocator, html: &'h str, root: Option<&'h Root<'h>>) -> Self {
+        let parsed = std::cell::OnceCell::new();
+        if let Some(root) = root {
+            let _ = parsed.set(Some(root));
+        }
+        Self {
+            allocator,
+            html,
+            parsed,
+        }
+    }
+
+    fn with_root<T>(&self, apply: impl FnOnce(&'h str, &'h Root<'h>) -> Option<T>) -> Option<T> {
+        let root = *self
             .parsed
             .get_or_init(|| {
                 Parser::new(self.allocator, self.html, Dialect::Xhtml)
                     .parse()
                     .ok()
+                    .map(|root| &*self.allocator.alloc(root))
             })
             .as_ref()?;
         apply(self.html, root)
@@ -647,14 +670,15 @@ impl<'h> LayoutMarkup<'h> {
 }
 
 impl<'parsed, 'a> ValidatedTemplate<'parsed, 'a> {
-    pub(super) fn prepare_layout(
+    fn prepare_layout<'h>(
         mut self,
+        allocator: &'h Allocator,
+        reusable_root: Option<&'h Root<'h>>,
         engine: &Engine,
     ) -> Result<TemplateProjection<'parsed, 'a>, SkipReason> {
         // Each step reuses the parsed markup until one of them rewrites it.
         let mut html = self.html;
-        let allocator = &Allocator::default();
-        let mut markup = LayoutMarkup::new(allocator, &html);
+        let mut markup = LayoutMarkup::with_parsed(allocator, &html, reusable_root);
         if !self.inline.is_empty() || self.has_component_bindings {
             let protected = markup
                 .with_root(|html, root| self.inline.protect_literals(html, root))
@@ -673,13 +697,25 @@ impl<'parsed, 'a> ValidatedTemplate<'parsed, 'a> {
                 self.has_alpine = true;
                 self.has_component_bindings = true;
             }
-            if self.has_component_bindings
-                && let Some(bound) = markup.with_root(|html, root| {
-                    format_parsed_bindings(html, root, engine, BindingPass::BeforeLayout)
-                })
-            {
-                html = bound;
-                markup = LayoutMarkup::new(allocator, &html);
+            if self.has_component_bindings {
+                let result = markup.with_root(|html, root| {
+                    Some(format_parsed_bindings(
+                        html,
+                        root,
+                        engine,
+                        BindingPass::BeforeLayout,
+                    ))
+                });
+                match result {
+                    Some(bindings) => {
+                        self.has_component_bindings = bindings.needs_after_layout;
+                        if let Some(bound) = bindings.html {
+                            html = bound;
+                            markup = LayoutMarkup::new(allocator, &html);
+                        }
+                    }
+                    None => {}
+                }
             }
         } else if !self.inline.check_protected_markers(&html) {
             return Err(unsupported(None));

@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::{Arc, LazyLock};
 
 use mago_formatter::{
@@ -62,6 +64,50 @@ static DEFAULT_ENGINE: LazyLock<Engine> = LazyLock::new(|| {
     )
 });
 
+const ALLOCATOR_POOL_CAPACITY: usize = 1;
+
+thread_local! {
+    static ALLOCATOR_POOL: RefCell<Vec<Allocator>> = const { RefCell::new(Vec::new()) };
+}
+
+fn clean_absolute_path(path: &Path) -> io::Result<Cow<'_, Path>> {
+    if path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        Ok(Cow::Borrowed(path))
+    } else {
+        Ok(Cow::Owned(std::path::absolute(path)?))
+    }
+}
+
+pub(crate) fn with_allocator<T>(run: impl FnOnce(&Allocator) -> T) -> T {
+    struct PooledAllocator(Option<Allocator>);
+
+    impl Drop for PooledAllocator {
+        fn drop(&mut self) {
+            if let Some(mut allocator) = self.0.take() {
+                allocator.reset();
+                let _ = ALLOCATOR_POOL.try_with(|pool| {
+                    let mut pool = pool.borrow_mut();
+                    if pool.len() < ALLOCATOR_POOL_CAPACITY {
+                        pool.push(allocator);
+                    }
+                });
+            }
+        }
+    }
+
+    let allocator = ALLOCATOR_POOL
+        .try_with(|pool| pool.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let guard = PooledAllocator(Some(allocator));
+    run(guard.0.as_ref().unwrap())
+}
+
 impl Engine {
     pub(super) fn with_defaults() -> Self {
         DEFAULT_ENGINE.clone()
@@ -76,12 +122,27 @@ impl Engine {
         explicit: Option<&Path>,
         cache: &ConfigCache,
     ) -> io::Result<Self> {
-        let path = std::path::absolute(path)?;
-        let path = path.as_path();
+        let path = clean_absolute_path(path)?;
+        let path = path.as_ref();
         let dir_configs = cache.directory_configs(path)?;
-        let explicit = explicit.map(std::path::absolute).transpose()?;
+        let explicit = explicit.map(clean_absolute_path).transpose()?;
         let config_path = explicit.as_deref().or(dir_configs.oxfmt.as_deref());
-        let layout = LayoutSettings::for_path_cached(path, cache)?.unwrap_or_default();
+        let text_template = crate::format::text_template_for_path(path);
+        if config_path.is_none()
+            && dir_configs.mago.is_none()
+            && dir_configs.editorconfig.is_none()
+            && Arc::ptr_eq(&dir_configs.tailwind, &DEFAULT_TAILWIND_SORTER)
+        {
+            let mut engine = DEFAULT_ENGINE.clone();
+            engine.text_template = text_template;
+            return Ok(engine);
+        }
+        let layout = LayoutSettings::for_path_with_first(
+            path,
+            dir_configs.editorconfig.as_deref(),
+            cache,
+        )?
+        .unwrap_or_default();
         let mago = match dir_configs.mago.as_deref() {
             Some(mago_path) => Some(cache.mago_config(mago_path, |source| {
                 toml::from_str(source)
@@ -102,7 +163,7 @@ impl Engine {
             mago.as_deref().unwrap_or(&default_mago),
             Arc::clone(&dir_configs.tailwind),
         );
-        engine.text_template = crate::format::text_template_for_path(path);
+        engine.text_template = text_template;
         Ok(engine)
     }
 
@@ -137,86 +198,88 @@ impl Engine {
         variant: HtmlishVariant,
         context: MarkupContext<'_>,
     ) -> io::Result<String> {
-        let allocator = Allocator::default();
-        let dispatcher = self.embedded.then(|| self.dispatcher());
-        let sorter = Arc::clone(&self.tailwind);
-        let session = FormatSession::with_services(
-            &allocator,
-            InputKind::PhysicalFile,
-            SessionServices {
-                dispatcher,
-                tailwind_sorter: Some(Arc::new(move |classes| {
-                    classes
-                        .into_iter()
-                        .map(|classes| sorter.sort_class_list(&classes))
-                        .collect()
-                })),
-                ..SessionServices::default()
-            },
-        );
-        let options = HtmlishFormatOptions {
-            variant,
-            ..self.html.clone()
-        };
-        let alpine = (self.embedded && !context.skip_alpine)
-            .then(|| {
-                crate::alpine::Projection::new(
-                    &session,
-                    source,
-                    &options,
-                    &self.js,
-                    context.alpine_fragments,
-                )
-            })
-            .flatten();
-        let input = alpine
-            .as_ref()
-            .map_or(source, |projection| projection.source.as_str());
-        let formatted =
-            oxc_formatter_htmlish::format_with_session(&session, input, options.clone()).map_err(
-                |diagnostic| io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string()),
-            )?;
-        if alpine.is_some() || context.layout.is_some() {
-            let document = formatted.document();
-            let elements = document.elements();
-            let mut found = context
-                .layout
-                .map_or_else(Vec::new, |layout| vec![false; layout.node_count()]);
-            let mut invalid = false;
-            let mut ir = ArenaVec::with_capacity_in(elements.len(), &&allocator);
-            ir.extend(elements.iter().cloned());
-            let ir = map_text_in_ir(ir, &allocator, &mut |text, out| {
-                if let Some(alpine) = &alpine
-                    && alpine.try_insert_text(text, &allocator, &options, out)
-                {
-                    return true;
-                }
-                if let Some(layout) = context.layout
-                    && layout.try_insert_text(
-                        text,
-                        &allocator,
-                        options.indent_width,
-                        &mut found,
-                        &mut invalid,
-                        out,
+        with_allocator(|allocator| {
+            let dispatcher = self.embedded.then(|| self.dispatcher());
+            let sorter = Arc::clone(&self.tailwind);
+            let session = FormatSession::with_services(
+                allocator,
+                InputKind::PhysicalFile,
+                SessionServices {
+                    dispatcher,
+                    tailwind_sorter: Some(Arc::new(move |classes| {
+                        classes
+                            .into_iter()
+                            .map(|classes| sorter.sort_class_list(&classes))
+                            .collect()
+                    })),
+                    ..SessionServices::default()
+                },
+            );
+            let options = HtmlishFormatOptions {
+                variant,
+                ..self.html.clone()
+            };
+            let alpine = (self.embedded && !context.skip_alpine)
+                .then(|| {
+                    crate::alpine::Projection::new(
+                        &session,
+                        source,
+                        &options,
+                        &self.js,
+                        context.alpine_fragments,
                     )
-                {
-                    return true;
+                })
+                .flatten();
+            let input = alpine
+                .as_ref()
+                .map_or(source, |projection| projection.source.as_str());
+            let formatted =
+                oxc_formatter_htmlish::format_with_session(&session, input, options.clone())
+                    .map_err(|diagnostic| {
+                        io::Error::new(io::ErrorKind::InvalidData, diagnostic.to_string())
+                    })?;
+            if alpine.is_some() || context.layout.is_some() {
+                let document = formatted.document();
+                let elements = document.elements();
+                let mut found = context
+                    .layout
+                    .map_or_else(Vec::new, |layout| vec![false; layout.node_count()]);
+                let mut invalid = false;
+                let mut ir = ArenaVec::with_capacity_in(elements.len(), &allocator);
+                ir.extend(elements.iter().cloned());
+                let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
+                    if let Some(alpine) = &alpine
+                        && alpine.try_insert_text(text, allocator, &options, out)
+                    {
+                        return true;
+                    }
+                    if let Some(layout) = context.layout
+                        && layout.try_insert_text(
+                            text,
+                            allocator,
+                            options.indent_width,
+                            &mut found,
+                            &mut invalid,
+                            out,
+                        )
+                    {
+                        return true;
+                    }
+                    false
+                });
+                if invalid || found.into_iter().any(|seen| !seen) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "could not place Blade nodes in the HTML layout",
+                    ));
                 }
-                false
-            });
-            if invalid || found.into_iter().any(|seen| !seen) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "could not place Blade nodes in the HTML layout",
-                ));
+                return Document::new(ir, document.sorted_tailwind_classes().to_vec())
+                    .print(source.len(), options.as_print_options())
+                    .map(|printed| printed.into_code())
+                    .map_err(io::Error::other);
             }
-            return Document::new(ir, document.sorted_tailwind_classes().to_vec())
-                .print(source.len(), options.as_print_options())
-                .map(|printed| printed.into_code())
-                .map_err(io::Error::other);
-        }
-        Ok(formatted.print().map_err(io::Error::other)?.into_code())
+            Ok(formatted.print().map_err(io::Error::other)?.into_code())
+        })
     }
 
     fn dispatcher(&self) -> FormatDispatcher {
@@ -228,32 +291,33 @@ impl Engine {
         if !self.embedded {
             return None;
         }
-        let allocator = Allocator::default();
-        let session = FormatSession::with_services(
-            &allocator,
-            InputKind::Fragment,
-            SessionServices {
-                dispatcher: Some(self.dispatcher()),
-                ..SessionServices::default()
-            },
-        );
-        let request = DispatchRequest {
-            host_language: false,
-            language: "javascript",
-            text: source,
-            input_kind: InputKind::Fragment,
-            parent_context: Some(&JsInVueTemplate::Interpolation),
-        };
-        let DispatchResponse::Formatted(formatted) = session.dispatch(request).ok()? else {
-            return None;
-        };
-        print_nested_js(
-            &session,
-            &formatted.ir,
-            source.len(),
-            &self.js,
-            self.php.depth(indent),
-        )
+        with_allocator(|allocator| {
+            let session = FormatSession::with_services(
+                allocator,
+                InputKind::Fragment,
+                SessionServices {
+                    dispatcher: Some(self.dispatcher()),
+                    ..SessionServices::default()
+                },
+            );
+            let request = DispatchRequest {
+                host_language: false,
+                language: "javascript",
+                text: source,
+                input_kind: InputKind::Fragment,
+                parent_context: Some(&JsInVueTemplate::Interpolation),
+            };
+            let DispatchResponse::Formatted(formatted) = session.dispatch(request).ok()? else {
+                return None;
+            };
+            print_nested_js(
+                &session,
+                &formatted.ir,
+                source.len(),
+                &self.js,
+                self.php.depth(indent),
+            )
+        })
     }
 
     fn dispatch<'a>(

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
 use mago_allocator::{LocalArena, vec_in};
 use mago_database::file::{File, FileId};
@@ -32,17 +33,34 @@ impl PhpFormatter {
         indent: &str,
         newline: &str,
     ) -> Option<String> {
+        self.arguments_at_depth(directive, source, self.depth(indent), newline)
+    }
+
+    pub(crate) fn arguments_at_depth(
+        &self,
+        directive: &str,
+        source: &str,
+        depth: usize,
+        newline: &str,
+    ) -> Option<String> {
         let control = crate::ast::grammar::php_control(directive);
-        let depth = self.depth(indent);
         let placeholder_width = directive.len() + 1;
-        if control.is_none()
-            && self.fits_at_depth(placeholder_width + source.len() + 1, depth)
-            && source
-                .strip_prefix('(')
-                .and_then(|arguments| arguments.strip_suffix(')'))
-                .is_some_and(|argument| self.prints_unchanged(argument))
+        if let Some(inner) = source
+            .strip_prefix('(')
+            .and_then(|arguments| arguments.strip_suffix(')'))
         {
-            return Some(source.to_owned());
+            if control.is_none()
+                && self.fits_at_depth(placeholder_width + source.len() + 1, depth)
+                && self.prints_unchanged(inner)
+            {
+                return Some(source.to_owned());
+            }
+            if control == Some("foreach")
+                && self.fits_at_depth("foreach ".len() + source.len() + " {}".len(), depth)
+                && self.prints_foreach_unchanged(inner)
+            {
+                return Some(source.to_owned());
+            }
         }
         // A Blade directive can take a comma-separated argument list even
         // when the directive name has no PHP equivalent.
@@ -55,9 +73,7 @@ impl PhpFormatter {
             (format!("{placeholder}{source};"), placeholder.as_str())
         };
         let formatted = self.block(&wrapped, depth, newline)?;
-        let contents = formatted
-            .strip_prefix(&self.indent(depth))?
-            .strip_prefix(prefix)?;
+        let contents = self.strip_indent(&formatted, depth)?.strip_prefix(prefix)?;
         let contents = if control.is_some() {
             let (arguments, body) = contents.rsplit_once('{')?;
             (body.trim() == "}").then_some(arguments)?
@@ -87,31 +103,32 @@ impl PhpFormatter {
     }
 
     pub fn echo_at(&self, source: &str, indent: &str, newline: &str) -> Option<String> {
+        self.echo_at_depth(source, self.depth(indent), newline)
+    }
+
+    pub(crate) fn echo_at_depth(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
         let source = source.trim();
         if source.is_empty() {
             return Some(String::new());
         }
         let expression = source.strip_suffix(';').unwrap_or(source);
-        let depth = self.depth(indent);
         if self.fits_at_depth(expression.len() + 1, depth) && self.prints_unchanged(expression) {
             return Some(expression.to_owned());
         }
-        let indent = self.indent(depth);
         // A parenthesized expression statement gives Mago the Blade expression
         // without adding an artificial echo indentation or consuming line width.
         let wrapped = format!("({expression});");
         if let Some(formatted) = self.block(&wrapped, depth, newline) {
             return Some(
-                formatted
-                    .strip_prefix(&indent)?
+                self.strip_indent(&formatted, depth)?
                     .strip_suffix(';')?
                     .to_owned(),
             );
         }
         let wrapped = format!("echo {expression};");
         let formatted = self.block(&wrapped, depth, newline)?;
-        let expression = formatted
-            .strip_prefix(&indent)?
+        let expression = self
+            .strip_indent(&formatted, depth)?
             .strip_prefix("echo")?
             .strip_suffix(';')?;
         Some(
@@ -141,6 +158,28 @@ impl PhpFormatter {
         }
     }
 
+    fn strip_indent<'a>(&self, text: &'a str, depth: usize) -> Option<&'a str> {
+        let (byte, count) = if self.settings.use_tabs {
+            (b'\t', depth)
+        } else {
+            (b' ', depth * self.settings.tab_width)
+        };
+        let prefix = text.as_bytes().get(..count)?;
+        prefix.iter().all(|&b| b == byte).then_some(&text[count..])
+    }
+
+    fn indented_line(&self, depth: usize, line: &str) -> String {
+        let (ch, count) = if self.settings.use_tabs {
+            ('\t', depth)
+        } else {
+            (' ', depth * self.settings.tab_width)
+        };
+        let mut output = String::with_capacity(count + line.len());
+        output.extend(std::iter::repeat_n(ch, count));
+        output.push_str(line);
+        output
+    }
+
     pub fn block(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
         self.statements(source, depth, newline).or_else(|| {
             // The closing tag ends the last statement, so `@php $x = 1 @endphp` is valid.
@@ -167,81 +206,125 @@ impl PhpFormatter {
     }
 
     fn statements(&self, source: &str, depth: usize, newline: &str) -> Option<String> {
-        let mut formatter = self.clone();
-        formatter.settings.end_of_line = match newline {
+        let mut settings = self.settings;
+        settings.end_of_line = match newline {
             "\r" => EndOfLine::Cr,
             "\r\n" => EndOfLine::Crlf,
             _ => EndOfLine::Lf,
         };
-        let print = |code: &str| formatter.format_indented(format!("<?php\n{code}\n"), depth);
-        let formatted = print(source)?;
+        let formatter = Self {
+            version: self.version,
+            settings,
+        };
+        let formatted = formatter.format_code(source, depth)?;
         // Mago attaches comments to the lines of the newly wrapped block.
         if formatted.trim() != source.trim()
             && formatted.contains(['\r', '\n'])
             && has_comment(source)
         {
-            print(&formatted)
+            formatter.format_code(&formatted, depth)
         } else {
             Some(formatted)
         }
     }
 
-    fn format_indented(&self, source: String, depth: usize) -> Option<String> {
-        if source.len() > CACHED_SOURCE_LIMIT {
-            return self.format_indented_uncached(source, depth);
+    fn format_code(&self, code: &str, depth: usize) -> Option<String> {
+        if code.len() > CACHED_SOURCE_LIMIT {
+            return self.format_code_uncached(code, depth);
         }
         let style = (self.version, self.settings);
         FORMAT_CACHE.with_borrow_mut(|cache| {
             let results = cache.results_mut(style);
-            let mut format_at = |depth: usize, source: String| {
-                results
-                    .entry((depth, source))
-                    .or_insert_with_key(|(_, code)| {
-                        self.format_indented_uncached(code.clone(), depth)
-                    })
-                    .clone()
-            };
-            if depth == 0 {
-                return format_at(0, source);
+            if let Some(entry) = results.get_mut(code) {
+                return self.resolve_cached(entry, code, depth);
             }
-            // Mago builds the same document at every depth and only indents it while
-            // printing, so a line that fits at the top level prints the same when nested.
-            match format_at(0, source.clone()) {
-                None => None,
-                Some(line) if line.is_empty() => Some(line),
-                Some(line) if self.reprints_at_depth(&line, depth) => {
-                    Some(self.indent(depth) + &line)
-                }
-                Some(_) => format_at(depth, source),
-            }
+            let mut entry = CachedFormat::default();
+            let result = self.resolve_cached(&mut entry, code, depth);
+            results.insert(code.to_owned(), entry);
+            result
         })
     }
 
+    fn resolve_cached(
+        &self,
+        entry: &mut CachedFormat,
+        code: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth == 0 {
+            return entry
+                .top
+                .get_or_insert_with(|| self.format_code_uncached(code, 0))
+                .clone();
+        }
+        if entry.top.is_none()
+            && !code.contains(['\r', '\n'])
+            && self.fits_at_depth(code.len(), depth)
+        {
+            entry.top = Some(self.format_code_uncached(code, 0));
+        }
+        // Mago builds the same document at every depth and only indents it while
+        // printing, so a line that fits at the top level prints the same when nested.
+        if let Some(top) = &entry.top {
+            match top.as_deref() {
+                None => return None,
+                Some("") => return Some(String::new()),
+                Some(line) if self.reprints_at_depth(line, depth) => {
+                    return Some(self.indented_line(depth, line));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some((_, cached)) = entry.by_depth.iter().find(|(d, _)| *d == depth) {
+            return cached.clone();
+        }
+        let formatted = self.format_code_uncached(code, depth);
+        entry.by_depth.push((depth, formatted.clone()));
+        formatted
+    }
+
+    pub(crate) fn fits_single_line_at_depth(
+        &self,
+        text: &str,
+        extra_width: usize,
+        depth: usize,
+    ) -> bool {
+        text.is_ascii()
+            && !text.contains(['\r', '\n', '\t'])
+            && self.fits_at_depth(text.len() + extra_width, depth)
+    }
+
     fn reprints_at_depth(&self, line: &str, depth: usize) -> bool {
-        line.is_ascii()
-            && !line.contains(['\r', '\n', '\t'])
-            && self.fits_at_depth(line.len(), depth)
+        self.fits_single_line_at_depth(line, 0, depth)
     }
 
     fn fits_at_depth(&self, width: usize, depth: usize) -> bool {
         depth * self.settings.tab_width + width <= self.settings.print_width
     }
 
-    /// A plain string, or a variable or function read through properties and string keys
-    /// with one call at most, taking no argument or a plain string. Mago prints it as written.
-    fn prints_unchanged(&self, expression: &str) -> bool {
+    /// A plain literal, or a variable or function read through properties and simple keys
+    /// with one call at most, taking no argument or a simple value. Mago prints it as written.
+    pub(crate) fn prints_unchanged(&self, expression: &str) -> bool {
         use TokenKind::{
-            Identifier, LeftBracket, LiteralString, MinusGreaterThan, RightBracket, Variable,
+            Identifier, LeftBracket, LiteralInteger, LiteralString, MinusGreaterThan, RightBracket,
+            Variable,
         };
         let path = match expression.strip_prefix('!') {
             Some(_) if self.settings.space_after_logical_not_unary_prefix_operator => return false,
             Some(negated) => negated,
             None => expression,
         };
-        let Some(tokens) = self.tokens_with_plain_strings(path) else {
+        if self.is_simple_plain_string(path)
+            || is_simple_variable(path)
+            || (!self.settings.uppercase_literal_keyword && matches!(path, "true" | "false" | "null"))
+            || is_plain_decimal_integer(path.as_bytes())
+        {
+            return true;
+        }
+        let Some((kinds, len)) = self.tokens_with_plain_strings(path) else {
             return false;
         };
-        let (mut rest, mut called) = match tokens.as_slice() {
+        let (mut rest, mut called) = match &kinds[..len] {
             [LiteralString] => return true,
             [Variable, rest @ ..] => (rest, false),
             [Identifier, rest @ ..] => match after_call(rest) {
@@ -253,7 +336,9 @@ impl PhpFormatter {
         loop {
             rest = match rest {
                 [] => return true,
-                [LeftBracket, LiteralString, RightBracket, rest @ ..] => rest,
+                [LeftBracket, LiteralString | Variable | LiteralInteger, RightBracket, rest @ ..] => {
+                    rest
+                }
                 [MinusGreaterThan, Identifier, rest @ ..] => match after_call(rest) {
                     Some(_) if called => return false,
                     Some(rest) => {
@@ -267,18 +352,50 @@ impl PhpFormatter {
         }
     }
 
-    /// Token kinds of code whose string literals Mago prints as written.
-    fn tokens_with_plain_strings(&self, code: &str) -> Option<Vec<TokenKind>> {
+    fn prints_foreach_unchanged(&self, header: &str) -> bool {
+        let Some((iterable, target)) = header.split_once(" as ") else {
+            return false;
+        };
+        if !self.prints_unchanged(iterable) {
+            return false;
+        }
+        if is_simple_variable(target) {
+            return true;
+        }
+        target
+            .split_once(" => ")
+            .is_some_and(|(key, value)| is_simple_variable(key) && is_simple_variable(value))
+    }
+
+    fn is_simple_plain_string(&self, path: &str) -> bool {
+        let bytes = path.as_bytes();
+        self.settings.single_quote
+            && bytes.len() >= 2
+            && bytes[0] == b'\''
+            && bytes[bytes.len() - 1] == b'\''
+            && !bytes[1..bytes.len() - 1]
+                .iter()
+                .any(|byte| matches!(byte, b'\'' | b'\\' | b'\r' | b'\n'))
+    }
+
+    /// Token kinds of code whose string and integer literals Mago prints as written.
+    fn tokens_with_plain_strings(&self, code: &str) -> Option<([TokenKind; 16], usize)> {
         let mut tokens = lexer(code);
-        let mut kinds = Vec::new();
+        let mut kinds = [TokenKind::Whitespace; 16];
+        let mut len = 0;
         while let Some(token) = tokens.advance() {
             let token = token.ok()?;
-            if token.kind == TokenKind::LiteralString && !self.is_plain_string(token.value) {
+            if len == kinds.len()
+                || (token.kind == TokenKind::LiteralString && !self.is_plain_string(token.value))
+                || (token.kind == TokenKind::LiteralInteger
+                    && !is_plain_decimal_integer(token.value))
+            {
                 return None;
             }
-            kinds.push(token.kind);
+            kinds[len] = token.kind;
+            len += 1;
         }
-        Some(kinds)
+        Some((kinds, len))
     }
 
     fn is_plain_string(&self, literal: &[u8]) -> bool {
@@ -289,8 +406,16 @@ impl PhpFormatter {
                 .any(|byte| matches!(byte, b'\\' | b'\r' | b'\n'))
     }
 
-    fn format_indented_uncached(&self, source: String, depth: usize) -> Option<String> {
-        let file = File::ephemeral(Cow::Borrowed(b"blade.php"), Cow::Owned(source.into_bytes()));
+    fn format_code_uncached(&self, code: &str, depth: usize) -> Option<String> {
+        let mut wrapped = Vec::with_capacity(code.len() + 7);
+        wrapped.extend_from_slice(b"<?php\n");
+        wrapped.extend_from_slice(code.as_bytes());
+        wrapped.push(b'\n');
+        self.format_bytes_uncached(wrapped, depth)
+    }
+
+    fn format_bytes_uncached(&self, source: Vec<u8>, depth: usize) -> Option<String> {
+        let file = File::ephemeral(Cow::Borrowed(b"blade.php"), Cow::Owned(source));
         with_arena(|arena| {
             let program = parse_file_with_settings(arena, &file, ParserSettings::default());
             if !program.errors.is_empty() {
@@ -316,8 +441,14 @@ impl PhpFormatter {
 const CACHED_SOURCE_LIMIT: usize = 512;
 const CACHE_CAPACITY: usize = 4096;
 
+#[derive(Default)]
+struct CachedFormat {
+    top: Option<Option<String>>,
+    by_depth: Vec<(usize, Option<String>)>,
+}
+
 type Style = (PHPVersion, FormatSettings);
-type FormatResults = FxHashMap<(usize, String), Option<String>>;
+type FormatResults = FxHashMap<String, CachedFormat>;
 
 // Keyed by style first: hashing every setting on each lookup costs more than a short scan.
 #[derive(Default)]
@@ -359,25 +490,60 @@ fn with_arena<T>(parse: impl FnOnce(&LocalArena) -> T) -> T {
     })
 }
 
+static TEMPLATE_FILE_ID: LazyLock<FileId> = LazyLock::new(|| FileId::new(b"template.php"));
+
+fn is_simple_variable(path: &str) -> bool {
+    let Some(rest) = path.as_bytes().strip_prefix(b"$") else {
+        return false;
+    };
+    let Some((&first, tail)) = rest.split_first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && tail
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+}
+
 fn lexer(source: &str) -> Lexer<'_> {
     Lexer::scripting(
-        Input::new(FileId::new(b"template.php"), source.as_bytes()),
+        Input::new(*TEMPLATE_FILE_ID, source.as_bytes()),
         LexerSettings {
             enable_short_tags: false,
         },
     )
 }
 
+fn is_plain_decimal_integer(bytes: &[u8]) -> bool {
+    match bytes {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => {
+            bytes.len() <= 10 && rest.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
 fn after_call(tokens: &[TokenKind]) -> Option<&[TokenKind]> {
-    use TokenKind::{LeftParenthesis, LiteralString, RightParenthesis};
+    use TokenKind::{
+        LeftParenthesis, LiteralInteger, LiteralString, RightParenthesis, Variable,
+    };
     match tokens {
         [LeftParenthesis, RightParenthesis, rest @ ..]
-        | [LeftParenthesis, LiteralString, RightParenthesis, rest @ ..] => Some(rest),
+        | [
+            LeftParenthesis,
+            LiteralString | Variable | LiteralInteger,
+            RightParenthesis,
+            rest @ ..,
+        ] => Some(rest),
         _ => None,
     }
 }
 
 fn has_comment(source: &str) -> bool {
+    if memchr::memchr2(b'/', b'#', source.as_bytes()).is_none() {
+        return false;
+    }
     let mut tokens = lexer(source);
     while let Some(Ok(token)) = tokens.advance() {
         if token.kind.is_comment() {
@@ -391,7 +557,22 @@ pub fn condition_end(source: &str) -> Option<usize> {
     if !source.starts_with('(') {
         return None;
     }
+    if let Some(end) = fast_condition_end(source.as_bytes()) {
+        return Some(end);
+    }
     delimiter(source, ")").map(|offset| offset + 1)
+}
+
+fn fast_condition_end(bytes: &[u8]) -> Option<usize> {
+    for (index, &byte) in bytes[1..].iter().enumerate() {
+        if byte == b')' {
+            return Some(index + 2);
+        }
+        if is_special_php_byte(byte) || byte == b'(' {
+            return None;
+        }
+    }
+    None
 }
 
 pub(crate) fn is_script_setup(source: &str) -> bool {
@@ -417,7 +598,33 @@ pub(crate) fn is_script_setup(source: &str) -> bool {
 }
 
 pub fn echo_end(source: &str, close: &str) -> Option<usize> {
+    if let Some(end) = fast_echo_end(source.as_bytes(), close.as_bytes()) {
+        return Some(end);
+    }
     delimiter(source, close)
+}
+
+fn fast_echo_end(bytes: &[u8], close: &[u8]) -> Option<usize> {
+    let first_close = *close.first()?;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == first_close && bytes[index..].starts_with(close) {
+            return Some(index);
+        }
+        if is_special_php_byte(byte) || matches!(byte, b'(' | b')') {
+            return None;
+        }
+    }
+    None
+}
+
+fn is_special_php_byte(byte: u8) -> bool {
+    !byte.is_ascii()
+        || (byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r'))
+        || byte == 0x7f
+        || matches!(
+            byte,
+            b'\'' | b'"' | b'/' | b'#' | b'`' | b'<' | b'?' | b'\\' | b'[' | b']' | b'{' | b'}'
+        )
 }
 
 fn delimiter(source: &str, close: &str) -> Option<usize> {
@@ -547,8 +754,8 @@ mod tests {
                     "['a'=>1,'b'=>2]",
                 ] {
                     for depth in [0, 2] {
-                        let statement = format!("<?php\n$result = {expression};\n");
-                        let formatted = php.format_indented_uncached(statement, depth).unwrap();
+                        let statement = format!("$result = {expression};");
+                        let formatted = php.format_code_uncached(&statement, depth).unwrap();
                         let expected = formatted
                             .trim()
                             .strip_prefix("$result = ")
@@ -610,9 +817,17 @@ mod tests {
             "$user",
             "!$user->active",
             "'plain text'",
+            "true",
+            "false",
+            "null",
+            "0",
+            "42",
             "__('Save changes')",
             "csrf_token()",
+            "count($items)",
             "$errors['email']",
+            "$items[$index]",
+            "$items[0]",
             "$user->profile['name']",
             "$user->posts()",
             "$user->can('edit')->label",
@@ -626,7 +841,9 @@ mod tests {
             "'it\\'s'",
             "\"double\"",
             "__( 'x' )",
-            "$items[0]",
+            "01",
+            "1_000",
+            "TRUE",
         ];
         let php = Engine::with_defaults().php;
         for expression in rejected {
@@ -639,16 +856,48 @@ mod tests {
                 }
                 for depth in [0, 2] {
                     let indent = php.indent(depth);
-                    let format = |code: String| php.format_indented_uncached(code, depth);
+                    let format = |code: &str| php.format_code_uncached(code, depth);
                     assert_eq!(
-                        format(format!("<?php\n({expression});\n")),
+                        format(&format!("({expression});")),
                         Some(format!("{indent}{expression};")),
                         "echo {expression} at depth {depth} in {style}"
                     );
                     assert_eq!(
-                        format(format!("<?php\n_____({expression});\n")),
+                        format(&format!("_____({expression});")),
                         Some(format!("{indent}_____({expression});")),
                         "argument {expression} at depth {depth} in {style}"
+                    );
+                }
+            }
+            for header in [
+                "$items as $item",
+                "$items as $key => $item",
+                "$user->posts() as $post",
+            ] {
+                assert!(php.prints_foreach_unchanged(header), "{header}");
+                for depth in [0, 2] {
+                    let indent = php.indent(depth);
+                    assert_eq!(
+                        php.arguments("foreach", &format!("({header})"), &indent, "\n"),
+                        Some(format!("({header})")),
+                        "foreach {header} at depth {depth} in {style}"
+                    );
+                    let formatted = php
+                        .format_code_uncached(&format!("foreach ({header}) {{}}"), depth)
+                        .unwrap();
+                    let expected = formatted
+                        .strip_prefix(&indent)
+                        .unwrap()
+                        .strip_prefix("foreach")
+                        .unwrap()
+                        .rsplit_once('{')
+                        .unwrap()
+                        .0
+                        .trim();
+                    assert_eq!(
+                        expected,
+                        format!("({header})"),
+                        "mago foreach {header} at depth {depth} in {style}"
                     );
                 }
             }
@@ -669,11 +918,10 @@ mod tests {
                 "($items->filter(fn ($item) => $item->active)->count());",
                 "?><?php $bar=1;?>",
             ] {
-                let source = format!("<?php\n{code}\n");
                 for depth in (0..8).rev().chain(0..8) {
                     assert_eq!(
-                        php.format_indented(source.clone(), depth),
-                        php.format_indented_uncached(source.clone(), depth),
+                        php.format_code(code, depth),
+                        php.format_code_uncached(code, depth),
                         "{code:?} at depth {depth}, tabs: {use_tabs}"
                     );
                 }

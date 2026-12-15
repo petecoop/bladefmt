@@ -18,7 +18,7 @@ use rustywind_core::pattern_sorter::PatternSorter;
 use rustywind_core::{PlainClassList, RustyWind};
 use serde::Deserialize;
 
-use crate::format::INLINE_MARKER;
+use crate::format::{INLINE_MARKER, INLINE_MARKERS};
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -166,7 +166,7 @@ impl Sorter {
     }
 
     pub fn sort_class_list(&self, value: &str) -> String {
-        if !value.contains(INLINE_MARKER) {
+        if !INLINE_MARKERS.contains(value) {
             return self.sort_static(value);
         }
         let mut chunks = Vec::new();

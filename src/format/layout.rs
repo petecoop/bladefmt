@@ -51,7 +51,7 @@ impl Layout {
         invalid: &mut bool,
         out: &mut ArenaVec<'a, FormatElement<'a>>,
     ) -> bool {
-        if !ANCHORS.contains(text) {
+        if text.len() < ANCHOR.len() || !ANCHORS.contains(text) {
             return false;
         }
         let mut remaining = text;

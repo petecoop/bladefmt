@@ -16,9 +16,10 @@ const IGNORE_REGIONS: [(&str, &str); 3] = [
 ];
 
 const IGNORE_FILE: &str = "bladefmt-ignore-file";
+static IGNORE_FILE_MARKER: crate::source::Needle = crate::source::Needle::new(IGNORE_FILE);
 
 pub(crate) fn has_ignore_file_marker(source: &str) -> bool {
-    if !source.contains(IGNORE_FILE) {
+    if !IGNORE_FILE_MARKER.contains(source) {
         return false;
     }
     [("{{--", "--}}"), ("<!--", "-->")]
@@ -175,8 +176,17 @@ pub(super) fn standalone_comment(source: &str) -> Option<(BoundaryText<'_>, &str
 }
 
 pub(super) fn is_html_ignored_directive(line: &str) -> bool {
-    line.trim()
+    let trimmed = line.trim();
+    trimmed
         .strip_prefix("<!--")
         .and_then(|body| body.strip_suffix("-->"))
         .is_some_and(is_ignore_marker)
+}
+
+pub(super) fn is_trimmed_html_ignored_directive(trimmed: &str) -> bool {
+    trimmed.starts_with("<!--")
+        && trimmed
+            .strip_prefix("<!--")
+            .and_then(|body| body.strip_suffix("-->"))
+            .is_some_and(is_ignore_marker)
 }

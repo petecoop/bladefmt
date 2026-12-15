@@ -11,9 +11,9 @@ use oxc_parser::Parser as JsParser;
 use oxc_span::SourceType;
 use regex::Regex;
 
-use super::inline;
+use super::{element_depth, inline};
 use crate::ast::{AttributeKind, ElementKind, template::mask_blade};
-use crate::engine::Engine;
+use crate::engine::{Engine, with_allocator};
 use crate::php::{PhpFormatter, condition_end};
 
 pub(super) fn is_variable_name(name: &str) -> bool {
@@ -29,12 +29,16 @@ pub(super) enum BindingPass {
     AfterLayout,
 }
 
+pub(super) struct BindingResult {
+    pub(super) html: Option<String>,
+    pub(super) needs_after_layout: bool,
+}
+
 pub(super) fn format_bindings(source: &str, engine: &Engine, pass: BindingPass) -> Option<String> {
-    let allocator = Allocator::default();
-    let root = Parser::new(&allocator, source, Dialect::Xhtml)
-        .parse()
-        .ok()?;
-    format_parsed_bindings(source, &root, engine, pass)
+    with_allocator(|allocator| {
+        let root = Parser::new(allocator, source, Dialect::Xhtml).parse().ok()?;
+        format_parsed_bindings(source, &root, engine, pass).html
+    })
 }
 
 pub(super) fn format_parsed_bindings(
@@ -42,9 +46,10 @@ pub(super) fn format_parsed_bindings(
     root: &Root<'_>,
     engine: &Engine,
     pass: BindingPass,
-) -> Option<String> {
+) -> BindingResult {
     let newline = crate::source::source_newline(source);
     let mut edits = Vec::new();
+    let mut needs_after_layout = false;
     for node in &root.nodes {
         let NodeKind::Element(element) = &node.kind else {
             continue;
@@ -54,6 +59,7 @@ pub(super) fn format_parsed_bindings(
         if !owner.may_bind_php(element.self_closing) {
             continue;
         }
+        let mut max_depth = None;
         for attribute in &element.attributes {
             let name = attribute.name.slice(source);
             let kind = owner.attribute(name);
@@ -72,24 +78,51 @@ pub(super) fn format_parsed_bindings(
                 continue;
             }
             if kind == AttributeKind::UnknownBinding
-                && JsParser::new(&Allocator::default(), code, SourceType::mjs())
-                    .parse_expression()
-                    .is_ok()
+                && with_allocator(|allocator| {
+                    JsParser::new(allocator, code, SourceType::mjs())
+                        .parse_expression()
+                        .is_ok()
+                })
             {
                 // An unconfigured dotted tag may use frontend bindings.
                 // Only format when the expression is unambiguously PHP.
                 continue;
             }
             let formatted = match pass {
-                BindingPass::BeforeLayout => engine
-                    .php
-                    .echo_at(code, "", newline)
-                    .filter(|formatted| !formatted.contains(['\r', '\n'])),
+                BindingPass::BeforeLayout => {
+                    let Some(formatted) = engine.php.echo_at(code, "", newline) else {
+                        continue;
+                    };
+                    if formatted.contains(['\r', '\n']) {
+                        needs_after_layout = true;
+                        continue;
+                    }
+                    let depth =
+                        *max_depth.get_or_insert_with(|| element_depth(root, node.parent) + 1);
+                    if !engine.php.fits_single_line_at_depth(&formatted, 1, depth) {
+                        needs_after_layout = true;
+                    }
+                    Some(formatted)
+                }
                 BindingPass::AfterLayout => {
-                    let line = source[..attribute.name.start as usize]
+                    let Some(line) = source[..attribute.name.start as usize]
                         .rsplit(['\r', '\n'])
-                        .next()?;
+                        .next()
+                    else {
+                        return BindingResult {
+                            html: None,
+                            needs_after_layout,
+                        };
+                    };
                     let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+                    if !code.contains(['\r', '\n'])
+                        && engine
+                            .php
+                            .fits_single_line_at_depth(code, 1, engine.php.depth(indent))
+                        && engine.php.prints_unchanged(code)
+                    {
+                        continue;
+                    }
                     engine
                         .php
                         .echo_at(code, indent, newline)
@@ -116,10 +149,15 @@ pub(super) fn format_parsed_bindings(
             edits.push((span, format!("{quote}{formatted}{quote}")));
         }
     }
-    if edits.is_empty() {
-        return None;
+    let html = if edits.is_empty() {
+        None
+    } else {
+        crate::source::EditedSource::apply(source, edits).map(|edited| edited.text)
+    };
+    BindingResult {
+        html,
+        needs_after_layout,
     }
-    Some(crate::source::EditedSource::apply(source, edits)?.text)
 }
 
 const BINDING_MARKER: &str = "bQ_";
@@ -364,7 +402,7 @@ impl SlotTags {
                     }
                 }
             } else if !tag.ends_with_slash {
-                let tail = &source[tag.tag_end..];
+                let tail = &source[tag.name_end..];
                 let self_closing = tail
                     .find('>')
                     .is_some_and(|end| tail[..end].trim_end().ends_with('/'));
@@ -468,4 +506,21 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
             .get(start..start + needle.len())
             .is_some_and(|window| window.eq_ignore_ascii_case(needle))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SlotTags;
+
+    #[test]
+    fn slot_short_closer_is_detected_before_following_self_closing_tag() {
+        let source = "<div>\n    <x-slot:title>\n        Title\n    </x-slot>\n    <span />\n</div>\n";
+        let projected = SlotTags::project_if_unmatched(source)
+            .expect("named slot closed by </x-slot> should project upfront");
+        assert!(projected.source.text.contains("<x-slot>\n"));
+        assert_eq!(
+            projected.restoration.restore(&projected.source.text).as_deref(),
+            Some(source)
+        );
+    }
 }

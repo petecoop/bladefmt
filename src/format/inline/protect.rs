@@ -1,30 +1,61 @@
 use super::{
     ATTRIBUTE_PREFIX, InlineProjection, JSON_PREFIX, MARKER, Preserved, STRING_PREFIX,
     ScriptEscapes, comment_fragment, contains_marker, fragment_index, script_json_variant,
-    script_type,
+    script_type, split_once_marker,
 };
 use crate::ast::inline::Fragment;
+use crate::engine::with_allocator;
 use crate::format::script;
+use crate::source::Needle;
 use std::borrow::Cow;
 
-use oxc_allocator::Allocator;
 use oxc_htmlish_parser::ast::{NodeKind, Quote, Root};
 use oxc_parser::Parser;
+
+static STRING_PREFIXES: Needle = Needle::new(STRING_PREFIX);
+static JSON_PREFIXES: Needle = Needle::new(JSON_PREFIX);
+static ATTRIBUTE_PREFIXES: Needle = Needle::new(ATTRIBUTE_PREFIX);
 
 impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
     // Keep source attributes for the ambiguous-quote fallback, and hide each
     // JS literal whose delimiter and escapes depend on unknown echo output.
     pub fn check_protected_markers(&self, html: &str) -> bool {
         let reserved = |text: &str| {
-            [STRING_PREFIX, JSON_PREFIX, ATTRIBUTE_PREFIX]
-                .iter()
-                .any(|marker| crate::source::contains(text, marker))
+            STRING_PREFIXES.contains(text)
+                || JSON_PREFIXES.contains(text)
+                || ATTRIBUTE_PREFIXES.contains(text)
         };
         !reserved(html)
             && !self
                 .fragments
                 .iter()
                 .any(|fragment| reserved(fragment.source()))
+    }
+
+    fn needs_quote_preservation(&self, value: &str, quote: Quote) -> Option<bool> {
+        if quote == Quote::None {
+            return Some(true);
+        }
+        let mut remaining = value;
+        while let Some((_, tail)) = split_once_marker(remaining) {
+            let (index, rest) = fragment_index(tail)?;
+            let fragment = self.fragments.get(index)?;
+            let has_quotes = memchr::memchr2(b'"', b'\'', fragment.source().as_bytes()).is_some();
+            let single_quoted_json = quote == Quote::Single
+                && matches!(
+                    fragment,
+                    Fragment::Directive(directive) if directive.keyword == "json"
+                );
+            if has_quotes || single_quoted_json {
+                return Some(true);
+            }
+            let (padding, next) = rest.split_at_checked(self.padding[index])?;
+            if !padding.bytes().all(|byte| byte == b'_') {
+                return None;
+            }
+            remaining = next;
+        }
+        Some(false)
     }
 
     pub fn protect_literals<'html>(
@@ -43,23 +74,25 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
             JsonDirective(usize, usize),
         }
         let mut spans = Vec::new();
-        let mut js_allocator: Option<Allocator> = None;
         for node in &parsed.nodes {
             if let NodeKind::Element(element) = &node.kind
                 && contains_marker(element.start_tag.slice(html))
             {
                 for attribute in &element.attributes {
-                    if let Some(value) = attribute.value
-                        && contains_marker(value.span.slice(html))
-                    {
-                        let text = attribute.span().slice(html);
-                        let marker = format!("{ATTRIBUTE_PREFIX}{}__", self.attributes.len());
-                        let preserved = Preserved {
-                            unquoted: value.quote == Quote::None,
-                            single_quoted: value.quote == Quote::Single,
-                            ..self.preserve(text, marker)?
-                        };
-                        self.attributes.push(preserved);
+                    if let Some(value) = attribute.value {
+                        let value_text = value.span.slice(html);
+                        if contains_marker(value_text)
+                            && self.needs_quote_preservation(value_text, value.quote)?
+                        {
+                            let text = attribute.span().slice(html);
+                            let marker = format!("{ATTRIBUTE_PREFIX}{}__", self.attributes.len());
+                            let preserved = Preserved {
+                                unquoted: value.quote == Quote::None,
+                                single_quoted: value.quote == Quote::Single,
+                                ..self.preserve(text, marker)?
+                            };
+                            self.attributes.push(preserved);
+                        }
                     }
                 }
             }
@@ -78,14 +111,15 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 continue;
             }
             if let Some(source_type) = script_type(element, html, false) {
-                let js_allocator = js_allocator.get_or_insert_with(Allocator::default);
-                let script = Parser::new(js_allocator, body, source_type).parse();
-                for (start, end) in script::marker_strings(&script.program) {
-                    spans.push(LiteralSpan::JsString(
-                        node.span.start as usize + start,
-                        node.span.start as usize + end,
-                    ));
-                }
+                with_allocator(|js_allocator| {
+                    let script = Parser::new(js_allocator, body, source_type).parse();
+                    for (start, end) in script::marker_strings(&script.program) {
+                        spans.push(LiteralSpan::JsString(
+                            node.span.start as usize + start,
+                            node.span.start as usize + end,
+                        ));
+                    }
+                });
             } else if script_json_variant(element, html).is_some() {
                 for (start, end, _) in self.bare_json_directive_spans(body) {
                     spans.push(LiteralSpan::JsonDirective(

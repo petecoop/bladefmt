@@ -18,17 +18,23 @@ impl Echo<'_> {
                 .is_ok()
     }
 
-    pub(crate) fn preview_width(&self, php: &PhpFormatter, indent: &str) -> usize {
+    pub(crate) fn preview_width(&self, php: &PhpFormatter, depth: usize) -> usize {
         let (open, close) = self.kind.delimiters();
         if self.expression.is_empty() {
             return open.len() + close.len();
         }
+        let trimmed = self.expression.trim();
+        let expression = trimmed.strip_suffix(';').unwrap_or(trimmed);
+        if !self.kind.is_client()
+            && php.fits_single_line_at_depth(expression, 1, depth)
+            && php.prints_unchanged(expression)
+        {
+            return open.len() + expression.len() + close.len() + 2;
+        }
         let formatted = (!self.kind.is_client())
-            .then(|| php.echo_at(self.expression, indent, "\n"))
+            .then(|| php.echo_at_depth(self.expression, depth, "\n"))
             .flatten();
-        let code = formatted
-            .as_deref()
-            .unwrap_or_else(|| self.expression.trim());
+        let code = formatted.as_deref().unwrap_or(trimmed);
         let (first, rest) = split_line(code);
         open.len() + first.len() + if rest.is_empty() { close.len() + 2 } else { 1 }
     }

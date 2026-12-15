@@ -85,9 +85,11 @@ pub(crate) enum TextTemplate {
     Markdown,
 }
 
+static MAIL_MESSAGE: crate::source::Needle = crate::source::Needle::new("mail::message");
+
 pub(super) fn detect(source: &str, engine: &Engine) -> Option<TextTemplate> {
     engine.text_template.or_else(|| {
-        (source.contains("mail::message") && has_mail_layout(source))
+        (MAIL_MESSAGE.contains(source) && has_mail_layout(source))
             .then_some(TextTemplate::Markdown)
     })
 }
@@ -127,27 +129,29 @@ fn has_mail_layout(source: &str) -> bool {
 }
 
 pub(crate) fn text_template_for_path(path: &Path) -> Option<TextTemplate> {
-    let is_envoy = path
+    if path
         .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("envoy.blade.php"));
-    let directories: Vec<_> = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part),
-            _ => None,
-        })
-        .collect();
-    let in_boost_guidelines = directories
-        .windows(3)
-        .any(|parts| parts == ["resources", "boost", "guidelines"])
-        || directories
-            .windows(2)
-            .any(|parts| parts == [".ai", "guidelines"]);
-    if is_envoy {
-        Some(TextTemplate::Script)
-    } else {
-        in_boost_guidelines.then_some(TextTemplate::Markdown)
+        .is_some_and(|name| name.eq_ignore_ascii_case("envoy.blade.php"))
+    {
+        return Some(TextTemplate::Script);
     }
+    let mut prev2 = None;
+    let mut prev1 = None;
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        if (prev1 == Some(std::ffi::OsStr::new(".ai")) && part == "guidelines")
+            || (prev2 == Some(std::ffi::OsStr::new("resources"))
+                && prev1 == Some(std::ffi::OsStr::new("boost"))
+                && part == "guidelines")
+        {
+            return Some(TextTemplate::Markdown);
+        }
+        prev2 = prev1;
+        prev1 = Some(part);
+    }
+    None
 }
 
 pub(super) fn format(

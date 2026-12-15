@@ -127,11 +127,11 @@ fn preview_padding(
     fragment: &Fragment<'_>,
     index: usize,
     php: &PhpFormatter,
-    indent: &str,
+    depth: usize,
     arguments_on_one_line: bool,
 ) -> usize {
     let width = match fragment {
-        Fragment::Echo(echo) => echo.preview_width(php, indent),
+        Fragment::Echo(echo) => echo.preview_width(php, depth),
         Fragment::Directive(directive) => {
             let name = &directive.keyword;
             let arguments = directive.arguments;
@@ -142,7 +142,7 @@ fn preview_padding(
                 let preview = if arguments_on_one_line {
                     php.arguments_on_one_line(name, arguments)
                 } else {
-                    php.arguments(name, arguments, indent, "\n")
+                    php.arguments_at_depth(name, arguments, depth, "\n")
                 };
                 let raw_preview = preview.as_deref().unwrap_or(arguments);
                 let (first_line, _) = split_line(raw_preview);
@@ -232,7 +232,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 fragment,
                 index,
                 php,
-                &php.indent(depth),
+                depth,
                 self.arguments_on_one_line[index],
             );
             remaining_masked = &rest[self.padding[index]..];
