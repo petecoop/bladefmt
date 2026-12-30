@@ -14,11 +14,10 @@
                                                     @foreach ($parameters as $parameter)
                                                         @php
                                                             if (str_contains(
-                                                                $someVeryLongParameterName,
+                                                                $someVeryLongAndDescriptiveParameterName,
                                                                 '[]',
-                                                            ))// Keep only the parent.
-
-
+                                                            ))
+                                                                // Keep only the parent.
                                                                 continue;
                                                         @endphp
                                                     @endforeach

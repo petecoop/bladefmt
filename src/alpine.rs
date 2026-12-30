@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_formatter::{
-    ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout,
-    ProgramSemicolons,
+    ExpressionLayout, ExpressionRoot, HostSequence, JsEmbeddedIn, JsFormatOptions, JsRoot,
+    ParamsParens, ProgramLayout, ProgramSemicolons, QuoteStyle,
 };
 use oxc_formatter_core::{
     FormatElement, FormatSession, Group, GroupMode, LineMode, Tag, map_text_in_ir,
@@ -87,7 +87,7 @@ impl<'a> Projection<'a> {
                 let mut delimiters_kept = true;
                 // HTML attributes use double delimiters; JS strings use single
                 // quotes, with any remaining double quotes escaped like Oxc Vue.
-                let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
+                let ir = map_text_in_ir(ir, allocator, &mut |text, _, out| {
                     if has_inline_marker
                         && text.starts_with(['\'', '"'])
                         && text.contains(INLINE_MARKER)
@@ -351,7 +351,7 @@ fn ir_slice_fits_on_one_line(
                 }
             }
             FormatElement::Tag(
-                Tag::StartLineSuffix
+                Tag::StartLineSuffix(_)
                 | Tag::EndLineSuffix
                 | Tag::StartFill
                 | Tag::EndFill
@@ -442,10 +442,11 @@ fn format_value<'a>(
             options.clone(),
             root,
             JsEmbeddedIn {
-                in_html_attribute: true,
+                html_attribute_quote: Some(QuoteStyle::Double),
                 inlines_code: true,
                 ..JsEmbeddedIn::default()
             },
+            None,
         )
     };
     let statements = matches!(kind, Alpine::Handler | Alpine::Statements);
@@ -456,7 +457,13 @@ fn format_value<'a>(
             tailwind_classes: false,
             ends_at_double_brace: false,
             reads_as_statements: statements,
-            in_parens: statements,
+            sequence: if statements {
+                HostSequence::InHostParens
+            } else {
+                HostSequence::Code
+            },
+            in_jsx_braces: false,
+            regex_start_in_parens: false,
         })
     };
     if kind == Alpine::For {
@@ -464,7 +471,7 @@ fn format_value<'a>(
         let mut aliases = format(
             loop_header.aliases,
             JsRoot::FunctionParams {
-                parens_when_many: true,
+                parens: ParamsParens::WhenMany,
             },
         )
         .ok()?

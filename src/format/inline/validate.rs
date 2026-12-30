@@ -522,7 +522,7 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                 return false;
             };
             let mut count = 0;
-            let mut pending = vec![parsed.stylesheet.statements.as_slice()];
+            let mut pending = vec![parsed.stylesheet.statements];
             while let Some(statements) = pending.pop() {
                 for statement in statements {
                     match statement {
@@ -537,11 +537,11 @@ impl<'parsed, 'a> InlineProjection<'parsed, 'a> {
                                 return false;
                             }
                             if let Some(block) = &rule.block {
-                                pending.push(&block.statements);
+                                pending.push(block.statements);
                             }
                         }
-                        Statement::QualifiedRule(rule) => pending.push(&rule.block.statements),
-                        Statement::KeyframeBlock(rule) => pending.push(&rule.block.statements),
+                        Statement::QualifiedRule(rule) => pending.push(rule.block.statements),
+                        Statement::KeyframeBlock(rule) => pending.push(rule.block.statements),
                         Statement::Declaration(declaration) => {
                             let value = &source[declaration.colon_span.end as usize
                                 ..declaration.span.end as usize];

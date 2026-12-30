@@ -93,7 +93,7 @@ single-quote = true
 trailing-comma = true
 ```
 
-See [Mago Configuration Reference](https://mago.carthage.software/1.61.0/en/tools/formatter/configuration-reference/) for a full list of values.
+See [Mago Configuration Reference](https://mago.carthage.software/1.74.0/en/tools/formatter/configuration-reference/) for a full list of values.
 
 ### JS
 

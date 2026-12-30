@@ -124,7 +124,7 @@ pub fn discover_with(
     for root in &roots[1..] {
         walk.add(root);
     }
-    configure_walk_builder(&mut walk, all_paths_have_vcs_boundary(&roots, cwd))
+    configure_walk_builder(&mut walk, all_paths_have_vcs_boundary(&roots, cwd), true)
         .follow_links(false)
         .filter_entry(move |entry| {
             let Some(kind) = entry.file_type() else {

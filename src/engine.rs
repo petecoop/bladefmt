@@ -12,9 +12,9 @@ use mago_php_version::PHPVersion;
 use oxc_allocator::{Allocator, ArenaVec};
 use oxc_config::GlobSet;
 use oxc_formatter::{
-    ArrowParentheses, AttributePosition, Expand, ExpressionLayout, ExpressionRoot,
-    HtmlInJsTemplate, JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout, ProgramSemicolons,
-    QuoteProperties, QuoteStyle, Semicolons, TrailingCommas,
+    ArrowParentheses, ExpressionLayout, ExpressionRoot, HostSequence, HtmlInJsTemplate,
+    JsEmbeddedIn, JsFormatOptions, JsRoot, ProgramLayout, ProgramSemicolons, QuoteProperties,
+    QuoteStyle, Semicolons, TrailingCommas,
 };
 use oxc_formatter_core::{
     CoreFormatOptions, DispatchRequest, DispatchResponse, Document, FormatDispatcher,
@@ -23,8 +23,8 @@ use oxc_formatter_core::{
 };
 use oxc_formatter_css::{CssEmbeddedIn, CssFormatOptions, CssVariant};
 use oxc_formatter_htmlish::{
-    CssInHtmlStyleAttribute, HtmlishEmbeddedIn, HtmlishFormatOptions, HtmlishVariant,
-    JsInHtmlEventHandler, JsInVueTemplate,
+    CssInHtmlStyleAttribute, HtmlishEmbeddedIn, HtmlishFormatOptions, HtmlishVariant, JsAsModule,
+    JsInHtmlEventHandler, JsInVueTemplate, SortTailwindcss,
 };
 use oxc_formatter_json::{JsonFormatOptions, JsonVariant};
 use oxc_span::SourceType;
@@ -207,10 +207,10 @@ impl Engine {
                 SessionServices {
                     dispatcher,
                     tailwind_sorter: Some(Arc::new(move |classes| {
-                        classes
+                        Ok(classes
                             .into_iter()
                             .map(|classes| sorter.sort_class_list(&classes))
-                            .collect()
+                            .collect())
                     })),
                     ..SessionServices::default()
                 },
@@ -247,7 +247,7 @@ impl Engine {
                 let mut invalid = false;
                 let mut ir = ArenaVec::with_capacity_in(elements.len(), &allocator);
                 ir.extend(elements.iter().cloned());
-                let ir = map_text_in_ir(ir, allocator, &mut |text, out| {
+                let ir = map_text_in_ir(ir, allocator, &mut |text, _, out| {
                     if let Some(alpine) = &alpine
                         && alpine.try_insert_text(text, allocator, &options, out)
                     {
@@ -306,6 +306,7 @@ impl Engine {
                 text: source,
                 input_kind: InputKind::Fragment,
                 parent_context: Some(&JsInVueTemplate::Interpolation),
+                preformatted: None,
             };
             let DispatchResponse::Formatted(formatted) = session.dispatch(request).ok()? else {
                 return None;
@@ -347,19 +348,24 @@ impl Engine {
                     tailwind_classes: false,
                     ends_at_double_brace: true,
                     reads_as_statements: false,
-                    in_parens: false,
+                    sequence: HostSequence::Code,
+                    in_jsx_braces: false,
+                    regex_start_in_parens: false,
                 }),
                 JsEmbeddedIn {
-                    in_html_attribute: false,
                     inlines_code: true,
                     ..JsEmbeddedIn::default()
                 },
+                request.preformatted,
             )
         } else if let Ok(source_type) = source_type {
-            let in_attribute = request
+            let source_type = source_type.with_module(
+                source_type.is_unambiguous() && request.parent_context_as::<JsAsModule>().is_some(),
+            );
+            let html_attribute_quote = request
                 .parent_context_as::<JsInHtmlEventHandler>()
-                .is_some();
-            let (layout, semicolons) = if in_attribute {
+                .map(|handler| js_quote_style(handler.single_quoted));
+            let (layout, semicolons) = if html_attribute_quote.is_some() {
                 (
                     ProgramLayout::Indented,
                     ProgramSemicolons::LoneExpressionOmitted,
@@ -374,10 +380,11 @@ impl Engine {
                 self.js.clone(),
                 JsRoot::Program { layout, semicolons },
                 JsEmbeddedIn {
-                    in_html_attribute: in_attribute,
+                    html_attribute_quote,
                     inlines_code: false,
                     ..JsEmbeddedIn::default()
                 },
+                request.preformatted,
             )
         } else {
             match language {
@@ -601,33 +608,22 @@ impl OxfmtConfig {
     ) -> Engine {
         let core = layout.core;
         let mut html = HtmlishFormatOptions {
-            sort_tailwindcss: Some(Vec::new()),
+            sort_tailwindcss: Some(SortTailwindcss::default()),
             ..HtmlishFormatOptions::default()
         };
         html.apply_core(core);
 
-        let quote = |single| {
-            if single {
-                QuoteStyle::Single
-            } else {
-                QuoteStyle::Double
-            }
-        };
         let mut js = JsFormatOptions {
-            quote_style: quote(self.single_quote),
-            jsx_quote_style: quote(self.jsx_single_quote),
+            quote_style: js_quote_style(self.single_quote),
+            jsx_quote_style: js_quote_style(self.jsx_single_quote),
             semicolons: if self.semi == Some(false) {
                 Semicolons::AsNeeded
             } else {
                 Semicolons::Always
             },
             bracket_spacing: self.bracket_spacing.unwrap_or(true).into(),
-            bracket_same_line: self.bracket_same_line.into(),
-            attribute_position: if self.single_attribute_per_line {
-                AttributePosition::Multiline
-            } else {
-                AttributePosition::Auto
-            },
+            bracket_same_line: self.bracket_same_line,
+            single_attribute_per_line: self.single_attribute_per_line,
             arrow_parentheses: match self.arrow_parens {
                 Some(ArrowParens::Avoid) => ArrowParentheses::AsNeeded,
                 _ => ArrowParentheses::Always,
@@ -642,29 +638,37 @@ impl OxfmtConfig {
                 Some(QuoteProps::Preserve) => QuoteProperties::Preserve,
                 _ => QuoteProperties::AsNeeded,
             },
-            expand: match self.object_wrap {
-                Some(ObjectWrap::Collapse) => Expand::Never,
-                _ => Expand::Auto,
+            object_wrap: match self.object_wrap {
+                Some(ObjectWrap::Collapse) => oxc_formatter::ObjectWrap::Collapse,
+                _ => oxc_formatter::ObjectWrap::Preserve,
             },
             ..JsFormatOptions::default()
         };
         js.apply_core(core);
 
         let mut css = CssFormatOptions {
-            single_quote: self.single_quote.into(),
+            quote_style: if self.single_quote {
+                oxc_formatter_css::QuoteStyle::Single
+            } else {
+                oxc_formatter_css::QuoteStyle::Double
+            },
             ..CssFormatOptions::default()
         };
         let mut json = JsonFormatOptions {
-            single_quote: self.single_quote.into(),
-            bracket_spacing: self.bracket_spacing.unwrap_or(true).into(),
-            quote_props: match self.quote_props {
-                Some(QuoteProps::Consistent) => oxc_formatter_json::QuoteProps::Consistent,
-                Some(QuoteProps::Preserve) => oxc_formatter_json::QuoteProps::Preserve,
-                _ => oxc_formatter_json::QuoteProps::AsNeeded,
+            quote_style: if self.single_quote {
+                oxc_formatter_json::QuoteStyle::Single
+            } else {
+                oxc_formatter_json::QuoteStyle::Double
             },
-            expand: match self.object_wrap {
-                Some(ObjectWrap::Collapse) => oxc_formatter_json::Expand::Never,
-                _ => oxc_formatter_json::Expand::Auto,
+            bracket_spacing: self.bracket_spacing.unwrap_or(true).into(),
+            quote_properties: match self.quote_props {
+                Some(QuoteProps::Consistent) => oxc_formatter_json::QuoteProperties::Consistent,
+                Some(QuoteProps::Preserve) => oxc_formatter_json::QuoteProperties::Preserve,
+                _ => oxc_formatter_json::QuoteProperties::AsNeeded,
+            },
+            object_wrap: match self.object_wrap {
+                Some(ObjectWrap::Collapse) => oxc_formatter_json::ObjectWrap::Collapse,
+                _ => oxc_formatter_json::ObjectWrap::Preserve,
             },
             ..JsonFormatOptions::default()
         };
@@ -715,6 +719,14 @@ impl OxfmtConfig {
             php,
             text_template: None,
         }
+    }
+}
+
+fn js_quote_style(single: bool) -> QuoteStyle {
+    if single {
+        QuoteStyle::Single
+    } else {
+        QuoteStyle::Double
     }
 }
 

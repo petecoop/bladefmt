@@ -2,7 +2,7 @@
 
 bladefmt includes code from the following projects, listed by license.
 
-- [MIT License](#MIT) (247)
+- [MIT License](#MIT) (248)
 - [Unicode License v3](#Unicode-3.0) (24)
 - [Apache License 2.0](#Apache-2.0) (13)
 - [ISC License](#ISC) (6)
@@ -2862,6 +2862,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 
 - [smallvec 1.16.6](https://github.com/smallvec/smallvec)
+- [smallvec 2.0.0](https://github.com/smallvec/smallvec)
 
 ````text
 Copyright (c) 2018 The Servo Project Developers
@@ -3735,7 +3736,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- [oxc-graphql-parser 0.0.10](https://github.com/oxc-project/oxc-graphql-parser)
+- [oxc-graphql-parser 0.0.12](https://github.com/oxc-project/oxc-graphql-parser)
 
 ````text
 Copyright 2021 Apollo Graph, Inc.
@@ -3950,7 +3951,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 Used by:
 
-- [oxc-schemars 0.9.2](https://github.com/oxc-project/schemars)
+- [oxc-schemars 0.9.3](https://github.com/oxc-project/schemars)
 - [schemars 1.2.3](https://github.com/GREsau/schemars)
 - [schemars_derive 1.2.3](https://github.com/GREsau/schemars)
 
@@ -4251,41 +4252,41 @@ SOFTWARE.
 
 Used by:
 
-- [oxc_allocator 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_ast 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_ast_macros 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_ast_visit 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_data_structures 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_diagnostics 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_ecmascript 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_estree 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_jsdoc 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_parser 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_regular_expression 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_span 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_str 0.162.0](https://github.com/oxc-project/oxc)
-- [oxc_syntax 0.162.0](https://github.com/oxc-project/oxc)
+- [oxc_allocator 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_ast 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_ast_macros 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_ast_visit 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_data_structures 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_diagnostics 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_ecmascript 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_estree 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_jsdoc 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_parser 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_regular_expression 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_span 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_str 0.165.0](https://github.com/oxc-project/oxc)
+- [oxc_syntax 0.165.0](https://github.com/oxc-project/oxc)
 - [axoupdater 0.10.3](https://github.com/axodotdev/axoupdater)
 - [blink-alloc 0.3.1](https://github.com/zakarumych/blink-alloc)
 - [fast-glob 1.1.2](https://github.com/oxc-project/fast-glob.git)
 - [jni-macros 0.22.4](https://github.com/jni-rs/jni-rs)
 - [jni-sys-macros 0.4.1](https://github.com/jni-rs/jni-sys)
 - [jni 0.22.4](https://github.com/jni-rs/jni-rs)
-- [mago-allocator 1.66.0](https://github.com/carthage-software/mago)
-- [mago-database 1.66.0](https://github.com/carthage-software/mago)
-- [mago-formatter-core 1.66.0](https://github.com/carthage-software/mago)
-- [mago-formatter 1.66.0](https://github.com/carthage-software/mago)
-- [mago-php-version 1.66.0](https://github.com/carthage-software/mago)
-- [mago-reporting 1.66.0](https://github.com/carthage-software/mago)
-- [mago-span 1.66.0](https://github.com/carthage-software/mago)
-- [mago-syntax-core 1.66.0](https://github.com/carthage-software/mago)
-- [mago-syntax 1.66.0](https://github.com/carthage-software/mago)
-- [mago-text-edit 1.66.0](https://github.com/carthage-software/mago)
+- [mago-allocator 1.74.0](https://github.com/carthage-software/mago)
+- [mago-database 1.74.0](https://github.com/carthage-software/mago)
+- [mago-formatter-core 1.74.0](https://github.com/carthage-software/mago)
+- [mago-formatter 1.74.0](https://github.com/carthage-software/mago)
+- [mago-php-version 1.74.0](https://github.com/carthage-software/mago)
+- [mago-reporting 1.74.0](https://github.com/carthage-software/mago)
+- [mago-span 1.74.0](https://github.com/carthage-software/mago)
+- [mago-syntax-core 1.74.0](https://github.com/carthage-software/mago)
+- [mago-syntax 1.74.0](https://github.com/carthage-software/mago)
+- [mago-text-edit 1.74.0](https://github.com/carthage-software/mago)
 - [nodejs-built-in-modules 1.0.0](https://github.com/oxc-project/nodejs-built-in-modules)
 - [objc2-core-foundation 0.3.2](https://github.com/madsmtm/objc2)
 - [objc2-core-services 0.3.2](https://github.com/madsmtm/objc2)
-- [oxc-css-parser 0.0.26](https://github.com/oxc-project/oxc-css-parser)
-- [oxc-htmlish-parser 0.0.13](https://github.com/oxc-project/oxc-htmlish-parser)
+- [oxc-css-parser 0.0.30](https://github.com/oxc-project/oxc-css-parser)
+- [oxc-htmlish-parser 0.0.21](https://github.com/oxc-project/oxc-htmlish-parser)
 - [r-efi 6.0.0](https://github.com/r-efi/r-efi)
 - [rustls-platform-verifier-android 0.2.0](https://github.com/rustls/rustls-platform-verifier)
 - [windows-collections 0.2.0](https://github.com/microsoft/windows-rs)

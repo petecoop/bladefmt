@@ -175,17 +175,17 @@ fn validate_style(
         return false;
     }
     let mut rules = HashSet::new();
-    let mut pending = vec![parsed.stylesheet.statements.as_slice()];
+    let mut pending = vec![parsed.stylesheet.statements];
     while let Some(statements) = pending.pop() {
         for statement in statements {
             match statement {
                 Statement::AtRule(rule) => {
                     if let Some(block) = &rule.block {
                         rules.insert((rule.span.start as usize, rule.span.end as usize));
-                        pending.push(&block.statements);
+                        pending.push(block.statements);
                     }
                 }
-                Statement::QualifiedRule(rule) => pending.push(&rule.block.statements),
+                Statement::QualifiedRule(rule) => pending.push(rule.block.statements),
                 _ => {}
             }
         }
